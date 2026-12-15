@@ -492,6 +492,14 @@ export const EchoRpcs = RpcGroup.make(
       mutationId: ClientMutationId,
       actionId: ActionId,
       sendUndoToThread: Schema.optionalKey(Schema.Boolean),
+      expectedUndo: Schema.optionalKey(
+        Schema.Struct({
+          environmentId: EnvironmentId,
+          threadId: ThreadId,
+          resolvedAt: Schema.NullOr(IsoDateTime),
+          instruction: Schema.String,
+        }),
+      ),
     }),
     success: Action,
     error: EchoRpcError,

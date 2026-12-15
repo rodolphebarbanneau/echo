@@ -1,7 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The native Git bridge and socket transport use Node paths, processes and hashes.
 // oxlint-disable effecttsgo/global-timers -- The native WebSocket promise cancels its deadline when the socket settles.
 // oxlint-disable effecttsgo/global-fetch -- The pairing and session token transport uses the host fetch API and AbortSignal.
-import { AutomationPausedError } from "../AutomationDispatches.ts";
+import { AutomationPausedError, isNativeDenial } from "../AutomationDispatches.ts";
+import { requireAssistanceTarget } from "../engine/ActionProposals.ts";
 import * as NodeCrypto from "node:crypto";
 import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -1683,6 +1684,10 @@ export class T3GatewayLive implements T3Gateway {
           throw error;
         }
       }
+      // An omitted message is not proof of ownership. Leave that draft alone
+      // and report the incomplete stop, even if thread.stop already held it.
+      if (hasUnresolvedEchoQueuedMessage(threadId, runs, projection.messages))
+        throw new Error("The worker did not return all messages needed to inspect queued runs.");
       return cancelled;
     };
 
@@ -1832,20 +1837,48 @@ export class T3GatewayLive implements T3Gateway {
     t3CommandId: string,
     workerModel?: ModelSelection | null,
     spaceId?: SpaceId | null,
+    denialPauseId?: string | null,
   ): Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }> {
     const ensureRunning = () => {
       // Provider lookup or remote connection setup can outlive a permission change.
       if (effect.kind === "launch_thread" && spaceId)
         assertWorkerLaunchMode(effect, this.store.getPolicy(spaceId));
+      const pause = this.store.automationPause;
+      const internalDecline =
+        effect.kind === "answer_request" &&
+        effect.decision === "reject" &&
+        t3CommandId.startsWith("echo:orch-decline:");
       if (
-        this.store.automationPause &&
-        !(effect.kind === "answer_request" && effect.decision === "reject")
+        pause &&
+        (this.store.automationDispatches.stopping ||
+          !(internalDecline || (pause === denialPauseId && isNativeDenial(effect))))
       )
         throw new AutomationPausedError({ message: "Automation is paused." });
     };
     ensureRunning();
     if (effect.environmentId === this.host.masterEnvironmentId && this.host.executeMasterEffect) {
-      return this.host.executeMasterEffect(effect, t3CommandId, workerModel, ensureRunning);
+      // Local provider and repository lookups can outlive a Project link, even
+      // for launches and merges without a thread. Internal replies omit the Space.
+      let guard: (() => void) | undefined;
+      if (spaceId !== undefined) {
+        if (
+          spaceId &&
+          effect.kind === "launch_thread" &&
+          effect.purpose === "helper" &&
+          effect.runtimeMode === "approval-required" &&
+          effect.projectId === "echo_helper_" + spaceId
+        ) {
+          // Isolated helpers require a Space with no linked Project.
+          guard = () =>
+            requireAssistanceTarget(this.store, spaceId, effect.environmentId, effect.projectId);
+        } else {
+          guard = this.guardTarget(effect, AuthOrchestrationOperateScope, spaceId);
+        }
+      }
+      return this.host.executeMasterEffect(effect, t3CommandId, workerModel, () => {
+        ensureRunning();
+        guard?.();
+      });
     }
 
     const writesSourceControl = effectClassOf(effect.kind) !== "steer";

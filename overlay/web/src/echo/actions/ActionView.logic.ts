@@ -334,7 +334,10 @@ export function actionQuestions(action: Action | null): string[] {
     questions.push("Why do you recommend this?");
   if (action.kind === "approval" || action.kind === "review")
     questions.push("What happens if I decline?");
-  if (action.effect || action.options.some((option) => option.effect))
+  if (
+    action.kind === "approval" &&
+    (action.effect || action.options.some((option) => option.effect))
+  )
     questions.push("What would change if I approve?");
   if (questions.length === 0 && action.kind === "input")
     questions.push("What information do you need from me, and why?");
@@ -344,13 +347,21 @@ export function actionQuestions(action: Action | null): string[] {
 export function canReopenAction(action: Action): boolean {
   if (action.status !== "resolved" && action.status !== "dismissed") return false;
   if (action.deliveryId) return false;
+  if (
+    action.source === "engine" &&
+    action.checkId &&
+    action.sourceRef === `verifier:${action.checkId}` &&
+    action.resolution?.optionId === "mark_met"
+  )
+    return false;
   if (action.source === "orchestrator") {
     if (action.effect && !action.spaceId) return false;
     // Native request identifiers are opaque, even when they resemble internal keys.
     if (
       action.sourceRef === action.dedupeKey &&
       action.dedupeKey.startsWith("goal_proposal:") &&
-      action.resolution?.optionId === "accept_goal"
+      (action.resolution?.optionId === "accept_goal" ||
+        action.resolution?.optionId === "dismiss_goal")
     )
       return false;
   }
@@ -413,6 +424,66 @@ export function resolveRecommendedOptionId(action: Action): string | null {
     return fromRec;
   }
   return action.options.find((o) => o.recommended)?.id ?? null;
+}
+
+export function workerCorrection(action: Action) {
+  return canReopenAction(action) &&
+    action.status === "resolved" &&
+    action.resolvedBy === "echo" &&
+    action.environmentId &&
+    action.threadId &&
+    !action.undo?.undoneAt
+    ? action.undo?.instruction?.trim() || null
+    : null;
+}
+
+export function optionDescription(action: Action, option: Action["options"][number]) {
+  const hint = option.hint?.trim();
+  const rationale =
+    resolveRecommendedOptionId(action) === option.id
+      ? action.recommendation?.rationale.trim()
+      : null;
+  const normalize = (s: string) => s.replace(/\s+/gu, " ").trim();
+  const unique = new Set([normalize(option.label)]);
+  const lines: string[] = [];
+  for (const text of [hint, rationale]) {
+    if (!text || unique.has(normalize(text))) continue;
+    unique.add(normalize(text));
+    lines.push(text);
+  }
+  return lines;
+}
+
+/** Never turn a bare Enter into approval or an arbitrary first answer. */
+export function keyboardDefault(action: Action) {
+  if (
+    action.status !== "open" ||
+    action.kind !== "input" ||
+    action.source !== "orchestrator" ||
+    action.dedupeKey.startsWith("goal_proposal:") ||
+    action.steps.length ||
+    action.effect ||
+    action.options.some((option) => option.effect)
+  )
+    return null;
+  return resolveRecommendedOptionId(action);
+}
+
+export type ActionAutomation = "running" | "stopping" | "paused";
+
+export function optionOnHold(
+  action: Action,
+  option: Action["options"][number],
+  automation: ActionAutomation,
+): boolean {
+  if (automation === "running" || !option.effect) return false;
+  return !(
+    automation === "paused" &&
+    actionDecision(action) === "permission" &&
+    option.effect.kind === "answer_request" &&
+    option.effect.decision === option.id &&
+    (option.id === "reject" || option.id === "cancel")
+  );
 }
 
 export function getAdjacentActionId(

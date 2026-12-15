@@ -65,6 +65,7 @@ function fixture() {
   const space = store.createSpace({ actor: "test", name: "One", color: "#111111" }).id;
   return {
     store,
+    db: database.db,
     threads,
     workspace,
     send,
@@ -86,6 +87,49 @@ function fixture() {
 }
 
 describe("Wake delivery failures", () => {
+  it("bounds recovery of failed native turns separately from successful route reviews", async () => {
+    const h = fixture();
+    h.dispatcher.inbox.route(h.space, "Review the outstanding work");
+    await vi.advanceTimersByTimeAsync(1);
+    const fail = () => {
+      const active = h.dispatcher.getActiveWake(h.space)!;
+      expect(active.status).toBe("delivered");
+      h.dispatcher.markWakeSettled(h.space, "failed", active.runId);
+    };
+    const attempts = () => h.db.prepare("SELECT attempts FROM root_route").get()?.attempts;
+
+    fail();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    for (const [index, delay] of [MINUTE, 2 * MINUTE, 4 * MINUTE].entries()) {
+      fail();
+      h.dispatcher.inbox.recover();
+      await h.dispatcher.flushScope(h.space);
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(h.send).toHaveBeenCalledTimes(index + 2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.send).toHaveBeenCalledTimes(index + 3);
+    }
+    fail();
+    await vi.advanceTimersByTimeAsync(30 * MINUTE);
+    h.dispatcher.inbox.recover();
+    await h.dispatcher.flushScope(h.space);
+    expect(h.send).toHaveBeenCalledTimes(5);
+    expect(h.charged()).toBe(5);
+    expect(attempts()).toBe(0);
+    expect(h.store.pendingWakes()).toHaveLength(1);
+    expect(h.alerts()).toMatchObject([{ status: "open", ask: expect.stringContaining("turns") }]);
+
+    h.dispatcher.retryDelivery(h.space);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.send).toHaveBeenCalledTimes(6);
+    h.dispatcher.markWakeSettled(h.space, "settled");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempts()).toBe(1);
+    expect(h.send).toHaveBeenCalledTimes(7);
+    expect(h.alerts()).toMatchObject([{ status: "expired" }]);
+  });
+
   it("only releases a cancelled queued wake when its own thread confirms stop", async () => {
     const h = fixture();
     h.dispatcher.enqueueWake({ spaceId: h.space, reason: "First" });

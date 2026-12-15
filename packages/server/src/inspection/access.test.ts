@@ -139,6 +139,31 @@ describe("project file access migration and defaults", () => {
     }
   });
 
+  it("matches an opt-out to the current link on the same machine and in the same Space", () => {
+    const other = "space_2" as SpaceId;
+    const worker = "env_worker" as EnvironmentId;
+    const project = "shared" as ProjectId;
+    const { store } = buildLegacyDb(18, (db) => {
+      db.exec(`
+        INSERT INTO space(id,name,color,created_at) VALUES ('${other}','Other','#123456','2026-01-01');
+        INSERT INTO space_project VALUES
+          ('${spaceId}','${master}','${project}','2026-01-01'),
+          ('${spaceId}','${worker}','${project}','2026-01-01'),
+          ('${other}','${master}','${project}','2026-01-01');
+        INSERT INTO activity(id,at,actor,verb,subject_type,subject_id,detail_json) VALUES
+          ('a1','2026-01-01','user:1','space.file_access_updated','space','${spaceId}','{"environmentId":"${master}","projectId":"${project}"}'),
+          ('a2','2026-01-01','user:1','space.member_added','space','${spaceId}','{"environmentId":"${worker}","projectId":"${project}"}'),
+          ('a3','2026-01-01','user:1','space.member_added','space','${other}','{"environmentId":"${master}","projectId":"${project}"}');
+      `);
+    });
+    expect(store.getFileAccess(spaceId, master, project)).toMatchObject({
+      explicit: true,
+      policy: { wholeProject: false, locations: [] },
+    });
+    expect(store.getFileAccess(spaceId, worker, project)?.explicit).toBe(false);
+    expect(store.getFileAccess(other, master, project)?.explicit).toBe(false);
+  });
+
   it("preserves explicit opt-outs and allowlists while enabling unedited schema-18 links", () => {
     const { store } = buildLegacyDb(18, (db) => {
       db.exec(`

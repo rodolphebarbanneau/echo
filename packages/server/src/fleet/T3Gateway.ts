@@ -366,6 +366,8 @@ export interface T3Gateway {
     t3CommandId: string,
     workerModel?: ModelSelection | null,
     spaceId?: SpaceId | null,
+    /** A human denial may proceed only under the same pause it was approved under. */
+    denialPauseId?: string | null,
   ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
 
   readonly ensureMasterOrchestratorThread?: (input: {

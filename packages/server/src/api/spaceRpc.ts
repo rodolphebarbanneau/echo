@@ -282,7 +282,9 @@ export function createSpaceHandlers({
             environmentId,
             projectId,
           }).catch(() => null);
-          if (source && !source.fileSupportError) {
+          // A protected folder still identifies the linked Project. A later move
+          // must require review even when no files were eligible at link time.
+          if (source) {
             store.pinDefaultFileAccess(
               spaceId,
               environmentId,

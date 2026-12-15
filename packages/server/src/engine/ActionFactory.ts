@@ -192,7 +192,7 @@ export class ActionFactory {
             ? "Continue in the worker thread"
             : redactCredentials(title);
 
-    return this.store.actions.upsertAction("system:action_factory", {
+    const draft = {
       spaceId,
       checkId,
       environmentId: event.environmentId,
@@ -243,7 +243,11 @@ export class ActionFactory {
       resolution: null,
       undo: null,
       resolvedAt: null,
-    });
+    } satisfies Omit<Action, "id" | "createdAt" | "payloadDigest">;
+    const { previousApprovalId } = event.payload;
+    if (typeof previousApprovalId === "string" && reqKind === "approval" && !userOnly)
+      return this.store.actions.refreshNativeApproval(previousApprovalId, draft);
+    return this.store.actions.upsertAction("system:action_factory", draft);
   }
 
   private closeExternallyResolved(event: FleetEvent): Action | null {

@@ -12,6 +12,10 @@ import {
   acceptsActionReply,
   actionDecision,
   actionQuestions,
+  keyboardDefault,
+  optionDescription,
+  optionOnHold,
+  workerCorrection,
   canAskAboutAction,
   canAskAboutDecision,
   canUseActionSideChat,
@@ -511,6 +515,16 @@ describe("ActionView.logic", () => {
         resolution: { optionId: "accept_goal" },
       });
       expect(canReopenAction(goal)).toBe(false);
+      expect(canReopenAction({ ...goal, resolution: { optionId: "dismiss_goal" } })).toBe(false);
+      expect(
+        canReopenAction({
+          ...goal,
+          source: "engine",
+          checkId: "check" as NonNullable<Action["checkId"]>,
+          sourceRef: "verifier:check",
+          resolution: { optionId: "mark_met" },
+        }),
+      ).toBe(false);
       expect(canReopenAction({ ...goal, resolution: { optionId: "decline_goal" } })).toBe(true);
       expect(canReopenAction({ ...goal, source: "t3_request", kind: "input" })).toBe(true);
       expect(canReopenAction({ ...goal, sourceRef: "independent" })).toBe(true);
@@ -624,6 +638,91 @@ describe("ActionView.logic", () => {
       expect(acceptsActionReply(action, { note: "done" })).toBe(false);
       expect(acceptsActionReply(action, { optionId: "approve" })).toBe(false);
     });
+  });
+
+  it("only lets bare Enter send a recommended input without operations", () => {
+    const action = makeAction("decision", {
+      options: [{ id: "go", label: "Publish", hint: "Contacts subscribers." }],
+      recommendation: { optionId: "go", rationale: "The release is ready." },
+    });
+    expect(optionDescription(action, action.options[0]!)).toEqual([
+      "Contacts subscribers.",
+      "The release is ready.",
+    ]);
+    expect(
+      optionDescription(action, { ...action.options[0]!, hint: " The release   is ready." }),
+    ).toEqual(["The release   is ready."]);
+    expect(keyboardDefault(action)).toBeNull();
+    const input = { ...action, kind: "input" as const };
+    expect(keyboardDefault(input)).toBe("go");
+    expect(keyboardDefault({ ...input, source: "engine", sourceRef: "verifier:check" })).toBeNull();
+    expect(
+      keyboardDefault({
+        ...input,
+        sourceRef: "goal_proposal:goal",
+        dedupeKey: "goal_proposal:goal",
+      }),
+    ).toBeNull();
+    expect(keyboardDefault({ ...input, recommendation: null })).toBeNull();
+    expect(
+      keyboardDefault({
+        ...input,
+        options: [
+          {
+            ...action.options[0]!,
+            effect: {
+              kind: "send_message",
+              message: "test",
+              environmentId: "env" as EnvironmentId,
+              threadId: "thread" as ThreadId,
+            },
+          },
+        ],
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps only explicit matching worker denials available while paused", () => {
+    const options = (["approve", "reject", "cancel"] as const).map((decision) => ({
+      id: decision,
+      label: decision,
+      effect: {
+        kind: "answer_request" as const,
+        decision,
+        source: "t3_request" as const,
+        requestId: "req",
+        environmentId: "env" as EnvironmentId,
+        threadId: "thread" as ThreadId,
+      },
+    }));
+    const action = makeAction("permission", { source: "t3_request", options });
+    expect(options.map((opt) => optionOnHold(action, opt, "running"))).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    expect(options.map((opt) => optionOnHold(action, opt, "paused"))).toEqual([true, false, false]);
+    expect(options.map((opt) => optionOnHold(action, opt, "stopping"))).toEqual([true, true, true]);
+    expect(optionOnHold(action, { ...options[0]!, id: "reject" }, "paused")).toBe(true);
+    expect(optionOnHold({ ...action, source: "orchestrator" }, options[1]!, "paused")).toBe(true);
+  });
+
+  it("requires a real, unsent correction and a reopenable Echo decision", () => {
+    const action = makeAction("undo", {
+      status: "resolved",
+      resolvedBy: "echo",
+      threadId: "t" as ThreadId,
+      environmentId: "e" as EnvironmentId,
+      undo: { description: "Can reopen", instruction: " Cancel the appointment. " },
+    });
+    expect(workerCorrection(action)).toBe("Cancel the appointment.");
+    expect(workerCorrection({ ...action, threadId: null })).toBeNull();
+    expect(workerCorrection({ ...action, deliveryId: "effect" })).toBeNull();
+    expect(workerCorrection({ ...action, resolvedBy: "user" })).toBeNull();
+    expect(workerCorrection({ ...action, undo: { description: "Can reopen" } })).toBeNull();
+    expect(
+      workerCorrection({ ...action, undo: { ...action.undo!, undoneAt: action.createdAt } }),
+    ).toBeNull();
   });
 
   describe("resolveRecommendedOptionId", () => {

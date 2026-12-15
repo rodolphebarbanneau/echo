@@ -1,17 +1,17 @@
+import { ActionRecovery } from "../actions/ActionRecovery";
 import { decisionHistoryLabel, resolvedOptionLabel } from "../actions/ActionView.logic";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectPastActions } from "@echo/client/state/actions";
 import { selectThreadSpaceId } from "@echo/client/state/spaces";
 import type { EchoClientState } from "@echo/client/sync";
-import { ECHO_RPC_METHODS, type ActionId, type SpaceId } from "@echo/contracts";
+import type { SpaceId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { CheckCircle2Icon, CheckIcon, ChevronRightIcon } from "lucide-react";
 import { useState } from "react";
-import { useEcho } from "../EchoProvider";
 import { EchoMark, shortAge } from "../components/EchoBrand";
 import type { ActionsSurfaceFilter } from "../stores/orchestratorPanelStore";
-import { Button, cn, toastManager, useT3Projects, useT3ThreadShells } from "../t3";
+import { cn, useT3Projects, useT3ThreadShells } from "../t3";
 import { projectKey } from "../sidebar/internalProjects";
 import { useBoardNavigation } from "./useBoardNavigation";
 import {
@@ -217,9 +217,7 @@ export function HandledForYouWidget({
   readonly spaceId: SpaceId | null;
 }) {
   const { openAction, openActionsSurface } = useBoardNavigation({ spaceId });
-  const { mutate } = useEcho();
   const nowMs = useClockMs(60_000);
-  const [undoingId, setUndoingId] = useState<ActionId | null>(null);
   const [tab, setTab] = useState<"all" | "user" | "echo">("all");
 
   const allPast = selectPastActions(state, spaceId);
@@ -230,29 +228,6 @@ export function HandledForYouWidget({
       return true;
     })
     .slice(0, 6);
-
-  const handleUndo = async (actionId: ActionId) => {
-    setUndoingId(actionId);
-    try {
-      await mutate(ECHO_RPC_METHODS.actionsReopen, {
-        actionId,
-        sendUndoToThread: true,
-      });
-      toastManager.add({
-        title: "Action reopened",
-        description: "Sent undo instruction to the thread.",
-        type: "success",
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Could not undo action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      setUndoingId(null);
-    }
-  };
 
   if (allPast.length === 0) {
     return (
@@ -375,14 +350,7 @@ export function HandledForYouWidget({
                   {undone ? (
                     <span className="text-xs text-muted-foreground">Undone</span>
                   ) : isEchoHandled ? (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={undoingId === act.id}
-                      onClick={() => void handleUndo(act.id)}
-                    >
-                      {undoingId === act.id ? "Undoing…" : "Undo"}
-                    </Button>
+                    <ActionRecovery action={act} compact />
                   ) : null}
                 </div>
               </li>

@@ -404,6 +404,18 @@ describe("EchoHostLive stopMasterThread and queueHeld handling", () => {
             const wake = orchRuns.find((r) => r.id === "run_echo_wake")!;
             wake.status = "queued";
             dispatched.length = 0;
+            // A missing user message cannot prove ownership or a successful stop.
+            const messages = messagesByThread.get(orchThreadId)!;
+            messagesByThread.set(
+              orchThreadId,
+              messages.filter((message) => message.id !== wake.userMessageId),
+            );
+            await expect(
+              host.stopMasterThread!(orchThreadId, "missing", () => {}, true),
+            ).rejects.toThrow(/messages needed/u);
+            expect(dispatched).toHaveLength(0);
+            expect(wake.status).toBe("queued");
+            messagesByThread.set(orchThreadId, messages);
             expect(await host.stopMasterThread!(orchThreadId, "retry", () => {}, true)).toBe(1);
             expect(await host.stopMasterThread!(orchThreadId, "again", () => {}, true)).toBe(0);
             expect(dispatched.map((command) => command.type)).toEqual(["queued-run.cancel"]);

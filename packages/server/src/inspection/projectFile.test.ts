@@ -92,9 +92,12 @@ describe("verified project file reads", () => {
     Fs.mkdirSync(provider);
     Fs.writeFileSync(Path.join(provider, "auth.json"), "{}");
     Fs.writeFileSync(Path.join(provider, "AGENTS.md"), "Instructions");
-    expect(await readVerifiedProjectFile(provider, "auth.json", [])).toMatchObject({
-      status: "inaccessible",
-    });
+    Fs.mkdirSync(Path.join(provider, "skills"));
+    for (const folder of [provider, provider + "/.", provider + "/skills/.."]) {
+      expect(await readVerifiedProjectFile(folder, "auth.json", [])).toMatchObject({
+        status: "inaccessible",
+      });
+    }
     expect(await read(".codex/AGENTS.md")).toEqual({
       status: "available",
       contents: "Instructions",

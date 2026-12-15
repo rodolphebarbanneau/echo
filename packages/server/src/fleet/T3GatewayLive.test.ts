@@ -96,6 +96,89 @@ it("preserves explicit provider values without another read and never fans out p
   ).rejects.toThrow(/worker thread/);
 });
 
+it("rechecks the local Project and Space after host lookups for threadless commands", async () => {
+  const db = new OrchestrationDatabase(":memory:");
+  try {
+    const store = new OrchestrationStore(db, new ChangeFeed());
+    const space = store.createSpace({ actor: "test", name: "Local", color: "#0ea5e9" });
+    const environmentId = "env_master" as EnvironmentId;
+    const projectId = "project" as ProjectId;
+    const dispatched: string[] = [];
+    const host: EchoHost = {
+      echoHome: "/tmp/echo-gw-local",
+      masterEnvironmentId: environmentId,
+      masterLoopbackUrl: "http://127.0.0.1:0",
+      getMasterLoopbackToken: async () => "master_tok",
+      getSecret: async () => null,
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+      registerOrchestratorMcp: async () => undefined,
+      revokeMasterSession: async () => true,
+      executeMasterEffect: async (_effect, commandId, _model, ensureRunning) => {
+        // Yield like the host's provider or repository lookup before committing.
+        await Promise.resolve();
+        ensureRunning?.();
+        dispatched.push(commandId);
+        return {};
+      },
+    };
+    store.fleet.saveEnvironment("test", {
+      environmentId,
+      name: "Master",
+      role: "master",
+      endpointUrl: host.masterLoopbackUrl,
+      sessionSecretRef: "master:loopback",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      status: "connected",
+      t3Version: null,
+      capabilities: [],
+      versionWarning: null,
+      lastSeenAt: nowIso(),
+    });
+    const gateway = new T3GatewayLive(host, store);
+    const launch = {
+      kind: "launch_thread",
+      environmentId,
+      projectId,
+      purpose: "work",
+      prompt: "Check the build",
+      runtimeMode: "approval-required",
+    } as const;
+    store.addSpaceProject("test", space.id, environmentId, projectId);
+    const launching = gateway.executeEffect(launch, "launch", null, space.id);
+    store.removeSpaceProject("test", space.id, environmentId, projectId);
+    await expect(launching).rejects.toThrow(/assignment changed/);
+
+    const helper = {
+      ...launch,
+      purpose: "helper",
+      supervisedAssistance: true,
+      projectId: ("echo_helper_" + space.id) as ProjectId,
+    } as const;
+    await gateway.executeEffect(helper, "isolated-helper", null, space.id);
+    const helping = gateway.executeEffect(helper, "stale-helper", null, space.id);
+    store.addSpaceProject("test", space.id, environmentId, projectId);
+    await expect(helping).rejects.toThrow(/current Project/);
+
+    const merge = {
+      kind: "merge_pr",
+      environmentId,
+      projectId,
+      pullRequestNumber: 12,
+      targetBranch: "main",
+      expectedHeadSha: "abc123",
+      method: "merge",
+    } as const;
+    await gateway.executeEffect(merge, "linked-merge", null, space.id);
+    const merging = gateway.executeEffect(merge, "stale-merge", null, space.id);
+    store.updateSpace("test", space.id, { status: "archived" });
+    await expect(merging).rejects.toThrow(/assignment changed/);
+    expect(dispatched).toEqual(["isolated-helper", "linked-merge"]);
+  } finally {
+    db.close();
+  }
+});
+
 describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
   it("calls exact T3 endpoints for pairing exchange, pairing token, revoke, shell snapshot, and bounded thread digest", async () => {
     let clientRevokeReturns = true;
@@ -640,6 +723,32 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       commandId: "cmd_permissions",
       runtimeMode: "auto",
     });
+    store.setAutomationPause("user", "hold");
+    const respond = (decision: "approve" | "reject" | "cancel", pauseId?: string) =>
+      gateway.executeEffect(
+        {
+          kind: "answer_request",
+          environmentId: workerEnvId,
+          threadId: shell.threadId,
+          requestId: "req_" + decision,
+          source: "t3_request",
+          decision,
+        },
+        "cmd_" + decision,
+        null,
+        null,
+        pauseId,
+      );
+    const beforeDenials = wsCalls.length;
+    await expect(respond("approve", "hold")).rejects.toThrow(/paused/u);
+    await expect(respond("reject")).rejects.toThrow(/paused/u);
+    await expect(respond("cancel", "previous")).rejects.toThrow(/paused/u);
+    await respond("reject", "hold");
+    await respond("cancel", "hold");
+    expect(wsCalls.slice(beforeDenials).map((call) => call.payload)).toMatchObject([
+      { type: "runtime-request.respond", decision: "decline" },
+      { type: "runtime-request.respond", decision: "cancel" },
+    ]);
     db.close();
   });
 

@@ -1,6 +1,6 @@
 import type { Action } from "@echo/contracts";
 import { ExternalLinkIcon, ListChecksIcon, LockKeyholeIcon, ShieldCheckIcon } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -12,7 +12,13 @@ import {
   Button,
   cn,
 } from "../t3";
-import { acceptsActionReply, actionDecision, isThreadDecision } from "./ActionView.logic";
+import {
+  type ActionAutomation,
+  optionOnHold,
+  acceptsActionReply,
+  actionDecision,
+  isThreadDecision,
+} from "./ActionView.logic";
 
 function decisionSummary(action: Action): string {
   const proposal = action.proposal;
@@ -41,17 +47,20 @@ function decisionSummary(action: Action): string {
 export function ActionDecisionPanel({
   action,
   disabled,
+  automation = "running",
   canSavePermission = false,
   onChoose,
   onOpenThread,
 }: {
   readonly action: Action;
   readonly disabled: boolean;
+  readonly automation?: ActionAutomation;
   readonly canSavePermission?: boolean;
   readonly onChoose: (optionId: string) => void;
   readonly onOpenThread: () => void;
 }) {
   const decision = actionDecision(action);
+  const id = useId();
   const [confirming, setConfirming] = useState<string | null>(null);
   if (!decision) return null;
 
@@ -134,15 +143,25 @@ export function ActionDecisionPanel({
       <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
         <ShieldCheckIcon className="size-4" aria-hidden="true" /> Your decision
       </div>
-      {action.options.map((option) => {
+      {action.options.map((option, index) => {
         if (!acceptsActionReply(action, { optionId: option.id })) return null;
         const permanent = decision === "permission" && option.id === "acceptAlways";
-        const denied = permanent && !canSavePermission;
+        const changesRules =
+          option.id === "approve" &&
+          action.proposal &&
+          action.proposal.kind !== "goal" &&
+          action.proposal.kind !== "check";
+        const description = id + "-" + index;
+        const showHint =
+          decision === "permission" && option.hint?.trim() && option.hint !== option.label;
+        const denied = !canSavePermission && (permanent || changesRules);
         return (
           <button
             type="button"
             key={option.id}
-            disabled={disabled || denied}
+            aria-label={option.label}
+            aria-describedby={showHint ? `${description} ${description}-hint` : description}
+            disabled={disabled || denied || optionOnHold(action, option, automation)}
             onClick={() => {
               if (permanent) {
                 setConfirming(confirmationKey);
@@ -163,13 +182,21 @@ export function ActionDecisionPanel({
             >
               {option.label}
             </span>
-            <span className="text-xs leading-relaxed wrap-anywhere text-muted-foreground">
+            <span
+              id={description}
+              className="text-xs leading-relaxed wrap-anywhere text-muted-foreground"
+            >
               {denied
-                ? "Saving permission requires access to workspace settings."
+                ? changesRules
+                  ? "Changing Space rules requires access to workspace settings."
+                  : "Saving permission requires access to workspace settings."
                 : optionHint(option.id)}
             </span>
-            {decision === "permission" && option.hint?.trim() && option.hint !== option.label && (
-              <span className="text-xs leading-relaxed wrap-anywhere text-warning-foreground">
+            {showHint && (
+              <span
+                id={description + "-hint"}
+                className="text-xs leading-relaxed wrap-anywhere text-warning-foreground"
+              >
                 {option.hint}
               </span>
             )}
@@ -214,7 +241,7 @@ export function ActionDecisionPanel({
               <AlertDialogFooter>
                 <AlertDialogClose render={<Button variant="outline">Go back</Button>} />
                 <Button
-                  disabled={disabled}
+                  disabled={disabled || optionOnHold(action, persistentOption, automation)}
                   onClick={() => {
                     setConfirming(null);
                     onChoose("acceptAlways");

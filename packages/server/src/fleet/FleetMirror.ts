@@ -883,13 +883,36 @@ export class FleetMirror {
           if (!old || (old.incomplete && !req.incomplete) || (!old.userOnly && req.userOnly)) {
             const eventType = req.source === "t3_workflow" ? "workflow_needs_input" : "needs_input";
             const prefix = req.incomplete ? "provisional:" : req.userOnly ? "private:" : "";
+            const scope = `${scopedThreadIdentityKey(environmentId, next.threadId)}:${req.requestId}`;
+            const key = `${eventType}:${scope}`;
+            // Before approval cards included the provider category and app, the
+            // same request was stored under a different title and summary. Only
+            // revisit a restored, public approval, never an internal guard reply.
+            const approval = !prefix && req.kind === "approval";
+            const previousApprovalId =
+              approval &&
+              old?.incomplete &&
+              old.kind === "approval" &&
+              db
+                .prepare(
+                  `SELECT a.id FROM action a LEFT JOIN fleet_event f ON f.dedupe_key = ?
+                     WHERE a.dedupe_key = ? AND a.status IN ('open','snoozed')
+                     AND a.kind = 'approval' AND a.steps_json = '[]'
+                     AND json_extract(f.payload_json, '$.approvalContext') IS NULL`,
+                )
+                .get(key, `${req.source}:${scope}`)?.id;
             const ev = this.emitIfNew({
               environmentId,
               threadId: next.threadId,
               runId: req.runId ?? next.latestRunId,
               type: eventType,
-              dedupeKey: `${prefix}${eventType}:${scopedThreadIdentityKey(environmentId, next.threadId)}:${req.requestId}`,
-              payload: { ...serializePendingRequest(req, next), userOnly: req.userOnly === true },
+              dedupeKey: (previousApprovalId ? "approval-context:" : prefix) + key,
+              payload: {
+                ...serializePendingRequest(req, next),
+                userOnly: req.userOnly === true,
+                ...(approval ? { approvalContext: true } : {}),
+                ...(previousApprovalId ? { previousApprovalId } : {}),
+              },
               observedAt: now,
             });
             if (ev) {

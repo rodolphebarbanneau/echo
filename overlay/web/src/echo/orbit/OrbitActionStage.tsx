@@ -1,4 +1,5 @@
 import { ActionKindGlyph } from "../actions/ActionKindGlyph";
+import { ActionRecovery } from "../actions/ActionRecovery";
 import { ActionImpact } from "../actions/ActionImpact";
 import { useActionQueue } from "../actions/useActionOrigin";
 import { ActionContinuation, DeliverySource } from "../actions/ActionContinuation";
@@ -21,7 +22,6 @@ import {
   ListChecksIcon,
   PaperclipIcon,
   MessageSquareIcon,
-  RotateCcwIcon,
   ServerIcon,
   SparklesIcon,
   TargetIcon,
@@ -39,17 +39,15 @@ import {
   acceptsActionReply,
   actionDecision,
   canReopenAction,
+  keyboardDefault,
   resolveRecommendedOptionId,
+  optionDescription,
   type SnoozePreset,
 } from "../actions/ActionView.logic";
-import {
-  AskFirst,
-  explainActionQuestion,
-  getActionSideChatSession,
-  useActionSideChat,
-} from "../actions/AskFirst";
+import { AskFirst, explainActionQuestion, useActionSideChat } from "../actions/AskFirst";
 import { ActionDecisionPanel } from "../actions/ActionDecisionPanel";
 import { useActionPermissions } from "../actions/useActionPermissions";
+import { useActionOptionPick } from "../actions/useActionOptionPick";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "../actions/ActionReply";
 import { FloatingComposerSurface } from "../orchestrator/FloatingComposerSurface";
 import { attachComposerOverlay } from "../components/composerOverlay";
@@ -95,21 +93,12 @@ function useOrbitActionSession(
   onAnswered: (question: string) => void,
   canSaveRule: boolean,
 ) {
-  const { activeHostEnvironmentId } = useEcho();
-  const [attachedNote, setAttachedNote] = useState<string | null>(() => {
-    if (!actionId) return null;
-    const session = getActionSideChatSession(activeHostEnvironmentId, actionId);
-    if (!session?.attachedId) return null;
-    return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
-  });
   const [saveRule, setSaveRule] = useState(false);
   const [ruleText, setRuleText] = useState("");
   const [ruleError, setRuleError] = useState(false);
 
   const sideChat = useActionSideChat({
     actionId,
-    attachedNote,
-    onAttachNote: setAttachedNote,
     onAnswered,
   });
 
@@ -153,17 +142,11 @@ function useOrbitActionSession(
     setSaveRule(false);
     setRuleText("");
     setRuleError(false);
-    sideChat.clearAttached();
-  };
-
-  const submitExplain = (targetAction: Action) => {
-    scrollAskIntoView();
-    void sideChat.submitQuestion(explainActionQuestion(targetAction));
   };
 
   return {
     sideChat,
-    attachedNote,
+    attachedNote: sideChat.attachedAnswer,
     saveRule,
     onSaveRuleChange: setSaveRule,
     ruleText,
@@ -174,7 +157,6 @@ function useOrbitActionSession(
     scrollAskIntoView,
     validateRuleSelection,
     resetAfterResolve,
-    submitExplain,
   };
 }
 
@@ -208,9 +190,10 @@ function spineCheckStateLabel(tone: OrbitRingTone, met: boolean): string {
  * wrapped in Orbit's corner space ring, vertical check spine, and 2-column `#obStage` layout.
  */
 export function OrbitActionStage(props: OrbitActionStageProps) {
+  const { activeHostEnvironmentId } = useEcho();
   return (
     <OrbitActionStageContent
-      key={JSON.stringify([props.action?.id, props.action?.payloadDigest])}
+      key={JSON.stringify([activeHostEnvironmentId, props.action?.id, props.action?.payloadDigest])}
       {...props}
     />
   );
@@ -228,7 +211,8 @@ function OrbitActionStageContent({
   const { state, mutate } = useEcho();
   const t3Threads = useT3ThreadShells();
   const drafts = useActionDrafts(action);
-  const { canAsk, canSaveRule, canSavePermission } = useActionPermissions(action);
+  const { canAsk, canSaveRule, canSavePermission, automation, replyHeld } =
+    useActionPermissions(action);
   const actionSession = useOrbitActionSession(
     action?.id ?? null,
     drafts.clearSentQuestion,
@@ -236,33 +220,18 @@ function OrbitActionStageContent({
   );
   const [asking, setAsking] = useState(false);
   const queue = useActionQueue(action, "orbit", world.clusters);
+  const choicesRef = useRef<HTMLDivElement>(null);
   const wizardRef = useRef<HTMLDivElement>(null);
 
   const recommendedOptionId = action ? resolveRecommendedOptionId(action) : null;
-  const initialHighlightIdx = action
-    ? Math.max(
-        0,
-        recommendedOptionId ? action.options.findIndex((o) => o.id === recommendedOptionId) : 0,
-      )
-    : 0;
-
-  const [highlightedIdx, setHighlightedIdx] = useState<number>(initialHighlightIdx);
-  const [pickingOptionId, setPickingOptionId] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const highlighted = highlightedId ?? (action ? keyboardDefault(action) : null);
+  const highlightedIdx = action?.options.findIndex((o) => o.id === highlighted) ?? -1;
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [resnoozeOpen, setResnoozeOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const snoozeTriggerRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (pickTimerRef.current !== null) {
-        clearTimeout(pickTimerRef.current);
-        pickTimerRef.current = null;
-      }
-    };
-  }, []);
 
   // Resolve space, goal, check, thread, and environment context
   const spaceNodeId: OrbitSpaceNodeId = action?.spaceId ?? ORBIT_LOOSE_SPACE_ID;
@@ -301,19 +270,33 @@ function OrbitActionStageContent({
   const hasSteps = action !== null && action.steps.length > 0;
   const showDecision = Boolean(decision || hasSteps);
   const hasOptions = action !== null && action.options.length > 0;
-  const canPickDirectOptions = isOpenAction && !showDecision && hasOptions && !asking;
+  const showDirectOptions = isOpenAction && !showDecision && hasOptions;
+  const canPickDirectOptions = showDirectOptions && !asking;
 
   const suggestedRuleText = action?.recommendation?.suggestedRule?.trim() ?? "";
 
   const focusReply = (ask: boolean) => {
     if (ask && !canAsk) return;
     wizard.cancelPick();
+    if (ask) cancelPick();
     setAsking(ask);
     if (ask) actionSession.scrollAskIntoView();
     requestAnimationFrame(() => {
       if (drafts.inputRef.current) drafts.inputRef.current.focus();
       else wizardRef.current?.focus();
     });
+  };
+
+  const canExplain =
+    canAsk &&
+    !busy &&
+    !background &&
+    !actionSession.sideChat.loading &&
+    !actionSession.sideChat.paused;
+  const explain = () => {
+    if (!action || !canExplain) return;
+    focusReply(true);
+    void actionSession.sideChat.submitQuestion(explainActionQuestion(action));
   };
 
   const resolveAction = async (
@@ -326,10 +309,7 @@ function OrbitActionStageContent({
   ) => {
     if (busy || !acceptsActionReply(targetAction, payload)) return;
     const ruleCheck = actionSession.validateRuleSelection(targetAction);
-    if (!ruleCheck.ok) {
-      setPickingOptionId(null);
-      return;
-    }
+    if (!ruleCheck.ok) return;
 
     if (!queue.begin(targetAction)) return;
     setBusy(true);
@@ -345,11 +325,11 @@ function OrbitActionStageContent({
         resolution,
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
       });
+      drafts.clearAnswer(payload);
+      actionSession.sideChat.clearAttached();
       if (!queue.isCurrent()) return;
 
       actionSession.resetAfterResolve();
-      drafts.clearAnswer();
-      setPickingOptionId(null);
 
       if (!canReopenAction(saved)) {
         toastManager.add(
@@ -370,7 +350,7 @@ function OrbitActionStageContent({
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
               actionId: targetAction.id,
-              sendUndoToThread: Boolean(targetAction.undo?.instruction),
+              sendUndoToThread: false,
             })
               .then(() => {
                 queue.go(targetAction.id);
@@ -389,7 +369,6 @@ function OrbitActionStageContent({
 
       queue.advance();
     } catch (err) {
-      setPickingOptionId(null);
       toastManager.add({
         title: "Couldn't save change",
         description: err instanceof Error ? err.message : String(err),
@@ -404,25 +383,20 @@ function OrbitActionStageContent({
   const wizard = useStepWizard(
     action,
     drafts,
-    !isOpenAction || !!decision || busy || background || asking,
+    !isOpenAction || !!decision || busy || background || asking || replyHeld,
     (target, answers) => resolveAction(target, { answers }),
   );
   const showComposer =
     isOpenAction && ((canAsk && asking) || (!decision && (!hasSteps || wizard.editor !== null)));
 
-  const pickOptionWithBeat = (targetAction: Action, optionId: string) => {
-    if (busy || pickingOptionId !== null) return;
-    const ruleCheck = actionSession.validateRuleSelection(targetAction);
-    if (!ruleCheck.ok) return;
-    if (pickTimerRef.current !== null) {
-      clearTimeout(pickTimerRef.current);
-    }
-    setPickingOptionId(optionId);
-    pickTimerRef.current = setTimeout(() => {
-      pickTimerRef.current = null;
-      void resolveAction(targetAction, { optionId });
-    }, 150);
-  };
+  const { pickingOptionId, cancelPick, optionDisabled, pickOptionWithBeat } = useActionOptionPick({
+    action,
+    asking,
+    disabled: !showDirectOptions || busy || background || replyHeld,
+    automation,
+    delay: 150,
+    onChoose: (target, optionId) => void resolveAction(target, { optionId }),
+  });
 
   const snoozeAction = async (targetAction: Action, preset: SnoozePreset) => {
     if (busy) return;
@@ -503,39 +477,13 @@ function OrbitActionStageContent({
     }
   };
 
-  const reopenAction = async (targetAction: Action) => {
-    if (busy) return;
-    if (!queue.begin(targetAction)) return;
-    setBusy(true);
-    try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
-        actionId: targetAction.id,
-        sendUndoToThread: false,
-      });
-      if (!queue.isCurrent()) return;
-      toastManager.add({
-        title: "Action reopened",
-        description: targetAction.ask,
-        type: "success",
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't reopen action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      queue.end();
-      setBusy(false);
-    }
-  };
-
   const dismissAction = async (targetAction: Action) => {
     if (busy) return;
     if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: targetAction.id });
+      actionSession.sideChat.clearAttached();
       if (!queue.isCurrent()) return;
       if (!canReopenAction({ ...targetAction, status: "dismissed" })) {
         toastManager.add({ title: "Action dismissed", description: targetAction.ask });
@@ -587,11 +535,20 @@ function OrbitActionStageContent({
     setSnoozeOpen(nextOpen);
   };
 
-  // Capture Escape while Snooze popover is open so it closes the popover without exiting Action Stage
+  // Orbit's parent Escape handler may be registered first after advancing the queue.
+  // Leave editors (including dictation), dialogs and menus in charge of their own Escape.
+  const exitDiscussion = useEffectEvent(() => focusReply(false));
   useEffect(() => {
-    if (!snoozeOpen && !resnoozeOpen) return;
+    if (background || (!snoozeOpen && !resnoozeOpen && !(isOpenAction && asking))) return;
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || shouldIgnoreEchoKey(event)) return;
+      if (!snoozeOpen && !resnoozeOpen) {
+        if (isEditableOrModalActive(event.target)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        exitDiscussion();
+        return;
+      }
       event.preventDefault();
       event.stopImmediatePropagation();
       setSnoozeOpen(false);
@@ -599,7 +556,7 @@ function OrbitActionStageContent({
     };
     window.addEventListener("keydown", onEscape, true);
     return () => window.removeEventListener("keydown", onEscape, true);
-  }, [snoozeOpen, resnoozeOpen]);
+  }, [snoozeOpen, resnoozeOpen, background, asking, isOpenAction]);
 
   // Scoped Action Stage keyboard shortcuts: 1-9, ArrowUp/Down, Enter, X, S, A, O
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
@@ -632,11 +589,6 @@ function OrbitActionStageContent({
       focusReply(key === "/" && asking);
       return;
     }
-    if (isOpenAction && asking && key === "Escape") {
-      event.preventDefault();
-      focusReply(false);
-      return;
-    }
 
     // 1-9: pick option i directly
     if (key.length === 1 && key >= "1" && key <= "9") {
@@ -645,37 +597,46 @@ function OrbitActionStageContent({
       const opt = currentAction.options[idx];
       if (!opt) return;
       event.preventDefault();
-      setHighlightedIdx(idx);
-      pickOptionWithBeat(currentAction, opt.id);
+      pickOptionWithBeat(opt.id);
       return;
     }
 
     // ArrowDown / ArrowUp: navigate options list
     if (key === "ArrowDown" || key === "ArrowUp") {
-      if (!canPickDirectOptions || currentAction.options.length < 2) return;
-      event.preventDefault();
+      const group = choicesRef.current;
+      if (!canPickDirectOptions || !group || busy || pickingOptionId !== null) return;
+      if (
+        isInteractiveEnterTarget(event.target) &&
+        !(event.target instanceof Node && group.contains(event.target))
+      )
+        return;
+      const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>("button"));
       const delta = key === "ArrowDown" ? 1 : -1;
-      setHighlightedIdx(
-        (prev) => (prev + delta + currentAction.options.length) % currentAction.options.length,
-      );
+      const focused = buttons.findIndex((button) => button === document.activeElement);
+      const start = focused >= 0 ? focused : highlightedIdx;
+      for (let n = 1; n <= buttons.length; n++) {
+        const index =
+          ((start < 0 && delta < 0 ? 0 : start) + n * delta + buttons.length) % buttons.length;
+        const button = buttons[index];
+        if (!button || button.disabled) continue;
+        event.preventDefault();
+        button.focus({ preventScroll: true });
+        button.scrollIntoView({ block: "nearest" });
+        break;
+      }
       return;
     }
 
-    // Enter: confirm highlighted / recommended / first option
+    // A bare Enter cannot authorize a worker operation.
     if (key === "Enter") {
       if (isInteractiveEnterTarget(event.target)) {
         return;
       }
       if (!canPickDirectOptions) return;
-      const chosen =
-        currentAction.options[highlightedIdx] ??
-        (recommendedOptionId
-          ? currentAction.options.find((o) => o.id === recommendedOptionId)
-          : null) ??
-        currentAction.options[0];
+      const chosen = currentAction.options[highlightedIdx];
       if (!chosen) return;
       event.preventDefault();
-      pickOptionWithBeat(currentAction, chosen.id);
+      pickOptionWithBeat(chosen.id);
       return;
     }
 
@@ -683,7 +644,7 @@ function OrbitActionStageContent({
     if (key === "x" || key === "X") {
       if (!canAsk) return;
       event.preventDefault();
-      actionSession.submitExplain(currentAction);
+      explain();
       return;
     }
 
@@ -765,13 +726,11 @@ function OrbitActionStageContent({
   const resolved = formatActionResolution(action);
   const summary = actionDetailSummary(action);
 
-  const recommendedOption = recommendedOptionId
-    ? (action.options.find((o) => o.id === recommendedOptionId) ?? null)
-    : null;
+  // Ask first suspends option shortcuts, but their explanations remain visible.
   const showStandaloneRationale =
     !decision &&
     Boolean(action.recommendation?.rationale) &&
-    !(canPickDirectOptions && recommendedOption !== null);
+    !(showDirectOptions && recommendedOptionId !== null);
 
   const sortedSpineChecks = orbitGoal
     ? [...orbitGoal.checks].sort((a, b) => SEG_RANK[a.tone] - SEG_RANK[b.tone])
@@ -1040,6 +999,21 @@ function OrbitActionStageContent({
               ) : null}
             </header>
 
+            {stacked && isOpenAction && !asking && (hasSteps || hasOptions || decision) && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="self-start"
+                onClick={() => {
+                  const target = wizardRef.current ?? choicesRef.current;
+                  target?.focus({ preventScroll: true });
+                  target?.scrollIntoView({ block: "start" });
+                }}
+              >
+                <ListChecksIcon className="size-3.5" />
+                {hasSteps && !decision ? "Jump to questions" : "Jump to choices"}
+              </Button>
+            )}
             {/* Real Verified EvidenceBlocks */}
             {action.evidence.length > 0 ? (
               <div className="pt-1">
@@ -1048,16 +1022,21 @@ function OrbitActionStageContent({
             ) : null}
 
             {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for audit) */}
-            {decision !== "manual" && (
-              <div data-orbit-action-answer="">
-                <AskFirst
-                  sideChat={actionSession.sideChat}
-                  highlighted={asking}
-                  readOnly={!canAsk}
-                  canAttach={!decision}
-                />
-              </div>
-            )}
+            {decision !== "manual" &&
+              (!stacked ||
+                asking ||
+                actionSession.sideChat.history.length > 0 ||
+                actionSession.sideChat.issue ||
+                actionSession.sideChat.loading) && (
+                <div data-orbit-action-answer="">
+                  <AskFirst
+                    sideChat={actionSession.sideChat}
+                    highlighted={asking}
+                    readOnly={!canAsk}
+                    canAttach={!decision}
+                  />
+                </div>
+              )}
           </div>
         </div>
 
@@ -1074,6 +1053,7 @@ function OrbitActionStageContent({
                   <ActionDecisionPanel
                     action={action}
                     canSavePermission={canSavePermission}
+                    automation={automation}
                     disabled={busy || background || asking}
                     onChoose={(optionId) => void resolveAction(action, { optionId })}
                     onOpenThread={() => openThread?.()}
@@ -1095,24 +1075,24 @@ function OrbitActionStageContent({
                   />
                 </div>
               ) : hasOptions ? (
-                <div role="group" aria-label="Choices" className="flex flex-col gap-2.5">
+                <div
+                  ref={choicesRef}
+                  tabIndex={-1}
+                  role="group"
+                  aria-label="Choices"
+                  className="flex flex-col gap-2.5"
+                >
                   {action.options.map((opt, idx) => {
                     const isRecommended = opt.id === recommendedOptionId;
                     const isSelected = highlightedIdx === idx;
                     const isPicking = pickingOptionId === opt.id;
-                    const hintText = opt.hint && opt.hint !== opt.label ? opt.hint : null;
-                    const rationaleText =
-                      isRecommended &&
-                      action.recommendation?.rationale &&
-                      action.recommendation.rationale !== hintText
-                        ? action.recommendation.rationale
-                        : null;
-
                     return (
                       <button
                         key={opt.id}
                         type="button"
-                        disabled={busy || (pickingOptionId !== null && !isPicking)}
+                        disabled={optionDisabled(opt)}
+                        onFocus={() => setHighlightedId(opt.id)}
+                        onBlur={() => setHighlightedId(null)}
                         aria-pressed={isSelected || isPicking}
                         className={cn(
                           "ob-choice",
@@ -1120,7 +1100,7 @@ function OrbitActionStageContent({
                           isRecommended && "is-rec",
                           busy && !isPicking && "opacity-60",
                         )}
-                        onClick={() => pickOptionWithBeat(action, opt.id)}
+                        onClick={() => pickOptionWithBeat(opt.id)}
                       >
                         {idx < 9 ? (
                           <Kbd variant="outline" className="mt-0.5 shrink-0">
@@ -1157,17 +1137,14 @@ function OrbitActionStageContent({
                             </span>
                           ) : null}
 
-                          {hintText ? (
-                            <span className="block text-xs leading-relaxed text-muted-foreground">
-                              {hintText}
+                          {optionDescription(action, opt).map((line) => (
+                            <span
+                              key={line}
+                              className="block text-xs leading-relaxed wrap-anywhere text-muted-foreground"
+                            >
+                              {line}
                             </span>
-                          ) : null}
-
-                          {rationaleText ? (
-                            <span className="block text-xs leading-relaxed text-foreground/75">
-                              {rationaleText}
-                            </span>
-                          ) : null}
+                          ))}
                         </span>
 
                         {isPicking ? <Spinner size="sm" className="mt-1 shrink-0" /> : null}
@@ -1178,7 +1155,9 @@ function OrbitActionStageContent({
               ) : (
                 /* No options and no steps -> calm hint pointing to Orbit's bottom floating composer */
                 <div className="rounded-xl border border-border/70 bg-muted/35 px-4 py-3.5 text-sm leading-relaxed text-muted-foreground">
-                  Type your answer below or ask about it first.
+                  {canAsk
+                    ? "Type your answer below or ask about it first."
+                    : "Type your answer below."}
                 </div>
               )}
 
@@ -1243,10 +1222,8 @@ function OrbitActionStageContent({
                   <Button
                     variant="ghost-muted"
                     size="sm"
-                    disabled={
-                      busy || actionSession.sideChat.loading || actionSession.sideChat.paused
-                    }
-                    onClick={() => actionSession.submitExplain(action)}
+                    disabled={!canExplain}
+                    onClick={explain}
                     className="w-full justify-start gap-2.5"
                   >
                     <SparklesIcon className="size-3.5 shrink-0" />
@@ -1381,17 +1358,9 @@ function OrbitActionStageContent({
                         onSelectPreset={(preset) => void snoozeAction(action, preset)}
                       />
                     </>
-                  ) : action.status !== "expired" && canReopenAction(action) ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void reopenAction(action)}
-                    >
-                      <RotateCcwIcon className="size-3.5" />
-                      <span>Reopen</span>
-                    </Button>
-                  ) : null}
+                  ) : (
+                    <ActionRecovery action={action} disabled={busy} />
+                  )}
                 </div>
               </div>
 
@@ -1453,7 +1422,7 @@ function OrbitActionStageContent({
                     onToggle={canAsk ? () => focusReply(!asking) : undefined}
                     sideChat={actionSession.sideChat}
                     attachedNote={actionSession.attachedNote}
-                    busy={busy || pickingOptionId !== null || background}
+                    busy={busy || pickingOptionId !== null || background || (!asking && replyHeld)}
                     onAnswer={(note) => resolveAction(action, { note })}
                     orbit
                   />

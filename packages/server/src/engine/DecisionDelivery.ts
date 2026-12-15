@@ -1,6 +1,8 @@
 import {
   EchoRpcError,
   WORKER_REPORT_SCHEMA_TAG,
+  actionSummaryContext,
+  workerThreadTitle,
   type Action,
   type ActionId,
   type EffectId,
@@ -10,6 +12,7 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import { isUserDenial } from "../AutomationDispatches.ts";
 import { redactCredentials } from "../redaction.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
@@ -73,9 +76,18 @@ function stillOffered(
     const command = action.evidence.find(
       (item) => item.kind === "command" && item.provenance.source === "t3_command",
     );
+    const liveCommand = redactCredentials(request.command ?? "");
+    if ((command?.kind === "command" ? command.command : "") !== liveCommand) return false;
+    // File and permission requests can describe their entire scope in the
+    // title and reason. Compare the same visible context as ActionFactory.
+    const ask = redactCredentials(
+      workerThreadTitle(request.title, payload.threadId) ?? "Worker needs approval",
+    );
+    const rendered = liveCommand ? [ask, liveCommand] : [ask];
     if (
-      (command?.kind === "command" ? command.command : "") !==
-      redactCredentials(request.command ?? "")
+      ask !== action.ask ||
+      actionSummaryContext(redactCredentials(request.detail), rendered, []) !==
+        actionSummaryContext(action.summary, rendered, [])
     )
       return false;
   }
@@ -288,7 +300,8 @@ export class DecisionDelivery {
       .run(state, threadId, revision, observed, nowIso(), row.id, row.state);
   }
   async dispatch(id: EffectId, recover = false) {
-    if (this.store.automationPause) return;
+    const pauseId = this.store.automationPause;
+    if (pauseId && (recover || this.store.automationDispatches.stopping)) return;
     const row = this.db.prepare("SELECT * FROM action_delivery WHERE id=?").get(id) as unknown as
       | Delivery
       | undefined;
@@ -296,6 +309,7 @@ export class DecisionDelivery {
     try {
       const effect = this.store.actions.getEffect(id);
       const action = this.store.actions.getAction(row.action_id);
+      if (pauseId && (!effect || !isUserDenial(action, effect.payload))) return;
       if (
         !action ||
         !effect ||
@@ -338,7 +352,12 @@ export class DecisionDelivery {
           return;
         }
       }
-      if (this.store.automationPause || !this.update(row, "sending")) return;
+      const currentPause = this.store.automationPause;
+      if (
+        (currentPause && (currentPause !== pauseId || this.store.automationDispatches.stopping)) ||
+        !this.update(row, "sending")
+      )
+        return;
       row.state = "sending";
       const result = await this.executor.dispatchPlannedEffect(row.actor, effect, action.spaceId);
       if (!this.db.isOpen) return;

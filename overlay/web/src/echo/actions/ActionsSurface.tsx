@@ -1,4 +1,5 @@
 import { ActionKindGlyph } from "./ActionKindGlyph";
+import { ActionRecovery } from "./ActionRecovery";
 import { ActionImpact } from "./ActionImpact";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
@@ -22,7 +23,6 @@ import {
   Maximize2Icon,
   MessageSquarePlusIcon,
   PaperclipIcon,
-  RotateCcwIcon,
   SearchIcon,
   SparklesIcon,
   TargetIcon,
@@ -61,8 +61,9 @@ import {
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
-  canReopenAction,
   resolveRecommendedOptionId,
+  optionDescription,
+  optionOnHold,
   type SnoozePreset,
 } from "./ActionView.logic";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
@@ -341,29 +342,6 @@ export function ActionsSurface({
     }
   };
 
-  const handleReopen = async (action: Action, sendUndoToThread: boolean) => {
-    if (busyActionId === action.id) return;
-    setBusyActionId(action.id);
-    try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
-        actionId: action.id,
-        sendUndoToThread,
-      });
-      toastManager.add({
-        title: sendUndoToThread ? "Undone and reopened" : "Action reopened",
-        description: action.ask,
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't reopen Action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      setBusyActionId(null);
-    }
-  };
-
   return (
     <div
       ref={surface}
@@ -544,36 +522,9 @@ export function ActionsSurface({
                           onSelectPreset={(preset) => void handleSnooze(action, preset)}
                         />
                       </>
-                    ) : !canReopenAction(action) ? null : action.status === "resolved" &&
-                      action.resolvedBy === "echo" ? (
-                      !action.undo?.undoneAt ? (
-                        <Button
-                          variant="ghost-muted"
-                          size="xs"
-                          disabled={isBusy}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void handleReopen(action, Boolean(action.undo?.instruction));
-                          }}
-                        >
-                          <RotateCcwIcon className="size-3" />
-                          <span>Undo</span>
-                        </Button>
-                      ) : null
-                    ) : action.status !== "expired" ? (
-                      <Button
-                        variant="ghost-muted"
-                        size="xs"
-                        disabled={isBusy}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleReopen(action, false);
-                        }}
-                      >
-                        <RotateCcwIcon className="size-3" />
-                        <span>Reopen</span>
-                      </Button>
-                    ) : null}
+                    ) : (
+                      <ActionRecovery action={action} disabled={isBusy} compact />
+                    )}
                   </div>
                 </li>
               );
@@ -621,7 +572,7 @@ export function ActionDetailSurface({
   const submitting = useRef(false);
 
   const action = state.actions.get(actionId) ?? null;
-  const { canAsk, canSavePermission } = useActionPermissions(action);
+  const { canAsk, canSavePermission, automation, replyHeld } = useActionPermissions(action);
   const sideChat = useActionSideChat({ actionId: action?.id ?? null });
 
   if (!action) {
@@ -664,7 +615,12 @@ export function ActionDetailSurface({
     try {
       const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
-        resolution: { optionId },
+        resolution: {
+          optionId,
+          ...(!decision && sideChat.attachedAnswer
+            ? { sideChatNote: sideChat.attachedAnswer }
+            : {}),
+        },
       });
       sideChat.clearAttached();
       toastManager.add(
@@ -738,63 +694,11 @@ export function ActionDetailSurface({
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
+      sideChat.clearAttached();
       toastManager.add({ title: "Action dismissed", description: action.ask });
     } catch (err) {
       toastManager.add({
         title: "Couldn't dismiss Action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      submitting.current = false;
-      setBusy(false);
-    }
-  };
-
-  const handleReopen = async (sendUndoToThread: boolean) => {
-    if (busy) return;
-    if (submitting.current) return;
-    submitting.current = true;
-    setBusy(true);
-    try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
-        actionId: action.id,
-        sendUndoToThread,
-      });
-      toastManager.add({
-        title: sendUndoToThread ? "Undone and reopened" : "Action reopened",
-        description: action.ask,
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't reopen Action",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      submitting.current = false;
-      setBusy(false);
-    }
-  };
-
-  const handleAskMeNextTime = async () => {
-    if (busy || !action.spaceId) return;
-    if (submitting.current) return;
-    submitting.current = true;
-    setBusy(true);
-    try {
-      await mutate(ECHO_RPC_METHODS.rulesCreate, {
-        spaceId: action.spaceId,
-        text: `Ask me before handling: ${action.ask}`,
-      });
-      toastManager.add({
-        title: "Echo will ask you next time",
-        description: "Added to this space's learned rules.",
-        type: "success",
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't save rule",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -956,6 +860,7 @@ export function ActionDetailSurface({
                 <ActionDecisionPanel
                   action={action}
                   canSavePermission={canSavePermission}
+                  automation={automation}
                   disabled={busy}
                   onChoose={(id) => void handleResolveOption(id)}
                   onOpenThread={() => {
@@ -971,7 +876,9 @@ export function ActionDetailSurface({
               ) : action.steps.length > 0 ? (
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="text-muted-foreground">
-                    This Action has {action.steps.length} steps to answer.
+                    {action.steps.length === 1
+                      ? "One question needs your answer."
+                      : `${action.steps.length} questions need your answers.`}
                   </span>
                   <Button size="xs" onClick={openFullPage}>
                     Answer in full view
@@ -979,13 +886,26 @@ export function ActionDetailSurface({
                 </div>
               ) : action.options.length > 0 ? (
                 <div className="space-y-1.5">
+                  {sideChat.attachedAnswer && (
+                    <div className="rounded-md bg-muted px-2.5 py-2 text-xs">
+                      <div className="flex items-center justify-between gap-2 font-medium">
+                        Attached to your answer
+                        <Button size="xs" variant="ghost-muted" onClick={sideChat.clearAttached}>
+                          Remove
+                        </Button>
+                      </div>
+                      <p className="max-h-24 overflow-y-auto whitespace-pre-wrap wrap-anywhere">
+                        {sideChat.attachedAnswer}
+                      </p>
+                    </div>
+                  )}
                   {action.options.map((opt) => {
                     const isRecommended = opt.id === recommendedOptionId;
                     return (
                       <button
                         key={opt.id}
                         type="button"
-                        disabled={busy}
+                        disabled={busy || replyHeld || optionOnHold(action, opt, automation)}
                         onClick={() => void handleResolveOption(opt.id)}
                         className={cn(
                           "flex w-full cursor-pointer flex-col gap-0.5 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50",
@@ -1001,11 +921,11 @@ export function ActionDetailSurface({
                             </span>
                           ) : null}
                         </span>
-                        {opt.hint ? (
-                          <span className="text-2xs wrap-anywhere text-muted-foreground">
-                            {opt.hint}
+                        {optionDescription(action, opt).map((line) => (
+                          <span key={line} className="text-2xs wrap-anywhere text-muted-foreground">
+                            {line}
                           </span>
-                        ) : null}
+                        ))}
                       </button>
                     );
                   })}
@@ -1122,62 +1042,16 @@ export function ActionDetailSurface({
                 </div>
               ) : null}
 
-              {canReopenAction(action) && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  {action.resolvedBy === "echo" ? (
-                    <>
-                      {!action.undo?.undoneAt ? (
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => void handleReopen(Boolean(action.undo?.instruction))}
-                        >
-                          <RotateCcwIcon className="size-3" />
-                          <span>Undo</span>
-                        </Button>
-                      ) : null}
-                      {action.spaceId !== null ? (
-                        <Button
-                          variant="ghost-muted"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => void handleAskMeNextTime()}
-                        >
-                          Ask me next time
-                        </Button>
-                      ) : null}
-                    </>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      disabled={busy}
-                      onClick={() => void handleReopen(false)}
-                    >
-                      <RotateCcwIcon className="size-3" />
-                      <span>Reopen</span>
-                    </Button>
-                  )}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                <ActionRecovery action={action} disabled={busy} />
+              </div>
             </div>
           ) : (
             <div className="space-y-2 rounded-xl border border-border bg-card p-3 text-xs">
               <p className="font-medium text-foreground">
                 {action.status === "dismissed" ? "Action dismissed" : "Action expired"}
               </p>
-              {action.status === "dismissed" && canReopenAction(action) ? (
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => void handleReopen(false)}
-                >
-                  <RotateCcwIcon className="size-3" />
-                  <span>Reopen</span>
-                </Button>
-              ) : null}
+              <ActionRecovery action={action} disabled={busy} />
             </div>
           )}
 
@@ -1193,7 +1067,13 @@ export function ActionDetailSurface({
 
           {/* Persisted Ask-first Q&A + Thread Side-Chat link */}
           {decision !== "manual" && (
-            <AskFirst sideChat={sideChat} readOnly={!canAsk} canAttach={false} />
+            <AskFirst
+              sideChat={sideChat}
+              readOnly={!canAsk}
+              canAttach={
+                isOpen && !decision && action.options.length > 0 && action.steps.length === 0
+              }
+            />
           )}
         </div>
       </ScrollArea>

@@ -1,4 +1,5 @@
 import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
+import { isUserDenial } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
 import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
 import {
@@ -495,6 +496,23 @@ export function createActionHandlers({
         };
       }
 
+      // An attached side-chat note is context, not a response to a worker.
+      // Never resolve the Action while leaving its native request unanswered.
+      if (
+        nativeRequest &&
+        action.kind === "input" &&
+        (effectToRun?.kind !== "answer_request" ||
+          (!effectToRun.text?.trim() &&
+            !Object.values(effectToRun.answers ?? {}).some(
+              (answer) => typeof answer === "string" && answer.trim(),
+            )))
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose an option or enter an answer for the worker.",
+        });
+      }
+
       const secretStepsOnly =
         answers && action.steps.length > 0 && action.steps.every((s) => s.kind === "secret");
       if (
@@ -822,7 +840,11 @@ export function createActionHandlers({
         };
         let continuation: { spaceId: SpaceId; reason: string; receipt: string } | null = null;
         const updated = store.actions.updateAction(actor, resolved, "action.resolved");
-        if (effectToRun && store.automationPause)
+        if (
+          effectToRun &&
+          store.automationPause &&
+          (store.automationDispatches.stopping || !isUserDenial(updated, effectToRun))
+        )
           throw new EchoRpcError({
             code: "conflict",
             reason: "Automation is paused. Resume it before sending this answer to a worker.",
@@ -1063,11 +1085,38 @@ export function createActionHandlers({
           });
         }
       }
-      if (payload.sendUndoToThread === true && action.environmentId && action.threadId) {
-        const undoInstruction =
-          action.undo?.instruction ??
-          action.undo?.description ??
-          "Please revert or adjust the previous automated decision.";
+      const sendUndo = payload.sendUndoToThread === true;
+      if (sendUndo) {
+        const undoInstruction = action.undo?.instruction?.trim();
+        if (
+          action.status !== "resolved" ||
+          action.resolvedBy !== "echo" ||
+          action.undo?.undoneAt ||
+          !undoInstruction ||
+          !action.environmentId ||
+          !action.threadId
+        )
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "No undo instruction is available for this worker. Reopen the Action instead.",
+          });
+        // Bind the corrective turn to the destination and instruction the
+        // user reviewed. Another device may already have resolved it again.
+        const expected = {
+          environmentId: action.environmentId,
+          threadId: action.threadId,
+          resolvedAt: action.resolvedAt,
+          instruction: undoInstruction,
+        };
+        if (
+          !payload.expectedUndo ||
+          canonicalJson(payload.expectedUndo) !== canonicalJson(expected)
+        ) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Review the current worker and correction before sending.",
+          });
+        }
         const undoRes = await executor.executeUndoMessage({
           actor,
           action,
@@ -1092,7 +1141,8 @@ export function createActionHandlers({
             snoozedUntil: null,
             resolvedBy: null,
             resolvedAt: null,
-            undo: action.undo ? { ...action.undo, undoneAt: nowIso() } : null,
+            resolution: null,
+            undo: sendUndo && action.undo ? { ...action.undo, undoneAt: nowIso() } : action.undo,
           },
           "action.reopened",
         ),

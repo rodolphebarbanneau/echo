@@ -641,6 +641,7 @@ describe("T3GatewayLive stopManagedThread and held-queue send_message", () => {
   it("upgrades bounded to full projection when queued Echo message is omitted and handles already-cancelled races honestly", async () => {
     const dispatched: Array<Record<string, unknown>> = [];
     let fullRequested = false;
+    let omitMessage = false;
     let cancelRaceMode: "already_cancelled" | "still_queued" = "already_cancelled";
     const runs: Array<Record<string, unknown>> = [
       {
@@ -683,14 +684,16 @@ describe("T3GatewayLive stopManagedThread and held-queue send_message", () => {
               projection: {
                 thread: { id: "thr_q", projectId: "proj_q", deletedAt: null },
                 runs,
-                messages: [
-                  {
-                    id: "msg_echo:full_1",
-                    threadId: "thr_q",
-                    role: "user",
-                    creationSource: "server",
-                  },
-                ],
+                messages: omitMessage
+                  ? []
+                  : [
+                      {
+                        id: "msg_echo:full_1",
+                        threadId: "thr_q",
+                        role: "user",
+                        creationSource: "server",
+                      },
+                    ],
               },
             }),
           );
@@ -731,6 +734,21 @@ describe("T3GatewayLive stopManagedThread and held-queue send_message", () => {
       await expect(gateway.stopManagedThread(shell, "cmd_full_2", () => {})).rejects.toThrow(
         /not queued/u,
       );
+
+      // Neither claim success nor cancel an unverified draft if the full
+      // snapshot also lacks the message. A retry must report the same gap.
+      omitMessage = true;
+      dispatched.length = 0;
+      await expect(gateway.stopManagedThread(shell, "cmd_full_3", () => {})).rejects.toThrow(
+        /messages needed/u,
+      );
+      await expect(
+        gateway.stopManagedThread(shell, "cmd_full_4", () => {}, {
+          heldOnly: true,
+          polledSession: null,
+        }),
+      ).rejects.toThrow(/messages needed/u);
+      expect(dispatched.map((d) => d.type)).toEqual(["thread.stop"]);
     } finally {
       db.close();
     }

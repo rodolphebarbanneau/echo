@@ -1,21 +1,64 @@
+import { useNavigate } from "@tanstack/react-router";
+import { ExternalLinkIcon } from "lucide-react";
+import { useActionPermissions } from "./useActionPermissions";
 import { workerLaunchMode, workerThreadTitle, type Action } from "@echo/contracts";
 import { useEcho, type EchoContextValue } from "../EchoProvider";
-import { runtimeModeConfig, useMessages, useT3Projects, useT3ThreadShells } from "../t3";
-import { actionDecision, describeActionEffect, isThreadDecision } from "./ActionView.logic";
+import { Button, runtimeModeConfig, useMessages, useT3Projects, useT3ThreadShells } from "../t3";
+import {
+  actionSettingsLink,
+  optionOnHold,
+  actionDecision,
+  describeActionEffect,
+  isThreadDecision,
+} from "./ActionView.logic";
 
 /** Show only operations attached to an actual selectable option. A stored
  * proposal alone does not grant authority to execute it. */
 export function ActionImpact({ action }: { readonly action: Action }) {
   const { state } = useEcho();
+  const navigate = useNavigate();
+  const settings = actionSettingsLink(action);
+  const { automation, replyHeld } = useActionPermissions(action);
+  const held =
+    action.status === "open" &&
+    (replyHeld || action.options.some((opt) => optionOnHold(action, opt, automation)));
   const projects = useT3Projects();
   const threads = useT3ThreadShells();
   return (
-    <ActionImpactDetails
-      action={action}
-      environments={state.environments}
-      projects={projects}
-      threads={threads}
-    />
+    <>
+      {settings && action.status === "open" && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="my-3 max-w-full"
+          onClick={() =>
+            void navigate({
+              to: "/settings/spaces",
+              search: { spaceId: action.spaceId ?? undefined },
+              hash: settings.hash,
+            })
+          }
+        >
+          <ExternalLinkIcon className="size-3.5" />
+          {settings.label}
+        </Button>
+      )}
+      {held && (
+        <p role="status" className="my-3 text-sm text-warning-foreground">
+          {automation === "stopping"
+            ? "Stopping workers. Replies are on hold."
+            : replyHeld
+              ? "Resume automation to send your reply to the worker."
+              : "Resume automation to approve or start work."}
+        </p>
+      )}
+      <ActionImpactDetails
+        action={action}
+        environments={state.environments}
+        projects={projects}
+        threads={threads}
+      />
+    </>
   );
 }
 

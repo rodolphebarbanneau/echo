@@ -1,4 +1,8 @@
-import { AutomationPausedError, isAutomationPausedError } from "../AutomationDispatches.ts";
+import {
+  AutomationPausedError,
+  isAutomationPausedError,
+  isUserDenial,
+} from "../AutomationDispatches.ts";
 import { assertReviewDispatch } from "./ReviewLoop.ts";
 import { assertWorkerLaunchMode, prepareWorkerEffect } from "./workerDispatch.ts";
 export { prepareWorkerEffect } from "./workerDispatch.ts";
@@ -592,6 +596,7 @@ export class EffectExecutor {
     const automatic = effect.actionId === null;
     let commandAccepted = false;
     let release: (() => void) | undefined;
+    let releaseFollowUp: (() => void) | undefined;
     try {
       if (effect.payload.kind === "send_message") {
         const managed = this.store.getManagedThread(
@@ -793,14 +798,18 @@ export class EffectExecutor {
           ? this.store.getThreadAssignment(payload.environmentId, payload.threadId)
           : null;
       assertReviewDispatch(this.store, effect);
-      if (this.store.automationPause)
+      const pauseId = this.store.automationPause;
+      if (pauseId && (this.store.automationDispatches.stopping || !isUserDenial(approval, payload)))
         throw new AutomationPausedError({ message: "Automation is paused." });
+      if (automatic && payload.kind === "send_message")
+        releaseFollowUp = this.budgets.reserveFollowUp(payload.environmentId, payload.threadId);
       release = this.store.automationDispatches.begin();
       const result = await this.gateway.executeEffect(
         payload,
         effect.t3CommandId,
         workerModel,
         spaceId,
+        pauseId,
       );
       if (payload.kind === "launch_thread" && !result.threadId)
         throw new Error("Worker launch returned no thread.");
@@ -957,6 +966,7 @@ export class EffectExecutor {
       }
       return { record: failed, error: message };
     } finally {
+      releaseFollowUp?.();
       release?.();
     }
   }

@@ -33,7 +33,10 @@ export function ActionContinuation({
   busy,
 }: {
   readonly action: Action;
-  readonly queue: ReturnType<typeof useActionQueue>;
+  readonly queue: Pick<
+    ReturnType<typeof useActionQueue>,
+    "origin" | "available" | "actions" | "advance" | "leave"
+  >;
   readonly drafts: {
     readonly question: string;
     readonly answer: string;
@@ -43,7 +46,18 @@ export function ActionContinuation({
 }) {
   const historical = queue.origin.collection.kind === "history";
   const stale = !historical && action.status !== "open" && !busy;
-  if (queue.available && !stale) {
+  // Direct links become history entries when an automatic resolution changes
+  // the digest and remounts the detail view. Keep the local text recoverable.
+  const stepAnswers = action.steps.flatMap((step) =>
+    step.kind !== "secret" && drafts.steps[step.id] && drafts.steps[step.id] !== step.draft
+      ? [drafts.steps[step.id]]
+      : [],
+  );
+  const unsent =
+    action.status !== "open" &&
+    !busy &&
+    (drafts.answer || drafts.question || stepAnswers.length > 0);
+  if (queue.available && !stale && !unsent) {
     if (!historical) return null;
     return (
       <Button variant="ghost-muted" size="xs" onClick={queue.leave}>
@@ -51,11 +65,6 @@ export function ActionContinuation({
       </Button>
     );
   }
-  const stepAnswers = action.steps.flatMap((step) =>
-    step.kind !== "secret" && drafts.steps[step.id] && drafts.steps[step.id] !== step.draft
-      ? [drafts.steps[step.id]]
-      : [],
-  );
   return (
     <div
       role="status"
@@ -66,7 +75,7 @@ export function ActionContinuation({
       ) : stale ? (
         <p>This Action was {action.status}. Review its status before continuing.</p>
       ) : null}
-      {stale && (drafts.answer || drafts.question || stepAnswers.length > 0) ? (
+      {unsent ? (
         <details>
           <summary className="cursor-pointer">Unsent drafts</summary>
           {drafts.answer ? (
@@ -89,7 +98,9 @@ export function ActionContinuation({
           ? "Return to Root"
           : stale && queue.actions.length
             ? "Continue"
-            : "Return"}
+            : queue.origin.returnTo?.panel
+              ? "Return to Actions"
+              : "Return"}
       </Button>
     </div>
   );

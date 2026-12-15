@@ -27,6 +27,7 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
+import { T3GatewayLive } from "../fleet/T3GatewayLive.ts";
 import type {
   GatewayThreadShell,
   OrchestratorWakeNotification,
@@ -346,6 +347,71 @@ async function settleDuringAnalysis({
 }
 
 describe("Worker delivery boundaries", () => {
+  it("rechecks management before a local send even if consent was restored", async () => {
+    const { h, space, shell } = await scenarioWorker("Implemented the first change.");
+    const { store, host } = h.engine;
+    const { environmentId, threadId } = shell;
+    const worker = store.getManagedThread(environmentId, threadId)!;
+    const ready = Promise.withResolvers<void>();
+    const sent: string[] = [];
+    const gateway = new T3GatewayLive(
+      {
+        ...host,
+        executeMasterEffect: async (_effect, commandId, _model, ensureRunning) => {
+          await ready.promise;
+          ensureRunning?.();
+          sent.push(commandId);
+          return { threadId };
+        },
+      },
+      store,
+    );
+    const send = (id: string) =>
+      gateway.executeEffect(
+        { kind: "send_message", environmentId, threadId, message: "Proceed" },
+        id,
+        undefined,
+        space.id,
+      );
+    const pending = send("original");
+    store.upsertManagedThread("test", { ...worker, managed: false });
+    store.upsertManagedThread("test", worker);
+    ready.resolve();
+    await expect(pending).rejects.toThrow(/assignment changed/u);
+    await send("fresh");
+    expect(sent).toEqual(["fresh"]);
+  });
+
+  it("counts parallel automatic follow-ups against the cap and releases failed sends", async () => {
+    const { h, space, shell } = await scenarioWorker("Implemented the first change.");
+    const { store, executor } = h.engine;
+    const { environmentId, threadId } = shell;
+    store.updatePolicy("test", space.id, {
+      handleSmallThings: true,
+      budgets: { ...store.getPolicy(space.id)!.budgets, maxAutoFollowUpsWithoutProgress: 1 },
+    });
+    const send = (message: string) =>
+      executor.proposeAutomatedEffect({
+        actor: "test",
+        spaceId: space.id,
+        wakeId: null,
+        payload: { kind: "send_message", environmentId, threadId, message },
+        askTitle: "Follow up",
+        summary: message,
+      });
+    h.setFailNextEffect(true);
+    const failed = await Promise.all([send("First"), send("Concurrent")]);
+    expect(failed[1]).toMatchObject({ outcome: "refused", reason: expect.stringContaining("1/1") });
+    expect(h.executedEffects).toHaveLength(1);
+    expect(store.getManagedThread(environmentId, threadId)?.autoFollowUps).toBe(0);
+
+    const accepted = await Promise.all([send("Retry"), send("Concurrent retry")]);
+    expect(accepted.map((result) => result.outcome)).toEqual(["executed", "refused"]);
+    expect(h.executedEffects).toHaveLength(2);
+    expect(store.getManagedThread(environmentId, threadId)?.autoFollowUps).toBe(1);
+    await expect(send("Over budget")).resolves.toMatchObject({ outcome: "refused" });
+  });
+
   it("preserves review and dependent steps across two settlements during slow analysis", async () => {
     const pending = Promise.withResolvers<unknown>();
     const text = "Deploy after the decision.";
@@ -1780,7 +1846,42 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       expect(h.executedEffects).toHaveLength(0);
       expect(h.engine.store.actions.getAction(action.id)?.status).toBe("open");
 
+      const control = ECHO_RPC_METHODS.orchestratorControlAutomation;
+      const paused = decision === "reject" || decision === "cancel";
+      if (paused) {
+        await h.engine.handleRpc(ADMIN_USER, control, { mutationId: "hold", operation: "pause" });
+        for (const optionId of ["approve", "acceptForSession", "acceptAlways"])
+          await expect(resolve(optionId, { optionId })).rejects.toThrow(/paused/u);
+        await expect(
+          h.engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.actionsResolve, {
+            actionId: action.id,
+            resolution: { optionId: decision },
+          }),
+        ).rejects.toMatchObject({ code: "insufficient_scope" });
+        if (decision === "cancel") {
+          const release = h.engine.store.automationDispatches.begin();
+          const stopping = h.engine.handleRpc(ADMIN_USER, control, {
+            mutationId: "stop",
+            operation: "stop",
+          });
+          try {
+            await expect(resolve("during-stop", { optionId: decision })).rejects.toThrow(/paused/u);
+          } finally {
+            release();
+            await stopping;
+          }
+        }
+        expect(h.engine.store.actions.getAction(action.id)?.status).toBe("open");
+        expect(h.executedEffects).toHaveLength(0);
+      }
+
       await resolve("explicit", { optionId: decision });
+      if (paused) {
+        await resolve("explicit", { optionId: decision });
+        expect(h.engine.store.automationPause).toBeTruthy();
+        expect(h.engine.store.pendingWakes()).toHaveLength(0);
+        expect(h.orchestratorWakeCalls).toHaveLength(0);
+      }
       expect(
         h.engine.store.database.db.prepare("SELECT run_id FROM action_delivery").get()?.run_id,
       ).toBe("request-run");
@@ -1830,12 +1931,19 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       resolvedAt: nowIso(),
     });
 
+    const expectedUndo = {
+      environmentId: unmanagedAction.environmentId,
+      threadId: unmanagedAction.threadId,
+      resolvedAt: unmanagedAction.resolvedAt,
+      instruction: "Revert yes",
+    };
     // Unmanaged thread MUST be refused without calling gateway.executeEffect!
     await expect(
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
         mutationId: "undo_unmanaged",
         actionId: unmanagedAction.id,
         sendUndoToThread: true,
+        expectedUndo,
       }),
     ).rejects.toThrow(/not managed|unmanaged/);
     expect(h.executedEffects).toHaveLength(0);
@@ -1857,7 +1965,34 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         mutationId: "undo_ok",
         actionId: unmanagedAction.id,
         sendUndoToThread: true,
+        expectedUndo,
       });
+    for (const changes of [
+      { undo: null },
+      { undo: { description: "Reopen this Action" } },
+      { undo: { description: "Undo", instruction: "   " } },
+      { undo: { description: "Undo", instruction: "Send something else" } },
+      { threadId: "different-thread" as ThreadId },
+      { threadId: null },
+      { environmentId: null },
+      { resolvedBy: "user" as const },
+      { undo: { description: "Undo", instruction: "Revert yes", undoneAt: nowIso() } },
+    ]) {
+      h.engine.store.actions.updateAction("test", { ...unmanagedAction, ...changes });
+      await expect(reopen()).rejects.toMatchObject({ code: "conflict" });
+      expect(h.engine.store.actions.getAction(unmanagedAction.id)?.status).toBe("resolved");
+    }
+    h.engine.store.actions.updateAction("test", unmanagedAction);
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, {
+        mutationId: "reopen_only",
+        actionId: unmanagedAction.id,
+        sendUndoToThread: false,
+      }),
+    ).resolves.toMatchObject({ status: "open", resolution: null, resolvedBy: null });
+    expect(h.engine.store.actions.getAction(unmanagedAction.id)?.undo?.undoneAt).toBeUndefined();
+    expect(h.executedEffects).toHaveLength(0);
+    h.engine.store.actions.updateAction("test", unmanagedAction);
     h.engine.database.db.exec(
       "CREATE TEMP TRIGGER fail_undo_receipt BEFORE INSERT ON client_mutation BEGIN SELECT RAISE(ABORT, 'undo receipt unavailable'); END;",
     );
@@ -1868,6 +2003,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const reopened = (await reopen()) as { status: string };
     expect(await reopen()).toEqual(reopened);
     expect(reopened.status).toBe("open");
+    expect(h.engine.store.actions.getAction(unmanagedAction.id)?.undo?.undoneAt).toBeTruthy();
     expect(h.executedEffects).toHaveLength(1);
     expect(h.executedEffects[0]?.kind).toBe("send_message");
     const snap = h.engine.store.getSnapshot();

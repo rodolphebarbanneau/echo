@@ -72,7 +72,7 @@ import {
 } from "../../scripts/shared/browser.ts";
 
 const { chromium } = loadPlaywright();
-const port = await getFreePort();
+let port = await getFreePort();
 const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-demo-check-"));
 const launchDemo = () => launchFixture(home, port);
 let server = launchDemo();
@@ -106,8 +106,8 @@ try {
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(link);
   await page.waitForURL((url) => url.pathname !== "/pair", { timeout: 60_000 });
-  const base = "http://127.0.0.1:" + port;
-  const demo = createDemoSession(page, base, home);
+  let base = new URL(link).origin;
+  let demo = createDemoSession(page, base, home);
   const controls = locateWorkspaceControls(page);
 
   await scenario(
@@ -232,8 +232,13 @@ try {
     () => verifyOrchestratorHostLoss(demo.page, base, stopServer),
   );
   await page.goto("about:blank");
+  // Windows can keep the old listener's port unavailable after shutdown.
+  // Keep the workspace, but verify persistence from a freshly paired origin.
+  port = await getFreePort();
   server = launchDemo();
   const restartLink = await waitForPairingLink();
+  base = new URL(restartLink).origin;
+  demo = createDemoSession(page, base, home);
   await page.context().clearCookies();
   await page.goto(restartLink);
   await page.waitForURL((url) => url.pathname !== "/pair", { timeout: 60_000 });
@@ -258,8 +263,9 @@ try {
     "A repository can be cloned and a plain folder opened as Projects, then reused across Spaces",
     () => verifyCloneAndFolderProjects(demo, controls),
   );
+  const spacePath = new URL(spaceUrl);
   await scenario("Navigation", "Space and Goal pickers stay usable with very long lists", () =>
-    verifyLongPickers(demo.page, spaceUrl),
+    verifyLongPickers(demo.page, base + spacePath.pathname + spacePath.search + spacePath.hash),
   );
   await scenario(
     "Boards",

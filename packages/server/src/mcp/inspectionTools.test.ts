@@ -490,11 +490,17 @@ describe("Space inspection", () => {
 
   it("blocks provider login files before dispatching a default read to a worker", async () => {
     const h = await setup();
-    h.move("C:\\example\\.codex\\");
-    await expect(
-      h.save({ wholeProject: false, locations: [{ kind: "file", path: "auth.json" }] }),
-    ).rejects.toMatchObject({ code: "invalid_input" });
-    expect((await h.read("AUTH.json")).status).toBe("inaccessible");
+    for (const root of [
+      "C:\\example\\.codex\\",
+      "C:\\example\\.codex\\skills\\..",
+      "/work/.codex/.",
+    ]) {
+      h.move(root);
+      await expect(
+        h.save({ wholeProject: false, locations: [{ kind: "file", path: "auth.json" }] }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      expect((await h.read("AUTH.json")).status).toBe("inaccessible");
+    }
     expect(h.reads()).toBe(0);
     expect((await h.read("AGENTS.md")).status).toBe("available");
   });
@@ -535,6 +541,27 @@ describe("Space inspection", () => {
       });
       expect((await h.read("notes.txt")).status).toBe("inaccessible");
     }
+    expect(h.reads()).toBe(0);
+  });
+
+  it("requires review when a Project linked inside a protected folder moves", async () => {
+    const h = await setup();
+    const target = { spaceId: h.spaceId, environmentId, projectId: "protected" };
+    h.move("/work/.git/subfolder");
+    await h.engine.handleRpc(admin, methods.spacesLinkProject, target);
+    h.move("/work/other");
+    expect(await h.engine.handleRpc(admin, methods.spacesInspectAccess, target)).toMatchObject({
+      approvedRoot: "/work/.git/subfolder",
+      workspaceRoot: "/work/other",
+      orchestrator: { status: "inaccessible" },
+    });
+    expect(
+      await h.call("echo_read_file", {
+        environmentId,
+        projectId: target.projectId,
+        relativePath: "notes.txt",
+      }),
+    ).toMatchObject({ status: "inaccessible" });
     expect(h.reads()).toBe(0);
   });
 

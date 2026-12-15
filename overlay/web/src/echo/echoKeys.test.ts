@@ -214,7 +214,7 @@ describe("echoKeys", () => {
 
   it("publishes accurate shortcut reference copy using Echo Action vocabulary", () => {
     const enterItem = SHORTCUT_ITEMS.find((item) => item.keys.includes("Enter"));
-    expect(enterItem?.label).toBe("Take recommended / first option");
+    expect(enterItem?.label).toBe("Choose a highlighted answer");
 
     for (const item of SHORTCUT_ITEMS) {
       expect(item.label.toLowerCase()).not.toContain("decision");

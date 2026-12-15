@@ -1,3 +1,4 @@
+import { reconcileActionAttachments } from "./actions/actionDiscussionState";
 import { EchoConnection, createMutationId } from "@echo/client/connection";
 import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
 import type { EchoRpcMethod, EnvironmentId } from "@echo/contracts";
@@ -223,6 +224,11 @@ function EchoConnectionSession({
       : resolvedTarget.kind === "none"
         ? null
         : primaryEnvironmentId);
+
+  useEffect(() => {
+    if (activeHostEnvironmentId && state.hydrated)
+      reconcileActionAttachments(activeHostEnvironmentId, state.actions);
+  }, [activeHostEnvironmentId, state.hydrated, state.actions]);
 
   const entries = useWorkspaceStore((s) => s.profile.entries);
   const [hostIds] = useState(

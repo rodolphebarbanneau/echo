@@ -191,6 +191,18 @@ it("counts a newly drafted document once without treating its contents as a deci
   expect(store.actions.listActions()).toHaveLength(0);
 });
 
+it.each([
+  "I haven't verified the venue.",
+  "I did not finish the booking. It is not confirmed or scheduled.",
+  "Je n’ai toujours pas terminé le dossier.",
+])("keeps the follow-up limit after negative progress: %s", (message) => {
+  const { store, environmentId, threadId, capture } = fixture();
+  const managed = () => store.getManagedThread(environmentId, threadId)!;
+  store.upsertManagedThread("test", { ...managed(), autoFollowUps: 2 });
+  capture("negative", message);
+  expect(managed().autoFollowUps).toBe(2);
+});
+
 it("routes only the user's decision from concurrent worker reports and deduplicates replay", () => {
   const { store, capture } = fixture();
   const reports = [
@@ -325,6 +337,41 @@ it("does not guess between two grouped choices with the same wording", () => {
   expect(store.actions.listActions()).toHaveLength(2);
 });
 
+it.each([true, false])(
+  "keeps a single choice closed on a prose replay with allowCustom=%s",
+  (allowCustom) => {
+    const { store, capture } = fixture();
+    const report = {
+      version: 1,
+      outcome: "partial",
+      summary: "The venue needs a date.",
+      changes: [],
+      verification: [],
+      evidence: [],
+      blockers: [],
+      nextSteps: [],
+      decisions: [
+        {
+          key: "date",
+          question: "Quelle date ?",
+          allowCustom,
+          options: [{ key: "mon", label: "Lundi" }],
+          evidenceKeys: [],
+        },
+      ],
+    };
+    capture("first", "", report);
+    const [original] = store.actions.listActions();
+    store.actions.updateAction("test", { ...original!, status: "dismissed" });
+    const replay = capture("second", "Quelle date?");
+    expect(replay.items[0]?.disposition?.reference).toBe(original?.id);
+    expect(store.actions.listActions()).toHaveLength(1);
+    report.decisions[0]!.options.push({ key: "wed", label: "Mercredi" });
+    capture("third", "", report);
+    expect(store.actions.listActions()).toHaveLength(2);
+  },
+);
+
 it("reissues questions after the original group and the individual action expire", () => {
   const { store, capture } = fixture();
   capture("first", "Which city? Which day?");
@@ -382,6 +429,57 @@ it("resumes reading decisions after a blank line ends a draft", () => {
     { text: "Should I send the draft?" },
   ]);
   expect(store.actions.listActions()).toMatchObject([{ ask: "Should I send the draft?" }]);
+});
+
+it("keeps decisions to send a message separate from its recipient's questions", () => {
+  const { store, capture } = fixture();
+  capture(
+    "first",
+    [
+      "Questions for the customer:",
+      "Which plan would you prefer?",
+      "",
+      "Can I send the email to the customer?",
+      "Veux-tu que j’envoie le message au client ?",
+    ].join("\n"),
+  );
+  expect(store.actions.listActions()).toMatchObject([
+    {
+      summary: "",
+      steps: [
+        { question: "Can I send the email to the customer?" },
+        { question: "Veux-tu que j’envoie le message au client ?" },
+      ],
+    },
+  ]);
+});
+
+it("separates adjacent bold questions and suppresses answered ones", () => {
+  const { store, capture } = fixture();
+  capture("first", "**Which venue?** **Quel jour ?**");
+  capture("second", "**Should I reserve a taxi?** No, a shuttle is included.");
+  expect(store.actions.listActions()).toMatchObject([
+    {
+      summary: "",
+      steps: [{ question: "Which venue?" }, { question: "Quel jour ?" }],
+    },
+  ]);
+});
+
+it("does not forward a question answered on the following line", () => {
+  const { store, capture } = fixture();
+  capture(
+    "first",
+    [
+      "Should we reserve a table?",
+      "Answer: No, dinner is included.",
+      "Faut-il louer une voiture ?",
+      "Réponse : Non, une navette est prévue.",
+      "Quelle date ?",
+      "Réponse :",
+    ].join("\n"),
+  );
+  expect(store.actions.listActions()).toMatchObject([{ ask: "Quelle date ?", summary: "" }]);
 });
 
 it("keeps one snoozed recovery for consecutive stalled runs and resumes all outstanding work", () => {

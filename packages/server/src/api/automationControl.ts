@@ -134,11 +134,11 @@ async function interruptWorkspace(
 
 export function automationControl(services: AutomationServices) {
   const { store } = services;
-  let stopping = false;
+  const { automationDispatches } = store;
   return async ({ actor, payload, commit }: RpcRequest) => {
     const operation = requireRpcString(payload, "operation");
     requireRpcString(payload, "mutationId");
-    if (stopping)
+    if (automationDispatches.stopping)
       throw new EchoRpcError({ code: "conflict", reason: "Stop all is still in progress." });
     if (operation === "resume") {
       const expectedPause = requireRpcString(payload, "pauseId");
@@ -167,13 +167,13 @@ export function automationControl(services: AutomationServices) {
     }
     // Persist the hold before any I/O. A failed stop or a host restart must
     // never turn automation back on. Only an explicit resume can do that.
-    stopping = true;
+    automationDispatches.stopping = true;
     try {
       store.setAutomationPause(actor, pauseId);
       services.hold(true);
       return await interruptWorkspace(services, actor, pauseId);
     } finally {
-      stopping = false;
+      automationDispatches.stopping = false;
     }
   };
 }

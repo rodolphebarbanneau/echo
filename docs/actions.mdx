@@ -17,11 +17,9 @@ Read the question, its Space and the source thread or Goal. Expand **What happen
 | **Failed** | What ran, what changed and whether a retry could repeat an effect. Use **Have Echo investigate** where offered. |
 | **Goal or policy proposal** | Whether the suggestion changes a condition, starts or stops work, or changes future approvals. |
 
-**Recommended** points to a suggested choice. Clicking a choice or pressing **Enter** on an eligible single-step Action can send the answer immediately.
+**Recommended** marks a suggestion. Choosing an option can send the answer immediately. On a single-step question without an attached operation, **Enter** can send the recommended answer. It never picks an approval just because it comes first.
 
 ## Answer a worker permission request
-
-On Alpha 12 and earlier, open the worker thread if Echo doesn’t show all the choices. Newer builds also support session and persistent approvals in Actions.
 
 You can answer supported permission requests directly in **Actions**. Check the command and its target first. Echo leaves the decision unselected, even if a provider recommends an option.
 
@@ -60,7 +58,7 @@ Choose **I’ll do it myself** when offered to keep the task in your hands. Comp
 - **Snooze** chooses a later time. A thread change can wake the Action early. Find it under **Actions → Snoozed** and use **Wake** or **Change time**.
 - **Dismiss** removes the request without sending an answer. Dependent work may stop. Use an explicit decline when the worker needs a response.
 - In the Orchestrator's **Actions**, search previous decisions. Filter by **By you**, **By Echo** or **Dismissed or expired**. Review the saved answer and attached context.
-- Where available, **Reopen** or **Undo** brings a decision back for review. Check external effects separately. Reopening an Action cannot guarantee reversal of a published package, command or merge.
+- **Reopen** puts an eligible decision back in your queue. If Echo has a corrective instruction for a worker, **Undo…** lets you review it and choose **Reopen only** or **Reopen and send**. Check the worker’s result before assuming a published package, command or merge was reversed.
 
 ## Check delivery
 

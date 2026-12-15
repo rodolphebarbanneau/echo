@@ -68,6 +68,7 @@ function main(): void {
         "src/components/settings/EnvironmentsMap.browser.test.tsx",
         "src/echo/fleet/AddMachineDialog.browser.test.tsx",
         "src/echo/actions/ActionDecisionPanel.browser.test.tsx",
+        "src/echo/actions/ActionDrafts.browser.test.tsx",
         "src/echo/actions/AskFirst.browser.test.tsx",
         "src/echo/orchestrator/AutomationControls.browser.test.tsx",
         "src/echo/settings/RootBudgetsSection.browser.test.tsx",

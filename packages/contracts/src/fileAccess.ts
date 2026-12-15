@@ -9,7 +9,14 @@ const credentialFile =
   /(?:^|\/)(?:\.git-credentials|\.config\/git\/credentials|(?:\.config\/gh|github cli)\/hosts\.yml|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.local\/share\/opencode\/auth\.json)$/iu;
 
 export function isProjectCredentialFile(path: string, workspaceRoot = "") {
-  return credentialFile.test((workspaceRoot + "/" + path).replace(/[\\/]+/gu, "/"));
+  // Only resolve dot segments in the machine's root. The requested path must
+  // still pass the literal relative-path checks below.
+  const root: string[] = [];
+  for (const part of workspaceRoot.split(/[\\/]+/u)) {
+    if (part === "..") root.pop();
+    else if (part && part !== ".") root.push(part);
+  }
+  return credentialFile.test(root.join("/") + "/" + path.replace(/[\\/]+/gu, "/"));
 }
 
 // Project roots are native absolute paths and may come from a different OS.

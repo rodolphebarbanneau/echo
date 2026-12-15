@@ -470,6 +470,17 @@ export async function verifyActionPager(
     .waitFor();
   const optionsToggle = page.getByRole("button", { name: /Show 3 options/ });
   await optionsToggle.waitFor();
+  // A collapsed approval must never choose the first option implicitly.
+  const consumed = await page.evaluate(() => {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    return ["Enter", "1"].filter(
+      (key) =>
+        !document.body.dispatchEvent(
+          new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+        ),
+    );
+  });
+  assert.deepEqual(consumed, [], "Collapsed options must ignore implicit picks");
   await verifyActionReplyCorners(page);
   await shot(page, "10-compact-pager");
   const questionBox = await page.locator("article h1").boundingBox();
@@ -604,6 +615,13 @@ export async function verifyStepAnswers(
   await reply.fill("15% traffic");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator("[data-orbit-action-stage][data-stacked]").waitFor();
+  await page.getByRole("button", { name: "Jump to questions" }).click();
+  assert(
+    await wizard.evaluate(
+      (node) => node.closest('[aria-label="Answer questions"]') === document.activeElement,
+    ),
+    "Jump link must focus the question group",
+  );
   await reply.blur();
   await reply.focus();
   assert(

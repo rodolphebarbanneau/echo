@@ -1,4 +1,4 @@
-import type { Action } from "@echo/contracts";
+import type { Action, ActionResolution, ActionStep } from "@echo/contracts";
 import {
   ArrowLeftIcon,
   ArrowUpIcon,
@@ -7,7 +7,8 @@ import {
   ReplyIcon,
   XIcon,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useRef, type SetStateAction } from "react";
+import { create } from "zustand";
 import { useEcho } from "../EchoProvider";
 import { shouldIgnoreEchoKey } from "../echoKeys";
 import { useHoldToTalk } from "../orchestrator/useHoldToTalk";
@@ -22,6 +23,7 @@ import {
   TextFieldSpeechControls,
   Textarea,
   composerMainSurfaceClassName,
+  useMediaQuery,
   type TextFieldSpeech,
 } from "../t3";
 import type { ActionSideChatController } from "./AskFirst";
@@ -31,46 +33,102 @@ import type { useStepWizard } from "./useStepWizard";
 interface Draft {
   readonly question: string;
   readonly answer: string;
-  readonly stepDrafts: StepDrafts;
+  readonly edits: StepDrafts;
   readonly stepIndex: number;
 }
 
-// In-memory only. A worker's private input is never echoed into a draft.
-const drafts = new Map<string, Draft>();
+const emptyDraft: Draft = { question: "", answer: "", edits: {}, stepIndex: 0 };
+// In-memory only. Share edits between layouts, including acknowledgements
+// that arrive after the submitting view unmounts.
+const useDraftCache = create<ReadonlyMap<string, Draft>>(() => new Map());
+
+function updateDraft(key: string, change: (current: Draft) => Draft) {
+  useDraftCache.setState((cache) => {
+    const current = cache.get(key) ?? emptyDraft;
+    const next = change(current);
+    if (current === next) return cache;
+    const drafts = new Map(cache);
+    drafts.delete(key);
+    if (next.question || next.answer || next.stepIndex || Object.keys(next.edits).length) {
+      drafts.set(key, next);
+    }
+    if (drafts.size > 100) drafts.delete(drafts.keys().next().value!);
+    return drafts;
+  }, true);
+}
+
+function stepKey(step: ActionStep) {
+  return JSON.stringify([step.id, step.kind, step.question]);
+}
 
 export function useActionDrafts(action: Action | null) {
   const { activeHostEnvironmentId } = useEcho();
-  const key = JSON.stringify([activeHostEnvironmentId, action?.id, action?.payloadDigest]);
-  const [question, setQuestion] = useState(() => drafts.get(key)?.question ?? "");
-  const [answer, setAnswer] = useState(() => drafts.get(key)?.answer ?? "");
-  const [stepIndex, setStepIndex] = useState(() => drafts.get(key)?.stepIndex ?? 0);
-  const [stepDrafts, setStepDrafts] = useState<StepDrafts>(
-    () => drafts.get(key)?.stepDrafts ?? initialStepDrafts(action?.steps ?? []),
+  return useHostActionDrafts(activeHostEnvironmentId, action);
+}
+
+export function useHostActionDrafts(host: string | null, action: Action | null) {
+  // Echo adds an effect digest when it answers a native question. Recover the
+  // old draft only in the settled view. Live proposals always use their own key.
+  const handled =
+    action?.status === "resolved" &&
+    action.resolvedBy === "echo" &&
+    (action.source === "t3_request" || action.source === "t3_workflow");
+  const key = JSON.stringify([
+    host,
+    action?.id,
+    action?.createdAt,
+    handled ? null : action?.payloadDigest,
+  ]);
+  const { question, answer, edits, stepIndex } = useDraftCache(
+    (cache) => cache.get(key) ?? emptyDraft,
   );
-  const steps = stepAnswers(action?.steps ?? [], stepDrafts);
-  const actionId = action?.id;
-  useLayoutEffect(() => {
-    drafts.delete(key);
-    if (actionId && (question || answer || stepIndex || Object.keys(stepDrafts).length)) {
-      drafts.set(key, { question, answer, stepDrafts, stepIndex });
+  const fields = action?.steps ?? [];
+  // Derive defaults from the latest projection. A deliberate edit (including
+  // clearing the field) wins over later suggestions for the same question.
+  const stepDrafts = initialStepDrafts(fields);
+  for (const step of fields) {
+    const edit = edits[stepKey(step)];
+    if (edit) stepDrafts[step.id] = edit;
+  }
+  const setStepDrafts = (update: SetStateAction<StepDrafts>) => {
+    const next = typeof update === "function" ? update(stepDrafts) : update;
+    const changes: StepDrafts = {};
+    for (const step of fields) {
+      if (step.kind === "secret" || step.kind === "native" || !Object.hasOwn(next, step.id))
+        continue;
+      const id = stepKey(step);
+      if (edits[id] || next[step.id] !== stepDrafts[step.id]) changes[id] = next[step.id]!;
     }
-    if (drafts.size > 100) drafts.delete(drafts.keys().next().value!);
-  }, [key, actionId, question, answer, stepDrafts, stepIndex]);
-  const clearAnswer = () => {
-    drafts.delete(key);
-    setAnswer("");
-    setStepDrafts({});
-    setStepIndex(0);
+    updateDraft(key, (current) => ({ ...current, edits: changes }));
+  };
+  const setStepIndex = (index: number) => {
+    updateDraft(key, (current) =>
+      current.stepIndex === index ? current : { ...current, stepIndex: index },
+    );
+  };
+  const clearAnswer = (sent: ActionResolution) => {
+    // Choosing an option sends neither the text in the composer nor form edits.
+    if (sent.note === undefined && sent.answers === undefined) return;
+    updateDraft(key, (current) => ({
+      ...current,
+      ...(sent.note !== undefined && current.answer === answer ? { answer: "" } : {}),
+      ...(sent.answers !== undefined && current.edits === edits
+        ? { edits: emptyDraft.edits, stepIndex: 0 }
+        : {}),
+    }));
   };
   const inputRef = useRef<HTMLTextAreaElement>(null);
   return {
     question,
-    setQuestion,
+    setQuestion: (value: string) =>
+      updateDraft(key, (current) => ({ ...current, question: value })),
     clearSentQuestion: (sent: string) =>
-      setQuestion((current) => (current.trim() === sent ? "" : current)),
+      updateDraft(key, (current) =>
+        current.question.trim() === sent ? { ...current, question: "" } : current,
+      ),
     answer,
-    setAnswer,
-    steps,
+    setAnswer: (value: string) => updateDraft(key, (current) => ({ ...current, answer: value })),
+    steps: stepAnswers(fields, stepDrafts),
     stepDrafts,
     setStepDrafts,
     stepIndex,
@@ -125,7 +183,7 @@ export function ActionReply({
   asking,
   onToggle,
   sideChat,
-  attachedNote,
+  attachedNote = sideChat.attachedAnswer,
   busy,
   onAnswer,
   orbit = false,
@@ -136,12 +194,13 @@ export function ActionReply({
   readonly asking: boolean;
   readonly onToggle: (() => void) | undefined;
   readonly sideChat: ActionSideChatController;
-  readonly attachedNote: string | null;
+  readonly attachedNote?: string | null;
   readonly busy: boolean;
   readonly onAnswer: (text: string) => Promise<void>;
   readonly orbit?: boolean;
 }) {
   const { activeHostEnvironmentId } = useEcho();
+  const rows = useMediaQuery("(max-width: 40rem), (max-height: 34rem)") ? 1 : 2;
   const environmentId = activeHostEnvironmentId ?? action.environmentId;
   const step = asking ? null : editor;
   // Keep the draft recoverable while showing the sent question only once, in the thread.
@@ -188,8 +247,8 @@ export function ActionReply({
           <Textarea
             ref={drafts.inputRef}
             unstyled
-            rows={2}
-            style={{ minHeight: "round(up, 2lh, 1px)" }}
+            rows={rows}
+            style={{ minHeight: `round(up, ${rows}lh, 1px)` }}
             aria-label={asking ? "Question about this Action" : "Answer in your own words"}
             aria-describedby={step?.questionId}
             placeholder={

@@ -16,7 +16,7 @@ import {
   type GoalId,
   type ThreadId,
 } from "@echo/contracts";
-import { useMatches, useNavigate, useRouterState } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { FolderPlusIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { EchoOfflineBanner, useEcho } from "../EchoProvider";
@@ -248,18 +248,11 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   );
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
 
-  // Derive search string atomically from useMatches() so opening Settings/Usage never races useLocation()
-  const liveMatchSearchStr = useMatches({
-    select: (matches) => serializeRouteSearch(matches.at(-1)?.search),
-  });
   const backgroundWorkspaceSearch = useBackgroundRouteStore((s) => s.lastWorkspaceSearch);
-  const parsedSearch = parseSearchString(
-    background ? backgroundWorkspaceSearch : liveMatchSearchStr,
-  );
 
-  // Track the committed location matching this Orbit pathname so same-pathname
-  // navigations and history back/forward restore per-entry visits without clobbering
-  // outgoing state or reacting while Orbit sits inert behind Settings/Usage modals.
+  // The face and its history key must come from the same location. Matches can
+  // already show the Board while resolvedLocation still points at Overview.
+  // In that interval a shortcut would update the outgoing visit and be lost.
   const shownLocation = useRouterState({
     select: (routerState) => {
       if (background) return null;
@@ -272,6 +265,10 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
         : null;
     },
   });
+  const shownSearch = shownLocation
+    ? serializeRouteSearch(shownLocation.search)
+    : backgroundWorkspaceSearch;
+  const parsedSearch = parseSearchString(shownSearch);
   const historyKey = shownLocation?.state.__TSR_key ?? null;
   const visitStorageKey = historyKey ? JSON.stringify([activeHostEnvironmentId, historyKey]) : null;
   const entryKey =
@@ -862,7 +859,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
   };
 
   const openBreadcrumbRoot = () => {
-    if (level === "root" && face === "orbit" && liveMatchSearchStr === "") {
+    if (level === "root" && face === "orbit" && shownSearch === "") {
       if (showConversation) closeConversation();
       else handleCalm();
       return;
@@ -880,7 +877,7 @@ function OrbitContent({ target, background = false }: OrbitViewProps) {
       level === "space" &&
       activeSpace?.id === spaceId &&
       face === "orbit" &&
-      liveMatchSearchStr === ""
+      shownSearch === ""
     ) {
       if (showConversation) closeConversation();
       else handleCalm();

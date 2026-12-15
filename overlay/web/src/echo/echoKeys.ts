@@ -31,7 +31,7 @@ export interface EchoShortcutReferenceItem {
 export const SHORTCUT_ITEMS: ReadonlyArray<EchoShortcutReferenceItem> = [
   { keys: ["J", "K"], label: "Next / previous Action", group: "Triage" },
   { keys: ["1–9"], label: "Pick option", group: "Triage" },
-  { keys: ["Enter"], label: "Take recommended / first option", group: "Triage" },
+  { keys: ["Enter"], label: "Choose a highlighted answer", group: "Triage" },
   { keys: ["R"], label: "Answer in your own words", group: "Triage" },
   { keys: ["A"], label: "Ask first", group: "Triage" },
   { keys: ["X"], label: "Explain Action", group: "Triage" },

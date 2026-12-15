@@ -1,5 +1,5 @@
 import type { Action } from "@echo/contracts";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import type { useActionDrafts } from "./ActionReply";
 import { acceptsStepText, isStepDone, nextUnanswered } from "./actionSteps";
 
@@ -12,7 +12,9 @@ export function useStepWizard(
   onSubmit: (action: Action, answers: Record<string, string>) => Promise<void>,
 ) {
   const steps = action?.steps ?? [];
-  const { stepIndex, setStepIndex, steps: answers, stepDrafts, setStepDrafts } = drafts;
+  const { setStepIndex, steps: answers, stepDrafts, setStepDrafts } = drafts;
+  // Enrichment can replace a multi-step request with a shorter form.
+  const stepIndex = Math.min(drafts.stepIndex, Math.max(0, steps.length - 1));
   const [secretConfirmed, setSecretConfirmed] = useState<ReadonlySet<string>>(() => new Set());
   const [pickingChoice, setPickingChoice] = useState<string | null>(null);
   const current = steps[stepIndex];
@@ -41,6 +43,7 @@ export function useStepWizard(
     setPickingChoice(selected);
   };
 
+  const advanceAfterPick = useEffectEvent((index: number) => setStepIndex(index));
   // Give an explicit pick a short visual beat. A pick may advance, never submit.
   // Typing, switching to Ask, navigating or unmounting cancels the advance.
   useEffect(() => {
@@ -48,11 +51,11 @@ export function useStepWizard(
     const timer = setTimeout(() => {
       setPickingChoice(null);
       if (disabled) return;
-      if (next !== null) setStepIndex(next);
-      else if (!isLast) setStepIndex(stepIndex + 1);
+      if (next !== null) advanceAfterPick(next);
+      else if (!isLast) advanceAfterPick(stepIndex + 1);
     }, 180);
     return () => clearTimeout(timer);
-  }, [pickingChoice, disabled, next, isLast, stepIndex, setStepIndex]);
+  }, [pickingChoice, disabled, next, isLast, stepIndex]);
 
   const advance = async () => {
     if (!action || !canContinue) return;

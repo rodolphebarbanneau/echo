@@ -109,6 +109,8 @@ export class WakeDispatcher {
   private readonly maxDeliveryAttempts: number;
   private readonly parked = new Map<string, ParkedDelivery>();
   private readonly holds = new Map<SpaceId | null, DeliveryHold>();
+  // A delivery receipt clears transport backoff, but the native turn can still fail.
+  private readonly failedTurns = new Map<SpaceId | null, number>();
   private readonly onIdle: WakeDispatcherOptions["onIdle"];
   private readonly ensureInitialThread: WakeDispatcherOptions["ensureInitialThread"];
   private readonly buckets = new Map<SpaceId | null, PendingBucket>();
@@ -416,6 +418,7 @@ export class WakeDispatcher {
 
   /** Restart a bounded retry series only for explicitly released or unsent work. */
   retryDelivery(spaceId: SpaceId | null): void {
+    this.failedTurns.delete(spaceId);
     const hold = this.holds.get(spaceId);
     if (hold) {
       hold.failures = 0;
@@ -456,18 +459,18 @@ export class WakeDispatcher {
     }
     this.store.atomic(() => {
       this.store.saveWake("system:wake_dispatcher", unconfirmed);
-      this.reportDelivery(wake, key, detail, true);
+      this.reportDelivery(wake, key, "uncertain", detail);
     });
     return unconfirmed;
   }
 
-  private deliveryFailed(spaceId: SpaceId | null): DeliveryHold {
+  private deliveryFailed(spaceId: SpaceId | null, turnFailures?: number): DeliveryHold {
     const hold = this.holds.get(spaceId) ?? {
       failures: 0,
       retryAt: 0,
       alertKey: null,
     };
-    hold.failures += 1;
+    hold.failures = turnFailures ?? hold.failures + 1;
     hold.retryAt =
       epochMillis() +
       Math.min(
@@ -501,18 +504,25 @@ export class WakeDispatcher {
   private reportDelivery(
     wake: WakeRecord,
     dedupeKey: string,
-    detail: string,
-    uncertain: boolean,
+    failure: "uncertain" | "undelivered" | "turn",
+    detail?: string,
   ): void {
     const spaceId = wake.spaceId;
     const name = spaceId ? this.store.getSpace(spaceId)?.name : null;
     const scope = name ? ` for ${name}` : "";
-    const ask = uncertain
-      ? `Check the Orchestrator${scope}: an update may not have arrived`
-      : `Orchestrator updates are not being delivered${scope}`;
-    const summary = uncertain
-      ? `Delivery could not be confirmed (${detail}). This update is on hold. Check the Orchestrator conversation before sending again, because a second turn could repeat the work.\n\n${cutUtf16Safe(redactCredentials(wake.reason), 600)}`
-      : `Repeated delivery attempts failed (${detail}). Nothing reached the Orchestrator, no wake budget was used and the queued updates are kept. Echo stopped retrying on a timer and tries again when new work arrives. Check the Orchestrator account and model on the Master.`;
+    const uncertain = failure === "uncertain";
+    const ask =
+      failure === "turn"
+        ? `Orchestrator turns keep failing${scope}`
+        : uncertain
+          ? `Check the Orchestrator${scope}: an update may not have arrived`
+          : `Orchestrator updates are not being delivered${scope}`;
+    const summary =
+      failure === "turn"
+        ? "The Orchestrator accepted the updates, but its turns failed repeatedly. Echo kept the pending work and stopped timed retries. New work can trigger another attempt. Check the conversation and provider before retrying."
+        : uncertain
+          ? `Delivery could not be confirmed (${detail}). This update is on hold. Check the Orchestrator conversation before sending again, because a second turn could repeat the work.\n\n${cutUtf16Safe(redactCredentials(wake.reason), 600)}`
+          : `Repeated delivery attempts failed (${detail}). Nothing reached the Orchestrator, no wake budget was used and the queued updates are kept. Echo stopped retrying on a timer and tries again when new work arrives. Check the Orchestrator account and model on the Master.`;
     const existing = this.store.actions.findActionByDedupeKey(dedupeKey);
     if (
       existing &&
@@ -586,13 +596,34 @@ export class WakeDispatcher {
       });
       this.inFlight.delete(spaceId);
     }
-    if (entry?.wake.status === "delivered") this.inbox.recover();
+    if (entry?.wake.status === "delivered") {
+      this.inbox.recover();
+      if (status === "failed") this.backOffFailedTurn(entry.wake);
+      else this.failedTurns.delete(spaceId);
+    }
     // Process the matching completion even when a different update is waiting.
     // The native event can arrive before or after the dispatch receipt.
     const flushNext = this.buckets.has(spaceId);
     if (entry && status !== "cancelled") this.onIdle?.(entry.wake, status === "failed");
     if (flushNext) void this.flushScope(spaceId);
     return entry?.wake ?? null;
+  }
+
+  private backOffFailedTurn(wake: WakeRecord): void {
+    const { spaceId } = wake;
+    const failures = (this.failedTurns.get(spaceId) ?? 0) + 1;
+    this.failedTurns.set(spaceId, failures);
+    // Let a transient failure recover once immediately. Repeated failures must
+    // pace the recovered inbox work without consuming its no-progress attempts.
+    const pending = this.buckets.get(spaceId);
+    if (!pending || (failures === 1 && failures < this.maxDeliveryAttempts)) return;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = null;
+    const hold = this.deliveryFailed(spaceId, failures);
+    if (failures >= this.maxDeliveryAttempts) {
+      hold.alertKey = "wake_delivery:" + (spaceId ?? "root") + ":retry:" + wake.id;
+      this.reportDelivery(wake, hold.alertKey, "turn");
+    }
   }
 
   recordToolCall(
@@ -648,7 +679,11 @@ export class WakeDispatcher {
     if (!pending || this.inFlight.has(spaceId)) return null;
     // A settlement or an unrelated flush must not turn a delivery backoff into a loop.
     const held = this.holds.get(spaceId);
-    if (held && !due && epochMillis() < held.retryAt) {
+    if (
+      held &&
+      !due &&
+      (held.failures >= this.maxDeliveryAttempts || epochMillis() < held.retryAt)
+    ) {
       if (!pending.timer && held.failures < this.maxDeliveryAttempts)
         this.schedule(spaceId, pending, held.retryAt - epochMillis());
       return null;
@@ -958,7 +993,7 @@ export class WakeDispatcher {
         if (hold.failures < this.maxDeliveryAttempts) retry(hold.retryAt - now);
         else {
           hold.alertKey ??= "wake_delivery:" + (spaceId ?? "root") + ":retry:" + queued.id;
-          this.reportDelivery(queued, hold.alertKey, detail, false);
+          this.reportDelivery(queued, hold.alertKey, "undelivered", detail);
         }
         return undelivered;
       }
@@ -988,6 +1023,7 @@ export class WakeDispatcher {
     }
     this.lastDeliveredContext.delete(spaceId);
     this.holds.delete(spaceId);
+    this.failedTurns.delete(spaceId);
     this.inbox.routes.recover();
   }
 
@@ -999,6 +1035,7 @@ export class WakeDispatcher {
     this.buckets.clear();
     this.inFlight.clear();
     this.holds.clear();
+    this.failedTurns.clear();
     this.parked.clear();
     this.lastDeliveredContext.clear();
   }

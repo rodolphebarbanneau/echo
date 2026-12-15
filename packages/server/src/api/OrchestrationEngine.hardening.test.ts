@@ -1783,6 +1783,20 @@ describe("Orchestration RPC authorization and recovery", () => {
     });
 
     setShells([workerInputShell(inputAction)]);
+    for (const [index, resolution] of [
+      { sideChatNote: "Discussed in the side chat" },
+      { answers: { q1: "   " } },
+    ].entries()) {
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+          mutationId: "empty_native_reply_" + index,
+          actionId: inputAction.id,
+          resolution,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      expect(engine.store.actions.getAction(inputAction.id)?.status).toBe("open");
+      expect(executedEffects).toHaveLength(0);
+    }
     await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
       mutationId: "res_freeform",
       actionId: inputAction.id,

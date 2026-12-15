@@ -43,6 +43,7 @@ type WakeBudgetResult =
  */
 export class Budgets {
   private readonly store: OrchestrationStore;
+  private readonly pendingFollowUps = new Map<string, number>();
 
   constructor(store: OrchestrationStore) {
     this.store = store;
@@ -138,6 +139,23 @@ export class Budgets {
     return { ok: false, ...slot, reason };
   }
 
+  // The committed counter advances only after native acceptance. Reserve a
+  // slot across that await so parallel calls cannot both spend the last one.
+  private followUpKey(environmentId: EnvironmentId, threadId: ThreadId) {
+    const owner = this.store.getThreadAssignment(environmentId, threadId);
+    return JSON.stringify([environmentId, threadId, owner?.revision]);
+  }
+
+  reserveFollowUp(environmentId: EnvironmentId, threadId: ThreadId) {
+    const key = this.followUpKey(environmentId, threadId);
+    this.pendingFollowUps.set(key, (this.pendingFollowUps.get(key) ?? 0) + 1);
+    return () => {
+      const count = this.pendingFollowUps.get(key) ?? 0;
+      if (count <= 1) this.pendingFollowUps.delete(key);
+      else this.pendingFollowUps.set(key, count - 1);
+    };
+  }
+
   checkFollowUpBudget(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -147,11 +165,13 @@ export class Budgets {
     if (cap === null) return { ok: true };
     const managed = this.store.getManagedThread(environmentId, threadId);
     if (!managed) return { ok: true };
-    if (managed.autoFollowUps >= cap) {
+    const pending = this.pendingFollowUps.get(this.followUpKey(environmentId, threadId)) ?? 0;
+    const used = managed.autoFollowUps + pending;
+    if (used >= cap) {
       return {
         ok: false,
         limitKind: "follow_up",
-        reason: `Thread reached ${managed.autoFollowUps}/${cap} automatic follow-ups without progress.`,
+        reason: `Thread reached ${used}/${cap} automatic follow-ups without progress.`,
       };
     }
     return { ok: true };

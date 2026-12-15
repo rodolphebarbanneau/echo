@@ -187,7 +187,10 @@ export async function verifyActionDetail(
     "Could not click suggested question chip inside inline Before you answer",
   );
   const askReplyReady = await page.waitFor(
-    `Boolean(document.querySelector('main [data-action-side-chat]')?.textContent?.includes('Add to my answer'))`,
+    `(() => {
+      const text = document.querySelector('main [data-action-side-chat]')?.innerText ?? "";
+      return text.includes("Fixture answer for the offline UI test.") && text.includes("Add to my answer");
+    })()`,
     12_000,
   );
   if (!askReplyReady) {

@@ -303,6 +303,23 @@ export async function verifyOrbitActionStage(
       actionStageCheck.hasFooterIcons,
     `Orbit Action Stage corner removal, check spine, choices, or footer icons check failed: ${JSON.stringify(actionStageCheck)}`,
   );
+  // Enter on a focused button follows DOM focus. Its target and cue must agree.
+  await page.eval(`(() => {
+    const first = document.querySelector(".ob-choice");
+    first.focus();
+    first.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true,cancelable:true}));
+  })()`);
+  assert(
+    await page.waitFor(
+      `(() => {
+    const second = document.querySelectorAll(".ob-choice")[1];
+    return document.activeElement === second && second.getAttribute("aria-pressed") === "true" && second.innerText.includes("Enter");
+  })()`,
+      4000,
+    ),
+    "ArrowDown should move both focus and the Enter cue to the second choice",
+  );
+  await page.eval("document.activeElement?.blur()");
   // Snooze menu -> Escape must close ONLY the menu, NOT leave Action Stage!
   await page.eval(
     `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', bubbles: true }))`,
@@ -332,7 +349,10 @@ export async function verifyOrbitActionStage(
     `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))`,
   );
   const explainInlineReady = await page.waitFor(
-    `Boolean(document.querySelector('[data-orbit-action-answer] [data-action-side-chat]')?.textContent?.includes('Add to my answer'))`,
+    `(() => {
+      const text = document.querySelector('[data-orbit-action-answer] [data-action-side-chat]')?.innerText ?? "";
+      return text.includes("Fixture answer for the offline UI test.") && text.includes("Add to my answer");
+    })()`,
     12_000,
   );
   const explainCheck = await page.eval<{
@@ -363,7 +383,30 @@ export async function verifyOrbitActionStage(
     `Triggering Explain [X] on Action Stage did not render inline answer below Evidence: ${JSON.stringify(explainCheck)}`,
   );
   await verifyOrbitPath(page, "action");
+  assert(
+    await page.eval(
+      `document.querySelector('[data-orbit-action-stage]').innerText.split("Benchmarks improved 42% with zero regressions.").length === 2`,
+    ),
+    "Show the recommendation once, next to its option, even while asking for clarification",
+  );
   await page.shot("e2e-15g-orbit-action");
+  assert(
+    await page.eval(
+      `Boolean(document.querySelector('[data-orbit-action-stage] [data-action-composer-mode="ask"]'))`,
+    ),
+    "Explain must leave the composer asking a follow-up, not submitting a decision",
+  );
+  await page.eval(`(() => {
+    document.activeElement?.blur();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape",bubbles:true,cancelable:true}));
+  })()`);
+  assert(
+    await page.waitFor(
+      `Boolean(document.querySelector('[data-orbit-action-stage] [data-action-composer-mode="answer"]'))`,
+      4_000,
+    ),
+    "Escape outside the editor must return to the answer without leaving the Action",
+  );
   // Action Stage breadcrumbs must return to Space Overview and parent Cluster Overview, not boards.
   await page.eval(
     `document.querySelector('.ob-crumb [data-echo-workspace]:not([data-echo-workspace="root"])')?.click()`,

@@ -3,6 +3,7 @@ import type { EnvironmentId, RunId, ThreadId } from "@echo/contracts";
 import {
   captureWorkerRuns,
   extractPendingRequestDetail,
+  nativeRequestTarget,
   nativeThreadDigest,
   nativeThreadShell,
   resolveRequestResponse,
@@ -87,6 +88,142 @@ describe("Native worker projection", () => {
     expect((await pending([...choices, "unsupported"])).nativeOnly).toBe(true);
     expect((await pending([...choices, "accept"])).nativeOnly).toBe(true);
     expect((await pending([])).nativeOnly).toBe(true);
+  });
+
+  it.each([
+    ["command", "Command approval"],
+    ["file-change", "File change approval"],
+    ["file-read", "File read approval"],
+    ["permission", "App permission approval"],
+    ["mcp-elicitation", "App access approval"],
+  ] as const)("identifies the app and scope on a %s request", (requestKind, label) => {
+    const prompt =
+      requestKind === "command"
+        ? "pnpm run verify\n\npnpm run check"
+        : "Allow access to the project calendar, including changes to recurring reservations, cancellations, and guest lists for all future meetings in the shared workspace?";
+    const reason = "The schedule is required before booking.";
+    const request = extractPendingRequestDetail(
+      "Worker",
+      true,
+      { id: "permit", kind: "approval" },
+      {
+        turnItems: [
+          {
+            type: "approval_request",
+            requestId: "permit",
+            requestKind,
+            appName: "Team Calendar",
+            prompt,
+            reason,
+            options: [
+              { decision: "acceptAlways", label: "Always allow", warning: "All calendars" },
+            ],
+          },
+        ],
+      },
+    );
+    expect(request).toMatchObject({
+      requestId: "permit",
+      source: "t3_workflow",
+      kind: "approval",
+      title: label + " · Team Calendar",
+      detail: requestKind === "command" ? reason : prompt + "\n\n" + reason,
+      options: [{ id: "acceptAlways", label: "Always allow", hint: "All calendars" }],
+    });
+    expect(request.command).toBe(requestKind === "command" ? prompt : undefined);
+  });
+
+  it("keeps a distinct approval title and explanation alongside the exact command", () => {
+    const request = extractPendingRequestDetail(
+      "Worker",
+      false,
+      { id: "run", kind: "command" },
+      {
+        turnItems: [
+          {
+            type: "approval_request",
+            requestId: "run",
+            appName: "Release tools",
+            title: "Check staging",
+            command: "pnpm verify",
+            prompt: "Run the release checks against staging?",
+            reason: "Needed for the rollout.",
+          },
+        ],
+      },
+    );
+    expect(request).toMatchObject({
+      title: "Check staging",
+      command: "pnpm verify",
+      detail:
+        "Command approval · Release tools\n\nRun the release checks against staging?\n\nNeeded for the rollout.",
+    });
+  });
+
+  it("uses the last approval card for both displayed scope and live request ownership", async () => {
+    const request = {
+      id: "permit",
+      kind: "permission",
+      status: "pending",
+      responseCapability: { type: "live" },
+    };
+    const prompt =
+      "Allow the calendar to see all events, including private events and appointments on shared calendars, for the remaining duration of the entire project?";
+    const projection = {
+      runtimeRequests: [request],
+      turnItems: [
+        {
+          type: "approval_request",
+          requestId: "permit",
+          runId: "old",
+          prompt: "See public events?",
+        },
+        {
+          type: "approval_request",
+          requestId: "permit",
+          runId: "current",
+          appName: "Team Calendar",
+          title: prompt.slice(0, 140),
+          prompt,
+        },
+      ],
+    };
+    const shell = await nativeThreadShell(
+      identity,
+      { pendingRuntimeRequest: request },
+      async () => projection,
+    );
+    expect(shell.pendingRequests).toMatchObject([
+      {
+        title: "App permission approval · Team Calendar",
+        detail: prompt,
+        runId: "current",
+      },
+    ]);
+    expect(extractPendingRequestDetail("Worker", false, request, projection).detail).toBe(prompt);
+    expect(nativeRequestTarget(projection, "permit").liveRunId).toBe("current");
+  });
+
+  it("leaves a private app name or inconsistent approval category in T3", () => {
+    for (const extra of [{ appName: "token=private-app" }, { requestKind: "file-change" }]) {
+      const request = extractPendingRequestDetail(
+        "Worker",
+        false,
+        { id: "read", kind: "file-read" },
+        {
+          turnItems: [
+            {
+              type: "approval_request",
+              requestId: "read",
+              prompt: "Open the project file",
+              ...extra,
+            },
+          ],
+        },
+      );
+      expect(request).toMatchObject({ nativeOnly: true, userOnly: true, detail: "" });
+      expect(JSON.stringify(request)).not.toMatch(/private-app|project file/);
+    }
   });
 
   it("distinguishes omitted approval options from an explicit empty or malformed list", () => {

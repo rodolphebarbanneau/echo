@@ -9,7 +9,9 @@ export function isDraftContext(text: string) {
   const heading = text.replace(/\*\*/gu, "").trim();
   // Asking whether to send a draft is a real choice, distinct from its body.
   if (
-    /^(?:should (?:we|i)|shall (?:we|i)|faut-il|puis-je|dois-je|souhaitez-vous)\b/iu.test(heading)
+    /^(?:(?:should|shall|can|may) (?:we|i)|would you like me to|faut-il|puis-je|dois-je|souhaitez-vous|voulez-vous|veux-tu|peux-tu|pouvez-vous)\b/iu.test(
+      heading,
+    )
   )
     return false;
   return (
@@ -30,7 +32,7 @@ const rhetoricalRecap =
 export function decisionQuestion(sentence: string) {
   if (!sentence.endsWith("?") || sentence.length > 520) return;
   const question =
-    /(?:^|[,!:]\s+)((?:should|shall|would|do|can|which|what|how|when|who|where|could|is|are|may|faut-il|souhaitez-vous|voulez-vous|quel(?:le)?s?|puis-je|dois-je|préfères-tu|préférez-vous)\b[^?]{2,})\?$/iu.exec(
+    /(?:^|[,!:]\s+)((?:should|shall|would|do|can|which|what|how|when|who|where|could|is|are|may|faut-il|souhaitez-vous|voulez-vous|veux-tu|peux-tu|pouvez-vous|quel(?:le)?s?|puis-je|dois-je|préfères-tu|préférez-vous)\b[^?]{2,})\?$/iu.exec(
       sentence,
     );
   if (!question) return;
@@ -43,7 +45,7 @@ export function decisionQuestion(sentence: string) {
   )
     return;
   if (
-    /^(?:should|shall|faut-il|souhaitez-vous|voulez-vous|puis-je|dois-je|préfères-tu)\b/iu.test(
+    /^(?:should|shall|faut-il|souhaitez-vous|voulez-vous|veux-tu|peux-tu|pouvez-vous|puis-je|dois-je|préfères-tu)\b/iu.test(
       ask,
     ) ||
     /\b(?:we|you|your|i|should|shall|choisir|utiliser|retenir|adopter|préférez-vous|préfères-tu|voulez-vous|dois-je|devons-nous)\b/iu.test(

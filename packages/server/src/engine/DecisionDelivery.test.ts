@@ -18,13 +18,15 @@ import {
 } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { FleetMirror } from "../fleet/FleetMirror.ts";
+import { extractPendingRequestDetail } from "../fleet/nativeProjection.ts";
 import { dropReply, startMockT3Server } from "../fleet/loopbackT3.fixture.ts";
 import { T3GatewayLive } from "../fleet/T3GatewayLive.ts";
 import type { GatewayThreadShell } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
-import { nowIso } from "../time.ts";
+import { isoAt, nowIso } from "../time.ts";
+import { ActionFactory } from "./ActionFactory.ts";
 import { Budgets } from "./Budgets.ts";
 import { DecisionDelivery } from "./DecisionDelivery.ts";
 import { EffectExecutor } from "./EffectExecutor.ts";
@@ -373,7 +375,111 @@ function createHarness(remoteBaseUrl?: string) {
 }
 
 describe("DecisionDelivery and remote answer_request receipt attribution", () => {
-  it("rechecks saved approvals without a run ID and refuses a changed command under the same ID", async () => {
+  it.each([
+    { kind: "command", prompt: "pnpm test", workflow: false },
+    { kind: "permission", prompt: "Read this calendar?", workflow: true },
+  ])(
+    "requires fresh review of a restored legacy $kind approval exactly once",
+    async ({ kind, prompt, workflow }) => {
+      const h = createHarness();
+      try {
+        const { gateway, store, envId: environmentId } = h;
+        const factory = new ActionFactory(store);
+        const poll = async (mirror: FleetMirror) => {
+          mirror.onEvent((event) => {
+            factory.handleFleetEvent(event);
+            store.markFleetEventProcessed(event.id);
+          });
+          return mirror.pollEnvironment(environmentId);
+        };
+        const live = extractPendingRequestDetail(
+          "Worker",
+          workflow,
+          { id: requestId, kind },
+          {
+            turnItems: [
+              {
+                type: "approval_request",
+                requestId,
+                prompt,
+                ...(workflow ? { appName: "Team Calendar" } : {}),
+              },
+            ],
+          },
+        );
+        const shell: GatewayThreadShell = {
+          environmentId,
+          threadId,
+          projectId,
+          title: "Worker",
+          status: "waiting",
+          latestRunId: null,
+          branch: null,
+          pendingRequests: [live],
+          pendingRequestsComplete: true,
+          updatedAt: nowIso(),
+        };
+        const execute = vi.spyOn(gateway, "executeEffect").mockResolvedValue({});
+        vi.spyOn(gateway, "pollShellDelta")
+          .mockResolvedValueOnce({
+            environmentId,
+            cursor: 1,
+            threads: [{ ...shell, pendingRequests: [{ ...live, title: prompt, detail: prompt }] }],
+          })
+          .mockResolvedValue({ environmentId, cursor: 2, threads: [shell] });
+        await poll(new FleetMirror(store, gateway));
+        // Reproduce the event saved by the previous projection.
+        h.db.db.exec(
+          "UPDATE fleet_event SET payload_json=json_remove(payload_json,'$.approvalContext')",
+        );
+        const old = store.actions.listActions({ status: "open" })[0]!;
+        if (workflow)
+          store.actions.updateAction("test", {
+            ...old,
+            status: "snoozed",
+            snoozedUntil: isoAt(Date.parse("2099-01-01")),
+          });
+
+        const [refresh] = await poll(h.mirror);
+        const fresh = store.actions.findActionByDedupeKey(old.dedupeKey)!;
+        expect(store.actions.getAction(old.id)?.status).toBe("expired");
+        expect(fresh.id).not.toBe(old.id);
+        expect(fresh.status).toBe(workflow ? "snoozed" : "open");
+        expect(fresh.ask).toBe(live.title);
+        expect(fresh.summary).toBe(live.detail);
+        // A crash between publishing the replacement and recording completion
+        // of the event must not rotate the new decision ID again.
+        h.db.db.prepare("UPDATE fleet_event SET processed_at=NULL WHERE id=?").run(refresh!.id);
+        expect(await poll(new FleetMirror(store, gateway))).toHaveLength(0);
+        expect(store.actions.listActions()).toHaveLength(2);
+        expect(execute).not.toHaveBeenCalled();
+        const approve = fresh.options.find((option) => option.id === "approve")!.effect!;
+        expect(() => h.deliveries.reserve("test", old, approve, old.payloadDigest)).toThrow(
+          /request changed/,
+        );
+        const chosen = store.actions.updateAction("test", {
+          ...fresh,
+          status: "resolved",
+          snoozedUntil: null,
+          resolvedBy: "user",
+          resolvedAt: nowIso(),
+          resolution: { optionId: "approve" },
+        });
+        const id = h.deliveries.reserve("test", chosen, approve, chosen.payloadDigest);
+        await h.deliveries.dispatch(id);
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(h.readDelivery(id)?.state).toBe("completed");
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it.each([
+    { change: "command", title: "Confirm step", detail: "Summary", command: "pnpm build" },
+    { change: "permission", title: "Confirm step", detail: "Write to the entire workspace" },
+    { change: "title", title: "Allow access to all folders?", detail: "Summary" },
+  ])("refuses a changed $change under the same approval ID without a run ID", async (live) => {
     const h = createHarness();
     try {
       const payload = {
@@ -394,7 +500,8 @@ describe("DecisionDelivery and remote answer_request receipt attribution", () =>
           },
         ],
       } as const;
-      const { deliveryId } = h.reserveAction(payload, reviewed);
+      const approval = live.command ? reviewed : {};
+      const { deliveryId } = h.reserveAction(payload, approval);
       expect(h.readDelivery(deliveryId)?.run_id).toBeNull();
       const execute = vi.spyOn(h.gateway, "executeEffect").mockResolvedValue({});
       vi.spyOn(h.gateway, "pollShellDelta").mockResolvedValue({
@@ -414,9 +521,9 @@ describe("DecisionDelivery and remote answer_request receipt attribution", () =>
                 requestId,
                 source: "t3_request",
                 kind: "approval",
-                title: "Confirm step",
-                detail: "Summary",
-                command: "pnpm build",
+                title: live.title,
+                detail: live.detail,
+                ...(live.command ? { command: live.command } : {}),
               },
             ],
             pendingRequestsComplete: true,
@@ -430,7 +537,7 @@ describe("DecisionDelivery and remote answer_request receipt attribution", () =>
 
       // When the mismatch is already visible, fail before accepting the decision.
       await h.mirror.pollEnvironment(h.envId);
-      expect(() => h.reserveAction(payload, reviewed)).toThrow(/request changed/);
+      expect(() => h.reserveAction(payload, approval)).toThrow(/request changed/);
     } finally {
       h.close();
     }
@@ -886,14 +993,17 @@ describe("DecisionDelivery and remote answer_request receipt attribution", () =>
       });
       await h.mirror.pollEnvironment(h.envId);
 
-      const reviewAnswer = h.reserveAction({
-        kind: "answer_request",
-        environmentId: h.envId,
-        threadId: reviewThread,
-        requestId: "req_rev",
-        source: "t3_request",
-        decision: "approve",
-      });
+      const reviewAnswer = h.reserveAction(
+        {
+          kind: "answer_request",
+          environmentId: h.envId,
+          threadId: reviewThread,
+          requestId: "req_rev",
+          source: "t3_request",
+          decision: "approve",
+        },
+        { ask: "Run tests?", summary: "" },
+      );
       await h.deliveries.dispatch(reviewAnswer.deliveryId);
       expect(h.readDelivery(reviewAnswer.deliveryId)?.state).toBe("completed");
 

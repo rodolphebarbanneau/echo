@@ -20,6 +20,7 @@ import { itemKey, unsafeCandidate, type ReportItem } from "./WorkerReport.ts";
 type Report = {
   title: string;
   summary: string;
+  actionContext?: string;
   projectId?: string | null;
   checks?: Record<string, string>;
   checkIds: GoalCheckId[];
@@ -69,7 +70,9 @@ function questionPattern(text: string): RegExp | null {
 function contextFor(report: Report, questions: readonly ReportItem[]) {
   // The thread link identifies the source. Keep its useful context once, with
   // no second copy as an evidence card or as part of the question.
-  let context = report.summary.replaceAll(STRIPPED_MARKER, "").replace(/\s+\?/gu, "?");
+  let context = (report.actionContext ?? report.summary)
+    .replaceAll(STRIPPED_MARKER, "")
+    .replace(/\s+\?/gu, "?");
   const ordered = [...questions].sort((a, b) => b.text.length - a.text.length);
   for (const question of ordered) {
     const pattern = questionPattern(question.text);
@@ -160,23 +163,53 @@ export function routeWorkerDecisions(
       ]),
     );
   const prior = store.database.db.prepare(`
-      SELECT id,dedupe_key,steps_json,kind,status FROM action
-      WHERE status <> 'expired' AND (dedupe_key GLOB ? OR dedupe_key GLOB ? OR dedupe_key GLOB ?)
+      SELECT id,dedupe_key,steps_json,kind,status,ask,options_json FROM action
+      WHERE status <> 'expired' AND space_id=? AND environment_id=? AND thread_id=?
+        AND (dedupe_key GLOB ? OR dedupe_key GLOB ? OR dedupe_key GLOB ?
+          OR (? AND kind='input' AND dedupe_key GLOB 'report-question:[0-9a-f]*'
+            AND (steps_json <> '[]' OR options_json <> '[]')))
       ORDER BY rowid DESC`);
   function previousQuestion(item: ReportItem, inferred: boolean) {
+    const key = keyFor(item) + ":";
+    const explicitKey = keyFor(item, true) + ":";
+    const prose = inferred && item.kind === "decision" && !item.options?.length;
     const matches = prior.iterate(
-      keyFor(item) + ":*",
-      keyFor(item, true) + ":*",
+      spaceId,
+      environmentId,
+      threadId,
+      key + "*",
+      explicitKey + "*",
       groupPrefix + "*",
+      Number(prose),
     );
     for (const row of matches) {
-      if (!String(row.dedupe_key).startsWith(groupPrefix)) return row;
+      const saved = String(row.dedupe_key);
+      if (saved.startsWith(key) || saved.startsWith(explicitKey)) return row;
+      if (!saved.startsWith(groupPrefix)) {
+        // A single choice uses either inline options or one closed step.
+        // Recreate its full scoped key before linking a replay without labels.
+        if (itemKey("decision", String(row.ask)) !== item.id) continue;
+        const [step] = JSON.parse(String(row.steps_json)) as ActionStep[];
+        const choices =
+          step?.choices ?? (JSON.parse(String(row.options_json)) as Action["options"]);
+        const original = {
+          ...item,
+          options: choices.map((choice) => choice.label),
+          allowCustom: !step,
+        };
+        if (
+          saved.startsWith(keyFor(original) + ":") ||
+          saved.startsWith(keyFor(original, true) + ":")
+        )
+          return row;
+        continue;
+      }
       const steps = JSON.parse(String(row.steps_json)) as ActionStep[];
       if (
         steps.some(
           (step) => step.id === item.id && step.allowCustomAnswer === (item.allowCustom !== false),
         ) ||
-        (inferred && !item.options?.length && replayedChoice(steps, item.id))
+        (prose && replayedChoice(steps, item.id))
       )
         return row;
     }

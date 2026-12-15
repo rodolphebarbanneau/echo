@@ -558,30 +558,27 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
 
       -- Only the exact placeholder written on link qualifies. An explicit Off
       -- used the same representation but also recorded an edit for that link.
+      -- Read the ledger once. An unlink and relink starts a fresh policy.
+      WITH edited_links AS MATERIALIZED (
+        SELECT subject_id AS space_id,
+               json_extract(detail_json, '$.environmentId') AS environment_id,
+               json_extract(detail_json, '$.projectId') AS project_id
+        FROM activity
+        WHERE verb IN ('space.file_access_updated', 'space.member_added')
+          AND subject_type = 'space' AND json_valid(detail_json)
+        GROUP BY space_id, environment_id, project_id
+        HAVING MAX(CASE WHEN verb = 'space.file_access_updated' THEN rowid ELSE 0 END)
+             > MAX(CASE WHEN verb = 'space.member_added' THEN rowid ELSE 0 END)
+      )
       UPDATE space_file_access
       SET explicit = 0, policy = '{"wholeProject":true,"locations":[]}'
       WHERE workspace_root IS NULL AND project_created_at IS NULL
          AND policy = '{"wholeProject":false,"locations":[]}'
          AND NOT EXISTS (
-           SELECT 1 FROM activity a
-           WHERE a.verb = 'space.file_access_updated'
-             AND a.subject_type = 'space'
-             AND a.subject_id = space_file_access.space_id
-             AND json_valid(a.detail_json) = 1
-             AND json_extract(a.detail_json, '$.environmentId') = space_file_access.environment_id
-             AND json_extract(a.detail_json, '$.projectId') = space_file_access.project_id
-             AND a.rowid > COALESCE(
-               (
-                 SELECT MAX(m.rowid) FROM activity m
-                 WHERE m.verb = 'space.member_added'
-                   AND m.subject_type = 'space'
-                   AND m.subject_id = space_file_access.space_id
-                   AND json_valid(m.detail_json) = 1
-                   AND json_extract(m.detail_json, '$.environmentId') = space_file_access.environment_id
-                   AND json_extract(m.detail_json, '$.projectId') = space_file_access.project_id
-               ),
-               0
-             )
+           SELECT 1 FROM edited_links e
+           WHERE e.space_id = space_file_access.space_id
+             AND e.environment_id = space_file_access.environment_id
+             AND e.project_id = space_file_access.project_id
          );
       UPDATE space_file_access
       SET policy = '{"wholeProject":false,"locations":[]}'

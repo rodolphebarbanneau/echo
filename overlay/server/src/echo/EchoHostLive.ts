@@ -33,6 +33,7 @@ import {
 import {
   captureWorkerRuns,
   hasActiveThreadRun,
+  hasUnresolvedEchoQueuedMessage,
   isTransportOrAuthStopError,
   nativeThreadDigest,
   nativeThreadShell,
@@ -913,6 +914,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
           throw error;
         }
       }
+      if (hasUnresolvedEchoQueuedMessage(threadId, queuedRuns, messages))
+        throw new Error("The Master did not return all messages needed to inspect queued runs.");
       return cancelled;
     },
     interruptMasterRun: async (threadId, runId) => {

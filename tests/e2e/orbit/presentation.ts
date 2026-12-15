@@ -264,19 +264,22 @@ export async function verifyOrbitConversation({ page }: E2eSession): Promise<voi
     ),
     "Escape did not close Loftline's Orbit conversation back to Space Overview",
   );
-  await page.eval(
-    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`,
-  );
-  assert(
-    await page.waitFor(
-      `location.search.includes('face=board') && Boolean(document.querySelector('[data-orbit-board-face]'))`,
-      6_000,
-    ),
-    "Pressing 'W' on Loftline Overview did not open Loftline Board",
-  );
-  await page.eval(
-    `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }))`,
-  );
+  // Press C on the first frame showing the Board. Polling first can hide a
+  // race between the incoming Board and the outgoing Overview history key.
+  const openedBoard = await page.eval<boolean>(`new Promise((resolve) => {
+    const deadline = performance.now() + 6000;
+    function checkBoard() {
+      if (location.search.includes('face=board') && document.querySelector('[data-orbit-board-face]')) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }));
+        resolve(true);
+      } else if (performance.now() >= deadline) {
+        resolve(false);
+      } else requestAnimationFrame(checkBoard);
+    }
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }));
+    requestAnimationFrame(checkBoard);
+  })`);
+  assert(openedBoard, "Pressing 'W' on Loftline Overview did not open Loftline Board");
   assert(
     await page.waitFor(
       `Boolean(document.querySelector('[data-orbit-conversation-canvas][data-echo-orch-scope=${JSON.stringify(loftlineScope)}] [contenteditable="true"]')) && Boolean(document.querySelector('[data-orbit-chat-back]:not([disabled])'))`,

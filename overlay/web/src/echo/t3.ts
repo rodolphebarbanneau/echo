@@ -73,10 +73,12 @@ export const ThreadRouteView = createLazyBoundary(
 );
 export const preloadThreadRouteView = ThreadRouteView.preload;
 
-export const ChatMarkdown = createLazyBoundary(
-  () => import("~/components/ChatMarkdown"),
-  lazyBoundaryOptions,
-);
+export const ChatMarkdown = createLazyBoundary(() => import("~/components/ChatMarkdown"), {
+  ...lazyBoundaryOptions,
+  // Keep an answer readable while the formatter loads, including on cold Orbit visits.
+  renderFallback: ({ text }) =>
+    createElement("div", { className: "whitespace-pre-wrap wrap-anywhere" }, text),
+});
 export const preloadChatMarkdown = ChatMarkdown.preload;
 
 export const StyledDiffCodeView = createLazyBoundary(

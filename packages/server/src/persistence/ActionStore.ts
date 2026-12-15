@@ -73,6 +73,46 @@ export class ActionStore {
     emit({ kind: "action", value: expired });
   }
 
+  /** Older approvals omitted the provider identity. A client can still have
+   * the old form open, so give the newly projected card a fresh decision ID.
+   * Keep the original request key on the card that native resolution closes. */
+  refreshNativeApproval(
+    previousId: string,
+    input: Omit<Action, "id" | "createdAt" | "payloadDigest">,
+  ): Action | null {
+    const old = this.findActionByDedupeKey(input.dedupeKey);
+    if (
+      !old ||
+      old.id !== previousId ||
+      old.kind !== "approval" ||
+      old.source !== input.source ||
+      old.sourceRef !== input.sourceRef ||
+      old.environmentId !== input.environmentId ||
+      old.threadId !== input.threadId ||
+      old.spaceId !== input.spaceId ||
+      old.steps.length ||
+      (old.status !== "open" && old.status !== "snoozed")
+    )
+      return null;
+    const actor = "system:action_factory";
+    return this.transactions.atomic(() => {
+      const dedupeKey = "retired-approval:" + old.id;
+      this.db.prepare("UPDATE action SET dedupe_key=? WHERE id=?").run(dedupeKey, old.id);
+      this.updateAction(actor, {
+        ...old,
+        dedupeKey,
+        status: "expired",
+        snoozedUntil: null,
+        resolvedAt: nowIso(),
+      });
+      return this.upsertAction(actor, {
+        ...input,
+        status: old.status,
+        snoozedUntil: old.snoozedUntil,
+      });
+    });
+  }
+
   upsertAction(
     actor: string,
     input: Omit<Action, "id" | "createdAt" | "payloadDigest"> & { readonly id?: ActionId },

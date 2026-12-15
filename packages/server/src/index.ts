@@ -61,6 +61,7 @@ export {
 } from "./fleet/nativeProjection.ts";
 export {
   hasActiveThreadRun,
+  hasUnresolvedEchoQueuedMessage,
   isTransportOrAuthStopError,
   selectQueuedEchoRunsToCancel,
 } from "./fleet/threadQueue.ts";

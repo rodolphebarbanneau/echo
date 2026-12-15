@@ -16,6 +16,13 @@ import {
   PaperclipIcon,
 } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type Ref } from "react";
+import {
+  useSideChatSessions,
+  rememberSession,
+  attachmentTarget,
+  type SideChatSession,
+  type SideChatExchange,
+} from "./actionDiscussionState";
 import { useEcho, type EchoContextValue } from "../EchoProvider";
 import {
   actionQuestions,
@@ -36,27 +43,30 @@ import {
   waitForThreadShell,
 } from "../t3";
 
-export interface SideChatExchange {
-  readonly id: string;
-  readonly question: string;
-  readonly answer: string;
-  readonly createdAt?: string | undefined;
-}
+export type { SideChatExchange } from "./actionDiscussionState";
 
-export interface SideChatSession {
-  readonly history: ReadonlyArray<SideChatExchange>;
-  readonly sideChatThreadId: ThreadId | null;
-  readonly attachedId: string | null;
-}
-
-// Preserves ephemeral UI attachment state & fallback cache per Action across navigation
-// while persisted history lives on `action.askHistory` and `action.sideChatThreadId` in SQLite.
-const sideChatSessions = new Map<string, SideChatSession>();
-
-function rememberSession(key: string, value: SideChatSession) {
-  sideChatSessions.delete(key);
-  sideChatSessions.set(key, value);
-  if (sideChatSessions.size > 80) sideChatSessions.delete(sideChatSessions.keys().next().value!);
+// A local attachment never appears in SQLite. Retain its place, replace RPC
+// replies by their saved exchanges, then append newly observed questions.
+function mergeHistory(
+  persisted: readonly SideChatExchange[],
+  local: readonly SideChatExchange[],
+): readonly SideChatExchange[] {
+  if (!local.length) return persisted;
+  if (!persisted.length) return local;
+  const saved = new Map(persisted.map((item) => [item.id, item]));
+  const remaining = new Map(saved);
+  for (const item of local) remaining.delete(item.id);
+  const history = local.map((item) => {
+    if (!item.temporaryId) return saved.get(item.id) ?? item;
+    // Older hosts return the reply without its ID. Match each new exchange once.
+    const match = persisted.find(
+      (row) =>
+        remaining.has(row.id) && row.question === item.question && row.answer === item.answer,
+    );
+    if (match) remaining.delete(match.id);
+    return match ?? item;
+  });
+  return [...history, ...remaining.values()];
 }
 
 export function explainActionQuestion(action: Action): string {
@@ -73,17 +83,19 @@ function appendActionSideChatExchange(
   exchangeId?: string,
   persistedHistory: ReadonlyArray<SideChatExchange> = [],
 ): SideChatSession {
-  const existing = sideChatSessions.get(key);
-  const cachedHistory = existing?.history ?? [];
-  const history =
-    persistedHistory.length >= cachedHistory.length ? persistedHistory : cachedHistory;
+  const existing = useSideChatSessions.getState().get(key);
+  const history = mergeHistory(persistedHistory, existing?.history ?? []);
   const acknowledged = exchangeId && history.some((item) => item.id === exchangeId);
   const nextSession: SideChatSession = {
     history: acknowledged
       ? history
-      : [...history, { id: exchangeId ?? randomUUID(), question, answer }],
+      : [
+          ...history,
+          { id: exchangeId ?? randomUUID(), question, answer, temporaryId: !exchangeId },
+        ],
     sideChatThreadId: sideChatThreadId ?? existing?.sideChatThreadId ?? null,
-    attachedId: existing?.attachedId ?? null,
+    attachedId: attachedExchange(history, existing),
+    attachedTo: existing?.attachedTo ?? null,
   };
   rememberSession(key, nextSession);
   return nextSession;
@@ -91,7 +103,7 @@ function appendActionSideChatExchange(
 
 /** Stage the selected text locally. Only the user's Action submission sends it. */
 export function attachClarification(masterId: string, action: Action, answer: string) {
-  if (!canUseActionSideChat(action)) return;
+  if (!canAskAboutAction(action)) return;
   const key = JSON.stringify([masterId, action.id]);
   const id = randomUUID();
   const session = appendActionSideChatExchange(
@@ -102,20 +114,27 @@ export function attachClarification(masterId: string, action: Action, answer: st
     id,
     action.askHistory,
   );
-  rememberSession(key, { ...session, attachedId: id });
+  rememberSession(key, { ...session, attachedId: id, attachedTo: attachmentTarget(action) });
 }
 
-export function getActionSideChatSession(
-  masterId: string | null,
-  actionId: ActionId,
-): SideChatSession | undefined {
-  return sideChatSessions.get(JSON.stringify([masterId, actionId]));
+function attachedExchange(
+  history: readonly SideChatExchange[],
+  session: SideChatSession | undefined,
+  note?: string | null,
+) {
+  const cached = session?.history.find((item) => item.id === session.attachedId);
+  return resolveAttachedExchangeId(
+    history,
+    session?.attachedId ?? null,
+    note === undefined && cached?.temporaryId ? cached.answer : note,
+  );
 }
 
 export interface ActionSideChatController {
   readonly paused: boolean;
   readonly history: ReadonlyArray<SideChatExchange>;
   readonly sideChatThreadId: ThreadId | null;
+  readonly attachedAnswer: string | null;
   readonly canOpenThreadSideChat: boolean;
   readonly openingSideChat: boolean;
   readonly pendingQuestion: string | null;
@@ -192,7 +211,7 @@ export function useActionDiscussion({
     };
   }, [requestKey, sessionRef]);
 
-  const initialSession = actionId ? sideChatSessions.get(key) : undefined;
+  const session = useSideChatSessions((sessions) => sessions.get(key));
 
   const [request, setRequest] = useState<{
     readonly key: string;
@@ -201,21 +220,22 @@ export function useActionDiscussion({
     readonly message: string | null;
   } | null>(null);
   const [openingSideChat, setOpeningSideChat] = useState(false);
-  const [localHistory, setLocalHistory] = useState<ReadonlyArray<SideChatExchange>>(
-    () => initialSession?.history ?? [],
-  );
-  const [localSideChatThreadId, setLocalSideChatThreadId] = useState<ThreadId | null>(
-    () => initialSession?.sideChatThreadId ?? null,
-  );
-  const [attachedId, setAttachedId] = useState<string | null>(
-    () => initialSession?.attachedId ?? null,
-  );
-
+  const target =
+    action && eligible && (action.status === "open" || action.status === "snoozed")
+      ? attachmentTarget(action)
+      : null;
+  // A settled request or a different proposal must never inherit an attachment
+  // on reopen. A snoozed request keeps its note until it becomes actionable.
+  useLayoutEffect(() => {
+    if (!session?.attachedId || session.attachedTo === target) return;
+    if (useSideChatSessions.getState().get(key) === session) {
+      rememberSession(key, { ...session, attachedId: null, attachedTo: null });
+    }
+  }, [key, session, target]);
   const persistedHistory: ReadonlyArray<SideChatExchange> = action?.askHistory ?? [];
-  const history: ReadonlyArray<SideChatExchange> =
-    persistedHistory.length >= localHistory.length ? persistedHistory : localHistory;
+  const history = mergeHistory(persistedHistory, session?.history ?? []);
   const sideChatThreadId: ThreadId | null =
-    action?.sideChatThreadId ?? localSideChatThreadId ?? null;
+    action?.sideChatThreadId ?? session?.sideChatThreadId ?? null;
   const canOpenThreadSideChat = eligible && Boolean(activeHostEnvironmentId);
   // The sync event can arrive before the RPC reply. A previous identical question
   // is not evidence that this attempt has been answered.
@@ -282,7 +302,7 @@ export function useActionDiscussion({
       if (active.key !== requestKey || active.asking !== controller || controller.signal.aborted)
         return false;
       if (!res.answer?.trim()) throw new Error("The agent returned an empty reply.");
-      const session = appendActionSideChatExchange(
+      appendActionSideChatExchange(
         key,
         trimmed,
         res.answer,
@@ -290,8 +310,6 @@ export function useActionDiscussion({
         res.exchangeId,
         persistedHistory,
       );
-      setLocalSideChatThreadId(session.sideChatThreadId);
-      setLocalHistory(session.history);
       setRequest(null);
       onAnswered?.(trimmed);
       return true;
@@ -329,8 +347,13 @@ export function useActionDiscussion({
       const sourceRef = scopeThreadRef(sourceEnvId, sourceThreadId);
       await waitForThreadShell(scopeThreadRef(sourceEnvId, targetThreadId), 4_000);
       if (!stillHere()) return;
-      setLocalSideChatThreadId(targetThreadId);
-      persistSession({ history, sideChatThreadId: targetThreadId, attachedId });
+      const current = useSideChatSessions.getState().get(key);
+      persistSession({
+        history: current?.history ?? history,
+        sideChatThreadId: targetThreadId,
+        attachedId: current?.attachedId ?? null,
+        attachedTo: current?.attachedTo ?? null,
+      });
       useRightPanelStore.getState().openThread(sourceRef, targetThreadId);
       void navigate({
         to: "/$environmentId/$threadId",
@@ -349,15 +372,19 @@ export function useActionDiscussion({
     }
   };
 
-  const resolvedAttachedId = resolveAttachedExchangeId(history, attachedId, attachedNote);
+  const resolvedAttachedId =
+    action?.status === "open" && target && session?.attachedTo === target
+      ? attachedExchange(history, session, attachedNote)
+      : null;
+  const attachedAnswer = history.find((item) => item.id === resolvedAttachedId)?.answer ?? null;
   const isExchangeAttached = (item: SideChatExchange): boolean => resolvedAttachedId === item.id;
 
   const toggleAttach = (item: SideChatExchange) => {
+    if (!target || action?.status !== "open") return;
     const currentlyAttached = isExchangeAttached(item);
     if (currentlyAttached) {
       onAttachNote?.(null);
-      setAttachedId(null);
-      persistSession({ history, sideChatThreadId, attachedId: null });
+      persistSession({ history, sideChatThreadId, attachedId: null, attachedTo: null });
       toastManager.add({
         title: "Removed from your answer",
         description: "Detached side-chat note from your Action reply.",
@@ -366,8 +393,7 @@ export function useActionDiscussion({
     }
 
     onAttachNote?.(item.answer);
-    setAttachedId(item.id);
-    persistSession({ history, sideChatThreadId, attachedId: item.id });
+    persistSession({ history, sideChatThreadId, attachedId: item.id, attachedTo: target });
     toastManager.add({
       title: "Added to your answer",
       description: "Attached as context to your Action reply.",
@@ -375,13 +401,15 @@ export function useActionDiscussion({
   };
 
   const clearAttached = () => {
+    const current = useSideChatSessions.getState().get(key);
+    if (!current?.attachedId || current.attachedId !== session?.attachedId) return;
     onAttachNote?.(null);
-    setAttachedId(null);
-    persistSession({ history, sideChatThreadId, attachedId: null });
+    persistSession({ ...current, attachedId: null, attachedTo: null });
   };
 
   return {
     paused,
+    attachedAnswer,
     history: eligible ? history : [],
     sideChatThreadId: eligible ? sideChatThreadId : null,
     canOpenThreadSideChat,

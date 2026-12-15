@@ -133,11 +133,80 @@ it("shows the worker mode and its scope on the launch approval", async () => {
   await expect.element(screen.getByText("Auto-accept edits")).toBeVisible();
 });
 
+it("explains restricted rules and still allows declining them", async () => {
+  const choose = vi.fn();
+  const proposal: Action = {
+    ...action,
+    effect: null,
+    proposal: { kind: "preference", text: "Ask first" },
+    options: [
+      { id: "approve", label: "Save rule" },
+      { id: "decline", label: "Decline" },
+    ],
+  };
+  await using screen = await render(
+    <ActionDecisionPanel
+      action={proposal}
+      disabled={false}
+      onChoose={choose}
+      onOpenThread={vi.fn()}
+    />,
+  );
+  const approve = screen.getByRole("button", { name: "Save rule", exact: true });
+  await expect.element(approve).toBeDisabled();
+  await expect
+    .element(approve)
+    .toHaveAccessibleDescription("Changing Space rules requires access to workspace settings.");
+  await screen.getByRole("button", { name: /Decline/ }).click();
+  expect(choose).toHaveBeenCalledWith("decline");
+});
+
+it("keeps a safe denial available on pause but holds all replies during Stop all", async () => {
+  const choose = vi.fn();
+  const permission: Action = {
+    ...action,
+    source: "t3_request",
+    threadId: "worker" as ThreadId,
+    effect: null,
+    options: (["approve", "reject", "cancel"] as const).map((decision) => ({
+      id: decision,
+      label: decision,
+      effect: {
+        kind: "answer_request",
+        decision,
+        environmentId: "root" as EnvironmentId,
+        threadId: "worker" as ThreadId,
+        source: "t3_request",
+        requestId: "req",
+      },
+    })),
+  };
+  const renderPanel = (automation: "stopping" | "paused") => (
+    <ActionDecisionPanel
+      action={permission}
+      disabled={false}
+      automation={automation}
+      onChoose={choose}
+      onOpenThread={vi.fn()}
+    />
+  );
+  await using screen = await render(renderPanel("paused"));
+  await expect.element(screen.getByRole("button", { name: "approve", exact: true })).toBeDisabled();
+  await screen.getByRole("button", { name: "reject", exact: true }).click();
+  expect(choose).toHaveBeenCalledWith("reject");
+  await expect.element(screen.getByRole("button", { name: "cancel", exact: true })).toBeEnabled();
+  await screen.rerender(renderPanel("stopping"));
+  await expect.element(screen.getByRole("button", { name: "reject", exact: true })).toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: "cancel", exact: true })).toBeDisabled();
+});
+
 it("confirms permanent permission and preserves the exact provider choice", async () => {
   const choose = vi.fn();
   const permission: Action = {
     ...action,
     source: "t3_workflow",
+    ask: "Command approval · Release tools",
+    summary: "Run the release checks against staging?\n\nNeeded for the rollout.",
     threadId: "worker" as ThreadId,
     effect: null,
     evidence: [
@@ -183,6 +252,15 @@ it("confirms permanent permission and preserves the exact provider choice", asyn
   await expect.element(screen.getByText("Applies across projects")).toBeVisible();
   await screen.getByRole("button", { name: /Save this permission/ }).click();
   await expect.element(page.getByRole("alertdialog")).toBeVisible();
+  await expect
+    .element(page.getByRole("alertdialog").getByText(/Command approval · Release tools/))
+    .toBeVisible();
+  await expect
+    .element(page.getByRole("alertdialog").getByText(/Run the release checks against staging/))
+    .toBeVisible();
+  await expect
+    .element(page.getByRole("alertdialog").getByText(/Needed for the rollout/))
+    .toBeVisible();
   await expect.element(page.getByRole("alertdialog").getByText("npm run check")).toBeVisible();
   await expect
     .element(page.getByRole("alertdialog").getByText("Applies across projects"))

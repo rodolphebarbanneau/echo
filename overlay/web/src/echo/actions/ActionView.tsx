@@ -1,3 +1,4 @@
+import { ActionRecovery } from "./ActionRecovery";
 import { ActionImpact } from "./ActionImpact";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { SpaceIcon } from "../components/SpaceIcon";
@@ -22,7 +23,6 @@ import {
   InboxIcon,
   LayoutDashboardIcon,
   PaperclipIcon,
-  RotateCcwIcon,
   ServerIcon,
   SparklesIcon,
   TargetIcon,
@@ -70,25 +70,22 @@ import {
   actionKindBadgeVariant,
   actionKindLabel,
   actionDetailSummary,
-  actionSettingsLink,
   formatActionResolution,
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
   canReopenAction,
+  keyboardDefault,
   resolveRecommendedOptionId,
+  optionDescription,
   type SnoozePreset,
 } from "./ActionView.logic";
-import {
-  AskFirst,
-  explainActionQuestion,
-  getActionSideChatSession,
-  useActionSideChat,
-} from "./AskFirst";
+import { AskFirst, explainActionQuestion, useActionSideChat } from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
 import { useActionPermissions } from "./useActionPermissions";
+import { useActionOptionPick } from "./useActionOptionPick";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "./ActionReply";
 import { StepWizard } from "./StepWizard";
 import { useStepWizard } from "./useStepWizard";
@@ -293,7 +290,6 @@ export function ActionView({ selectedActionId }: { readonly selectedActionId: Ac
         initialActionId,
         state.actions.get(selectedActionId)?.payloadDigest,
       ])}
-      initialActionId={initialActionId}
       selectedActionId={selectedActionId}
       background={modalOpen}
     />
@@ -301,15 +297,13 @@ export function ActionView({ selectedActionId }: { readonly selectedActionId: Ac
 }
 
 function ActionViewContent({
-  initialActionId,
   selectedActionId,
   background,
 }: {
-  readonly initialActionId: ActionId | null;
   readonly selectedActionId: ActionId;
   readonly background: boolean;
 }) {
-  const { state, isInitialLoading: isLoading, mutate, activeHostEnvironmentId } = useEcho();
+  const { state, isInitialLoading: isLoading, mutate } = useEcho();
   const navigate = useNavigate();
   const location = useLocation();
   const { isMobile } = useSidebarMobile();
@@ -322,13 +316,6 @@ function ActionViewContent({
   const [saveAsRule, setSaveAsRule] = useState(false);
   const [ruleText, setRuleText] = useState("");
   const [ruleError, setRuleError] = useState(false);
-  const [attachedSideChatNote, setAttachedSideChatNote] = useState<string | null>(() => {
-    if (!initialActionId) return null;
-    const session = getActionSideChatSession(activeHostEnvironmentId, initialActionId);
-    if (!session?.attachedId) return null;
-    return session.history.find((item) => item.id === session.attachedId)?.answer ?? null;
-  });
-  const [pickingOptionId, setPickingOptionId] = useState<string | null>(null);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [resnoozeOpen, setResnoozeOpen] = useState(false);
   // On phones an open tray can cover the question. Follow the layout until the user toggles it.
@@ -340,7 +327,6 @@ function ActionViewContent({
   const ruleInputRef = useRef<HTMLInputElement>(null);
   const askSectionRef = useRef<HTMLElement | null>(null);
   const optionsBeforeAskRef = useRef(true);
-  const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const queue = useActionQueue(activeAction, "standard");
   const openActions = queue.actions;
@@ -352,15 +338,6 @@ function ActionViewContent({
   const project = useT3Projects().find(
     (item) => item.environmentId === thread?.environmentId && item.id === thread?.projectId,
   );
-
-  useEffect(() => {
-    return () => {
-      if (pickTimerRef.current !== null) {
-        clearTimeout(pickTimerRef.current);
-        pickTimerRef.current = null;
-      }
-    };
-  }, []);
 
   const activeSpace = activeAction?.spaceId
     ? (state.spaces.get(activeAction.spaceId) ?? null)
@@ -380,8 +357,8 @@ function ActionViewContent({
 
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const decision = actionDecision(activeAction);
-  const { canAsk, canSaveRule, canSavePermission } = useActionPermissions(activeAction);
-  const settingsLink = activeAction ? actionSettingsLink(activeAction) : null;
+  const { canAsk, canSaveRule, canSavePermission, automation, replyHeld } =
+    useActionPermissions(activeAction);
   const summary = activeAction ? actionDetailSummary(activeAction) : "";
   const isSingleStepOpen = isOpenAction && !decision && activeAction.steps.length === 0;
   const isMultiStepOpen = isOpenAction && !decision && activeAction.steps.length > 0;
@@ -390,14 +367,14 @@ function ActionViewContent({
 
   const sideChat = useActionSideChat({
     actionId: activeAction?.id ?? null,
-    attachedNote: attachedSideChatNote,
-    onAttachNote: setAttachedSideChatNote,
     onAnswered: drafts.clearSentQuestion,
   });
 
+  const attachedSideChatNote = sideChat.attachedAnswer;
   const enterAskMode = () => {
     if (!canAsk) return;
     wizard.cancelPick();
+    cancelPick();
     if (!askMode) {
       optionsBeforeAskRef.current = optionsExpanded;
       if (isSingleStepOpen && optionsExpanded) {
@@ -439,9 +416,7 @@ function ActionViewContent({
     activeAction && recommendedOptionId
       ? (activeAction.options.find((o) => o.id === recommendedOptionId) ?? null)
       : null;
-  const enterOptionId = isSingleStepOpen
-    ? (recommendedOptionId ?? activeAction?.options[0]?.id ?? null)
-    : null;
+  const enterOptionId = isSingleStepOpen ? keyboardDefault(activeAction) : null;
 
   const resolved = formatActionResolution(activeAction);
 
@@ -494,10 +469,7 @@ function ActionViewContent({
   ) => {
     if (busy || !acceptsActionReply(action, payload)) return;
     const ruleCheck = validateRuleSelection(action);
-    if (!ruleCheck.ok) {
-      setPickingOptionId(null);
-      return;
-    }
+    if (!ruleCheck.ok) return;
 
     if (!queue.begin(action)) return;
     setBusy(true);
@@ -511,13 +483,12 @@ function ActionViewContent({
         resolution,
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
       });
+      drafts.clearAnswer(payload);
+      sideChat.clearAttached();
       if (!queue.isCurrent()) return;
-      drafts.clearAnswer();
       setSaveAsRule(false);
       setRuleText("");
       setRuleError(false);
-      sideChat.clearAttached();
-      setPickingOptionId(null);
 
       if (!canReopenAction(saved)) {
         toastManager.add(
@@ -538,7 +509,7 @@ function ActionViewContent({
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
               actionId: action.id,
-              sendUndoToThread: Boolean(action.undo?.instruction),
+              sendUndoToThread: false,
             })
               .then(() => {
                 queue.go(action.id);
@@ -556,7 +527,6 @@ function ActionViewContent({
       });
       queue.advance();
     } catch (err) {
-      setPickingOptionId(null);
       toastManager.add({
         title: "Couldn't save change",
         description: err instanceof Error ? err.message : String(err),
@@ -571,27 +541,21 @@ function ActionViewContent({
   const wizard = useStepWizard(
     activeAction,
     drafts,
-    !isMultiStepOpen || busy || background || askMode,
+    !isMultiStepOpen || busy || background || askMode || replyHeld,
     (target, answers) => resolveAction(target, { answers }),
   );
   const showComposer =
     isOpenAction &&
     ((canAsk && askMode) || isSingleStepOpen || (!decision && wizard.editor !== null));
 
-  const pickOptionWithBeat = (action: Action, optionId: string) => {
-    if (busy || pickingOptionId !== null) return;
-    const ruleCheck = validateRuleSelection(action);
-    if (!ruleCheck.ok) return;
-
-    if (pickTimerRef.current !== null) {
-      clearTimeout(pickTimerRef.current);
-    }
-    setPickingOptionId(optionId);
-    pickTimerRef.current = setTimeout(() => {
-      pickTimerRef.current = null;
-      void resolveAction(action, { optionId });
-    }, 180);
-  };
+  const { pickingOptionId, cancelPick, optionDisabled, pickOptionWithBeat } = useActionOptionPick({
+    action: activeAction,
+    asking: askMode,
+    disabled: !isSingleStepOpen || busy || background || replyHeld,
+    automation,
+    delay: 180,
+    onChoose: (action, optionId) => void resolveAction(action, { optionId }),
+  });
 
   const snoozeAction = async (action: Action, preset: SnoozePreset) => {
     if (busy) return;
@@ -673,6 +637,7 @@ function ActionViewContent({
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
+      sideChat.clearAttached();
       if (!queue.isCurrent()) return;
       if (!canReopenAction({ ...action, status: "dismissed" })) {
         toastManager.add({ title: "Action dismissed", description: action.ask });
@@ -717,61 +682,12 @@ function ActionViewContent({
     }
   };
 
-  const reopenHandledAction = async (action: Action, sendUndoToThread: boolean) => {
-    if (busy) return;
-    if (!queue.begin(action)) return;
-    setBusy(true);
-    try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
-        actionId: action.id,
-        sendUndoToThread,
-      });
-      if (!queue.isCurrent()) return;
-      toastManager.add({
-        title: sendUndoToThread ? "Undone and reopened" : "Action reopened",
-        description: action.ask,
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't save change",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      queue.end();
-      setBusy(false);
-    }
-  };
-
-  const askMeNextTime = async (action: Action) => {
-    if (busy || !action.spaceId) return;
-    if (!queue.begin(action)) return;
-    setBusy(true);
-    try {
-      await mutate(ECHO_RPC_METHODS.rulesCreate, {
-        spaceId: action.spaceId,
-        text: `Ask me before handling: ${action.ask}`,
-      });
-      if (!queue.isCurrent()) return;
-      toastManager.add({
-        title: "Echo will ask you next time",
-        description: "Added to this space's learned rules.",
-        type: "success",
-      });
-    } catch (err) {
-      toastManager.add({
-        title: "Couldn't save change",
-        description: err instanceof Error ? err.message : String(err),
-        type: "error",
-      });
-    } finally {
-      queue.end();
-      setBusy(false);
-    }
-  };
-
   const canPickDirectOptions =
-    !askMode && isSingleStepOpen && activeAction !== null && activeAction.options.length > 0;
+    !askMode &&
+    (shortViewport || optionsExpanded) &&
+    isSingleStepOpen &&
+    activeAction !== null &&
+    activeAction.options.length > 0;
   const canOpenThread = Boolean(activeAction?.environmentId && activeAction?.threadId);
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
@@ -799,12 +715,12 @@ function ActionViewContent({
         canPickDirectOptions && activeAction
           ? (index) => {
               const option = activeAction.options[index];
-              if (option) pickOptionWithBeat(activeAction, option.id);
+              if (option) pickOptionWithBeat(option.id);
             }
           : undefined,
       onConfirmRecommended:
         canPickDirectOptions && activeAction && enterOptionId
-          ? () => pickOptionWithBeat(activeAction, enterOptionId)
+          ? () => pickOptionWithBeat(enterOptionId)
           : undefined,
       onFocusReply: isOpenAction ? () => exitAskMode(true) : undefined,
       onToggleAskFirst: canAsk ? toggleAskMode : undefined,
@@ -877,20 +793,13 @@ function ActionViewContent({
         {activeAction.options.map((opt, idx) => {
           const isRecommended = opt.id === recommendedOptionId;
           const isPicking = pickingOptionId === opt.id;
-          const subtitle = isRecommended
-            ? activeAction.recommendation?.rationale ||
-              (opt.hint && opt.hint !== opt.label ? opt.hint : null)
-            : opt.hint && opt.hint !== opt.label
-              ? opt.hint
-              : null;
-
           return (
             <button
               key={opt.id}
               type="button"
               aria-pressed={isPicking}
-              disabled={busy || (pickingOptionId !== null && !isPicking)}
-              onClick={() => pickOptionWithBeat(activeAction, opt.id)}
+              disabled={optionDisabled(opt)}
+              onClick={() => pickOptionWithBeat(opt.id)}
               className={cn(
                 "group flex w-full cursor-pointer items-start gap-2.5 rounded-md bg-transparent py-1.5 text-start outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50",
                 shortViewport ? "px-2" : "ps-2 sm:ps-1.5",
@@ -912,11 +821,14 @@ function ActionViewContent({
                     </span>
                   ) : null}
                 </span>
-                {subtitle ? (
-                  <span className="text-2xs leading-relaxed text-pretty wrap-anywhere text-muted-foreground">
-                    {subtitle}
+                {optionDescription(activeAction, opt).map((line) => (
+                  <span
+                    key={line}
+                    className="text-2xs leading-relaxed text-pretty wrap-anywhere text-muted-foreground"
+                  >
+                    {line}
                   </span>
-                ) : null}
+                ))}
               </div>
               {idx < 9 ? (
                 <span className="flex h-5 shrink-0 items-center">
@@ -960,7 +872,8 @@ function ActionViewContent({
           ) : (
             <div
               className={cn(
-                "mx-auto max-w-(--chat-content-max-width) pt-8",
+                "mx-auto max-w-(--chat-content-max-width)",
+                shortViewport ? "pt-2" : "pt-4 sm:pt-8",
                 isOpenAction ? "pb-4" : "pb-20",
               )}
             >
@@ -1092,24 +1005,6 @@ function ActionViewContent({
                   ) : null}
                   {decision === "delivery" && <DeliverySource action={activeAction} />}
 
-                  {settingsLink ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="mt-4"
-                      onClick={() =>
-                        void navigate({
-                          to: "/settings/spaces",
-                          search: { spaceId: activeAction.spaceId ?? undefined },
-                          hash: settingsLink.hash,
-                        })
-                      }
-                    >
-                      <ExternalLinkIcon className="size-3.5" />
-                      {settingsLink.label}
-                    </Button>
-                  ) : null}
-
                   <ActionImpact action={activeAction} />
 
                   {/* Standalone Echo rationale callout */}
@@ -1182,17 +1077,7 @@ function ActionViewContent({
                         </div>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        {activeAction.status === "dismissed" && canReopenAction(activeAction) ? (
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={busy}
-                            onClick={() => void reopenHandledAction(activeAction, false)}
-                          >
-                            <RotateCcwIcon className="size-3" />
-                            <span>Reopen</span>
-                          </Button>
-                        ) : null}
+                        <ActionRecovery action={activeAction} disabled={busy} />
                       </div>
                     </div>
                   ) : null}
@@ -1226,50 +1111,9 @@ function ActionViewContent({
                           </div>
                         </div>
 
-                        {canReopenAction(activeAction) && (
-                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                            {activeAction.resolvedBy === "echo" ? (
-                              <>
-                                {!activeAction.undo?.undoneAt ? (
-                                  <Button
-                                    variant="outline"
-                                    size="xs"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      void reopenHandledAction(
-                                        activeAction,
-                                        Boolean(activeAction.undo?.instruction),
-                                      )
-                                    }
-                                  >
-                                    <RotateCcwIcon className="size-3" />
-                                    <span>Undo</span>
-                                  </Button>
-                                ) : null}
-                                {activeAction.spaceId !== null ? (
-                                  <Button
-                                    variant="ghost-muted"
-                                    size="xs"
-                                    disabled={busy}
-                                    onClick={() => void askMeNextTime(activeAction)}
-                                  >
-                                    Ask me next time
-                                  </Button>
-                                ) : null}
-                              </>
-                            ) : (
-                              <Button
-                                variant="outline"
-                                size="xs"
-                                disabled={busy}
-                                onClick={() => void reopenHandledAction(activeAction, false)}
-                              >
-                                <RotateCcwIcon className="size-3" />
-                                <span>Reopen</span>
-                              </Button>
-                            )}
-                          </div>
-                        )}
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <ActionRecovery action={activeAction} disabled={busy} />
+                        </div>
                       </div>
 
                       {resolved.answers.length > 0 ? (
@@ -1335,6 +1179,7 @@ function ActionViewContent({
                       <ActionDecisionPanel
                         action={activeAction}
                         canSavePermission={canSavePermission}
+                        automation={automation}
                         disabled={busy || background || askMode}
                         onChoose={(optionId) => void resolveAction(activeAction, { optionId })}
                         onOpenThread={() => openThreadForAction(activeAction)}
@@ -1359,6 +1204,13 @@ function ActionViewContent({
                     </div>
                   ) : null}
 
+                  {shortViewport && optionRows && !askMode ? (
+                    <ComposerBanner.Root detached variant="info" className="mt-4">
+                      <ComposerBanner.Body className="px-2 py-1 sm:ps-2">
+                        {optionRows}
+                      </ComposerBanner.Body>
+                    </ComposerBanner.Root>
+                  ) : null}
                   {/* Evidence Section — sits cleanly in the scrollable reading stage above docked options */}
                   {activeAction.evidence.length > 0 &&
                   !(isOpenAction && decision === "permission") ? (
@@ -1399,13 +1251,6 @@ function ActionViewContent({
                       sectionRef={askSectionRef}
                     />
                   )}
-                  {shortViewport && optionRows && !askMode ? (
-                    <ComposerBanner.Root detached variant="info" className="mt-4">
-                      <ComposerBanner.Body className="px-2 py-1 sm:ps-2">
-                        {optionRows}
-                      </ComposerBanner.Body>
-                    </ComposerBanner.Root>
-                  ) : null}
                 </article>
               )}
             </div>
@@ -1477,7 +1322,9 @@ function ActionViewContent({
                         onToggle={canAsk ? toggleAskMode : undefined}
                         sideChat={sideChat}
                         attachedNote={attachedSideChatNote}
-                        busy={busy || pickingOptionId !== null}
+                        busy={
+                          busy || pickingOptionId !== null || background || (!askMode && replyHeld)
+                        }
                         onAnswer={(note) => resolveAction(activeAction, { note })}
                       />
                     </div>
@@ -1541,7 +1388,7 @@ function ActionViewContent({
                         />
                         <span className="truncate">
                           Do this yourself next time
-                          {activeAction.recommendation?.suggestedRule ? (
+                          {!shortViewport && activeAction.recommendation?.suggestedRule ? (
                             <span className="ml-1 text-foreground/75">
                               · {activeAction.recommendation.suggestedRule}
                             </span>

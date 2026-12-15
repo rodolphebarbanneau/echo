@@ -93,6 +93,7 @@ export function proseLines(
     }
     if (
       code ||
+      /^\s*\*\*(?:answer|réponse)(?:\*\*)?[ \t]*:/iu.test(raw) ||
       /^\s*(?:>|(?:[-*+]|\d+[.)]) \[x\]|["“«`]|(?:example|exemple|ejemplo|beispiel|e\.g\.|sample|quote|answered|résolu|réponse|answer)\s*[: ,])/iu.test(
         raw,
       )
@@ -134,8 +135,9 @@ export function proseLines(
     }
     if (draft) continue;
     const base = match.index + raw.lastIndexOf(line);
+    const lineEnd = match.index + raw.length;
     let answered = false;
-    for (const match of line.matchAll(/.+?(?:[.!?;](?=\s+|$)|$)/gu)) {
+    for (const match of line.matchAll(/.+?(?:[.!?;](?:\*\*)?(?=\s+|$)|$)/gu)) {
       const rawSentence = match[0].trim();
       const sentence = rawSentence.replace(/\*\*/gu, "");
       if (answered) {
@@ -145,7 +147,15 @@ export function proseLines(
       if (!sentence || /^["“«`]/u.test(sentence) || closedRequest.test(sentence)) continue;
       if (
         sentence.endsWith("?") &&
-        /^\s*(?:yes|no|oui|non|sí|ja|nein|ya (?:eligió|elegimos|decidimos)|already|we (?:did|chose|decided)|answer|réponse|of course|because)\b/iu.test(
+        match.index + match[0].length === line.length &&
+        /^\n[ \t]*(?:\*\*)?(?:answer|réponse)(?:\*\*)?[ \t]*:[ \t*]*[^\s*]/iu.test(
+          text.slice(lineEnd),
+        )
+      )
+        continue;
+      if (
+        sentence.endsWith("?") &&
+        /^\s*(?:\*\*)?(?:yes|no|oui|non|sí|ja|nein|ya (?:eligió|elegimos|decidimos)|already|we (?:did|chose|decided)|answer|réponse|of course|because)\b/iu.test(
           line.slice(match.index + match[0].length),
         )
       ) {
@@ -346,12 +356,19 @@ export function parseWorkerReport(
       return all.replace(/[^\n]/gu, " ");
     },
   );
-  for (const { line, offset, todo } of proseLines(prose)) {
+  const context: string[] = [];
+  for (const { line, offset, todo, raw } of proseLines(prose)) {
     const quote = decisionQuestion(line);
     if (quote) {
-      add("decision", quote, "prose", { offset: offset + line.indexOf(quote) });
-    } else if (explicitDecisionRequest(line)) add("decision", line, "prose", { offset });
-    else if (
+      add("decision", quote, "prose", { offset: offset + Math.max(0, raw.indexOf(quote)) });
+      context.push(line.slice(0, line.indexOf(quote)));
+      continue;
+    }
+    if (explicitDecisionRequest(line)) {
+      add("decision", line, "prose", { offset });
+      continue;
+    }
+    if (
       /^(?:blocked|blocker|waiting for|obtain .*credentials|requires? (?:access|approval|sign-in))\b/iu.test(
         line,
       )
@@ -364,6 +381,7 @@ export function parseWorkerReport(
       )
     )
       add("task", line, "prose", { offset });
+    context.push(line);
   }
   // Preserve explicit dependencies and keep ambiguous deployment requests behind
   // their prerequisites. Never treat a free-form instruction as release consent.
@@ -404,6 +422,11 @@ export function parseWorkerReport(
   return {
     report: {
       summary,
+      // Retain the full report for review. The Action should not quote a
+      // recipient's draft or cut a repeated question off at the summary limit.
+      ...(!main && items.some((item) => item.kind === "decision")
+        ? { actionContext: clean(context.join(" "), 550) }
+        : {}),
       outcome: status !== "completed" ? status : main ? String(main.outcome) : "unverified",
       structured: !!main,
       channel: primary.channel,

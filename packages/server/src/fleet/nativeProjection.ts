@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import {
   OrchestrationV2UserInputQuestion,
   ProviderApprovalOption,
+  ProviderRequestKind,
   PullRequestState,
   RuntimeMode,
   ThreadGroup,
@@ -30,6 +31,16 @@ const isRuntimeMode = Schema.is(RuntimeMode);
 const isPullRequestState = Schema.is(PullRequestState);
 const isInputQuestions = Schema.is(Schema.Array(OrchestrationV2UserInputQuestion));
 const isApprovalOptions = Schema.is(Schema.NonEmptyArray(ProviderApprovalOption));
+const isApprovalKind = Schema.is(ProviderRequestKind);
+// Match T3's TimelinePendingApprovalRow. The category and app identify who
+// is requesting what, even when two providers supply identical prompts.
+const approvalLabels: Record<ProviderRequestKind, string> = {
+  command: "Command approval",
+  "file-change": "File change approval",
+  "file-read": "File read approval",
+  permission: "App permission approval",
+  "mcp-elicitation": "App access approval",
+};
 
 export function mapT3ShellStatus(status: string | undefined | null): GatewayThreadShell["status"] {
   switch (status) {
@@ -185,7 +196,7 @@ export async function resolveRequestResponse(
   }
   if (effect.answers && Object.keys(effect.answers).length) return { answers: effect.answers };
   if (effect.text === undefined) return {};
-  const item = collectTurnItems(await readProjection()).find(
+  const item = collectTurnItems(await readProjection()).findLast(
     (row) => row.type === "user_input_request" && row.requestId === effect.requestId,
   );
   if (!item) throw new Error("This question is no longer available. Check the worker thread.");
@@ -205,13 +216,7 @@ export function extractPendingRequestDetail(
 ): GatewayPendingRequest {
   const requestId = String(pendingSummary.id ?? pendingSummary.requestId ?? "");
   const rawKind = String(pendingSummary.kind ?? "");
-  const isApproval =
-    rawKind === "command" ||
-    rawKind === "file-change" ||
-    rawKind === "file-read" ||
-    rawKind === "permission" ||
-    rawKind === "mcp-elicitation" ||
-    rawKind === "approval";
+  const isApproval = isApprovalKind(rawKind) || rawKind === "approval";
   const kind: GatewayPendingRequest["kind"] = isApproval ? "approval" : "input";
   const source: GatewayPendingRequest["source"] = isWorkflow ? "t3_workflow" : "t3_request";
   const name = workerThreadTitle(threadTitle, null);
@@ -219,7 +224,7 @@ export function extractPendingRequestDetail(
     (isApproval ? "Approval needed" : "Input needed") + (name ? ` in ${name}` : "");
 
   const items = collectTurnItems(projection);
-  const matchingItem = items.find((item) => {
+  const matchingItem = items.findLast((item) => {
     const type = item.type;
     if (type !== "approval_request" && type !== "user_input_request") return false;
     return String(item.requestId ?? "") === requestId;
@@ -247,10 +252,12 @@ export function extractPendingRequestDetail(
     // Omitted choices use the native defaults. A supplied list is authoritative, so
     // never turn an empty, malformed or ambiguous approval into a binary prompt.
     const rawOptions = matchingItem.options;
+    const reqKind = matchingItem.requestKind ?? rawKind;
     if (
-      rawOptions !== undefined &&
-      (!isApprovalOptions(rawOptions) ||
-        new Set(rawOptions.map((option) => option.decision)).size !== rawOptions.length)
+      (isApprovalKind(rawKind) && rawKind !== reqKind) ||
+      (rawOptions !== undefined &&
+        (!isApprovalOptions(rawOptions) ||
+          new Set(rawOptions.map((option) => option.decision)).size !== rawOptions.length))
     ) {
       return {
         requestId,
@@ -264,24 +271,33 @@ export function extractPendingRequestDetail(
     }
     const prompt = typeof matchingItem.prompt === "string" ? matchingItem.prompt : "";
     const reason = typeof matchingItem.reason === "string" ? matchingItem.reason : "";
-    const itemTitle =
-      typeof matchingItem.title === "string" && matchingItem.title.trim().length > 0
-        ? matchingItem.title.trim()
-        : prompt.slice(0, 140) || fallbackTitle;
-    const detail =
-      [prompt, reason].filter((s) => s.trim().length > 0).join("\n\n") || fallbackMessageText || "";
     const options = rawOptions?.map((o) => ({
       id: o.decision,
       label: o.label,
       ...(o.warning === undefined ? {} : { hint: o.warning }),
     }));
-    const reqKind = String(matchingItem.requestKind ?? rawKind);
     const command =
       typeof matchingItem.command === "string" && matchingItem.command.trim().length > 0
         ? matchingItem.command
         : reqKind === "command" && prompt.trim().length > 0
-          ? prompt.trim()
+          ? prompt
           : undefined;
+    const label = isApprovalKind(reqKind) ? approvalLabels[reqKind] : "Approval needed";
+    const app = matchingItem.appName ?? pendingSummary.appName;
+    const identity = typeof app === "string" && app.trim() ? label + " · " + app.trim() : label;
+    // Keep an explicit provider title when it adds information. Never use
+    // the beginning of a long prompt or command as a second title.
+    const title = typeof matchingItem.title === "string" ? matchingItem.title.trim() : "";
+    const itemTitle =
+      title && !prompt.trim().startsWith(title) && !command?.trim().startsWith(title)
+        ? title
+        : identity;
+    const body = [prompt, reason].filter((s) => s.trim());
+    if (!body.length && fallbackMessageText) body.push(fallbackMessageText);
+    if (itemTitle !== identity) body.unshift(identity);
+    const detail = [...new Set(body)]
+      .filter((text) => text !== itemTitle && text !== command)
+      .join("\n\n");
 
     return {
       requestId,
@@ -350,7 +366,7 @@ function record(value: unknown): Row {
 export function nativeRequestTarget(projection: Row | undefined, requestId: string) {
   const request = rows(projection?.runtimeRequests).find((row) => row.id === requestId);
   const capability = record(request?.responseCapability).type;
-  const card = collectTurnItems(projection).find(
+  const card = collectTurnItems(projection).findLast(
     (item) =>
       item.requestId === requestId &&
       (item.type === "approval_request" || item.type === "user_input_request"),
@@ -469,12 +485,13 @@ function pendingCards(
       subagentsById.set(agent.id, agent);
     }
   }
+  // T3's derivePendingThreadRequests uses the last matching card. Use the
+  // same scope here and when resolving the run that owns the response.
   const cardsByRequestId = new Map<string, Row>();
   for (const item of items) {
     if (
       (item.type === "approval_request" || item.type === "user_input_request") &&
-      typeof item.requestId === "string" &&
-      !cardsByRequestId.has(item.requestId)
+      typeof item.requestId === "string"
     ) {
       cardsByRequestId.set(item.requestId, item);
     }
