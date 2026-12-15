@@ -4,6 +4,31 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.13] - 2026-12-15
+
+### Before you upgrade
+
+- **Linked Projects now allow read-only access by default.** A Space Orchestrator can read eligible files on authorized machines. File contents may reach your AI provider. An untouched **Off** in Alpha 12 becomes enabled. Echo keeps recorded opt-outs and allowlists. Unlink sensitive Projects before updating if you need to keep them private. [Review file access](docs/spaces.mdx).
+- **Automation limits start off.** Echo removes untouched defaults. If you customized a wake, tool or follow-up limit, Echo keeps that group of limits together. Check **Settings → Spaces → Automation limits** for old values. Root has its own limits. Provider charges and quotas still apply.
+- On first start, the host upgrades an Alpha 12 workspace from schema 18 to 21. Update paired clients too. Keep a complete pre-upgrade backup if you may need to return to Alpha 12. [Upgrade guide](docs/upgrade.mdx).
+
+### Control the work
+
+- **Pause automation** holds new work across Root and every Space while current turns can finish. **Stop all** also interrupts Echo-managed turns and cancels queued Echo messages it can identify. Echo reports machines it couldn’t reach and stays paused until you choose **Resume**.
+- Open **Permissions** in the Orchestrator header to control delegation and worker permissions. Answer supported worker requests directly in **Actions**. Persistent permissions require a separate confirmation.
+- Choose models and provider options by role in **Settings → Spaces**. For example, use a smaller model for **Ask first** while keeping your planning model for the Orchestrator. Reviews and Widget Studio can also use separate models. [Model defaults](docs/providers.mdx).
+
+### Make decisions with context
+
+- Actions show the request, its source and what your answer will do. Echo filters repeated excerpts, quoted questions and worker recaps. It keeps draft answers when switching views and distinguishes reopening a decision from sending a correction.
+- Echo checks that a permission request still matches what you reviewed. Pressing Enter no longer grants an approval implicitly. You can still reject or cancel supported permission requests while paused.
+- Echo tracks answers against the responding worker run, retries confirmed failed Orchestrator turns with backoff and flags uncertain deliveries for review. [Working with Actions](docs/actions.mdx).
+
+### Navigation and setup
+
+- Orbit breadcrumbs return to the overview. Back and Forward restore the conversation for each visit.
+- **Add folder** returns you to the **New Space** form with your choices intact. The desktop folder picker now works on local Echo workspaces.
+
 ## [0.1.0-alpha.12] - 2026-12-15
 
 ### Orchestrator in the sidebar

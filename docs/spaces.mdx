@@ -56,7 +56,7 @@ Bound tasks follow the destination thread’s live model, permissions and checko
 
 ## File access
 
-On Alpha 12, file access starts **Off**. Starting with [schema 19](/docs/upgrade), the Space Orchestrator can read eligible files in linked Projects by default. This applies on the local workspace host and on remote machines with [Read project files](/docs/machines#workspace-permissions) enabled. **File contents may be sent to the configured AI provider.**
+Starting with [Alpha 13](/docs/upgrade#what-changes-in-alpha-13), the Space Orchestrator can read eligible files in linked Projects by default. This applies on the local workspace host and on remote machines with [Read project files](/docs/machines#workspace-permissions) enabled. **File contents may be sent to the configured AI provider.**
 
 Unlinked Projects stay inaccessible. Links created on a device without permission to grant access start **Off**. Existing links inherit the read-only default unless you explicitly chose **Off** or **Specific files and folders**. Echo keeps those choices.
 

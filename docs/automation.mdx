@@ -17,7 +17,7 @@ Echo always asks about worker permission requests, supervised assistance, explic
 
 ## Set worker permissions
 
-On Alpha 12, choose **Worker thread runtime mode** under **Settings → Spaces → Orchestrator & workers**. In newer builds, open **Permissions** in the Orchestrator header. In Root, choose the Space you want to configure.
+Open **Permissions** in the Orchestrator header. In Root, choose the Space you want to configure.
 
 **Automate routine worker tasks** controls when the Orchestrator can delegate work. **New worker permissions** controls what those workers can do on their machines, including automated reviews. The Orchestrator itself uses Echo tools and delegates commands and edits to workers.
 
@@ -59,9 +59,7 @@ Review what Echo handled under **Actions → By Echo**. Edit, pause or remove a 
 
 ## Limit automatic work
 
-On Alpha 12, Echo applies limits automatically. Find them under **Settings → Spaces → your Space → Budgets**.
-
-Open **Settings → Spaces**, choose a Space and find **Automation limits**. Starting with [schema 20](/docs/upgrade), every limit is off by default. Edit the suggested number, then switch the limit on. A number next to **Off** is only a preview. This device remembers the last saved value separately for each workspace and Space.
+Open **Settings → Spaces**, choose a Space and find **Automation limits**. Every limit is off by default. [Upgraded Spaces](/docs/upgrade#what-changes-in-alpha-13) may retain previous limits. Edit the suggested number, then switch the limit on. A number next to **Off** is only a preview. This device remembers the last saved value separately for each workspace and Space.
 
 A wake is one automatic run of the Orchestrator. Wake limits count the last 60 minutes or 24 hours. If a limit is reached, Echo keeps queued updates and resumes as soon as a slot opens. Raising or disabling a limit immediately rechecks the queue. A workspace pause still requires **Resume**.
 
