@@ -50,6 +50,18 @@ function runToolingTests() {
 function main(): void {
   requireBuild();
   const cmd = Process.argv[2] ?? "all";
+  if (cmd === "install-runtimes") {
+    // Both the server's real browser tests and the desktop suite run offline.
+    // Provision their pinned runtimes explicitly before network isolation.
+    const options = { cwd: BUILD_DIR, stdio: "inherit", windowsHide: true } as const;
+    execFileSync(Process.execPath, ["apps/desktop/scripts/ensure-electron-runtime.mjs"], options);
+    execFileSync(
+      Process.execPath,
+      ["apps/web/node_modules/playwright/cli.js", "install", "chromium"],
+      options,
+    );
+    return;
+  }
   if (cmd === "tools") return runToolingTests();
   if (cmd === "native") {
     ensureWebRoutes(BUILD_DIR, resolveVpBinary());

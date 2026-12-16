@@ -45,8 +45,7 @@ npm run build:app
 npm run tc
 npm run fmt:check
 npm run lint
-node .build/t3code/apps/desktop/scripts/ensure-electron-runtime.mjs
-node .build/t3code/apps/web/node_modules/playwright/cli.js install chromium
+npm run test:install-runtimes
 npm test
 npm run evals
 npm run smoke

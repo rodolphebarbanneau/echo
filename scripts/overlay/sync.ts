@@ -196,8 +196,7 @@ function main() {
     command("scripts/quality/branding.ts");
     command("scripts/quality/typecheck.ts");
     command("scripts/app/build.ts", "--filter", "t3");
-    command(".build/t3code/apps/desktop/scripts/ensure-electron-runtime.mjs");
-    command(".build/t3code/apps/web/node_modules/playwright/cli.js", "install", "chromium");
+    command("tests/run.ts", "install-runtimes");
     for (const task of ["all", "native"]) {
       if (process.env.CI && process.platform === "linux") {
         execFileSync(

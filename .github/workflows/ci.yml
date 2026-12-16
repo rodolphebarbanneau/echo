@@ -94,9 +94,7 @@ jobs:
         run: npm run tc
 
       - name: Install Electron and Chromium before the offline tests
-        run: |
-          node .build/t3code/apps/desktop/scripts/ensure-electron-runtime.mjs
-          node .build/t3code/apps/web/node_modules/playwright/cli.js install chromium
+        run: npm run test:install-runtimes
 
       - name: Run offline isolation, unit, invariant, scenario, and sandbox tests
         run: bash .github/scripts/run-offline.sh node tests/run.ts

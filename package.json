@@ -30,6 +30,7 @@
     "tc": "node scripts/quality/typecheck.ts",
     "typecheck": "node scripts/quality/typecheck.ts",
     "test": "node tests/run.ts",
+    "test:install-runtimes": "node tests/run.ts install-runtimes",
     "test:tools": "node tests/run.ts tools",
     "test:upstream": "node --test scripts/overlay/sync.preflight.ts",
     "test:native": "node tests/run.ts native",
