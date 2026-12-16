@@ -1,8 +1,9 @@
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+import { Navigate, Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { EchoRouteView, useShownEchoRouteTarget } from "../echo/routes/EchoRouteView";
 import { preloadWorkspacePathname } from "../echo/routes/echoRoutePreload";
 import { recordBackgroundWorkspacePathname } from "../echo/routes/echoRoutes";
+import { useOrchestratorRedirect } from "../echo/routes/useOrchestratorRedirect";
 import {
   GlobalVoiceInputIndicator,
   SidebarInset,
@@ -19,6 +20,11 @@ function ChatRouteLayout() {
   // keeps the active Echo page or thread mounted, inert, and visible behind the backdrop.
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
   const { shownEchoTarget } = useShownEchoRouteTarget(shownTarget !== null);
+  const orchestrator = useOrchestratorRedirect(
+    !modalOpen && shownTarget?.kind === "server" ? shownTarget.threadRef : null,
+  );
+  if (orchestrator === "pending") return <SidebarInset className="h-dvh" />;
+  if (orchestrator) return <Navigate {...orchestrator} replace />;
   return (
     <>
       {shownTarget?.kind === "server" && !modalOpen ? (

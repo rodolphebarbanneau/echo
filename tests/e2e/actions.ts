@@ -231,6 +231,53 @@ export async function verifyActionDetail(
       attachedAndReturned.backToAnswerMode,
     `Inline Ask attach & mode toggle check failed: ${JSON.stringify(attachedAndReturned)}`,
   );
+
+  const openSideChat = `Array.from(document.querySelectorAll('main [data-action-side-chat] button'))
+    .find(el => el.innerText.trim() === 'Open side chat')`;
+  assert(await page.waitFor(openSideChat), "Missing link to the Action side chat");
+  await page.eval(`${openSideChat}.click()`);
+  const sideChat = `(() => {
+    const pane = document.querySelector('[data-echo-side-chat]');
+    const nav = document.querySelector('nav[aria-label="Orchestrator path"]');
+    const newChat=pane?.querySelector('[aria-label="New side chat"]')?.getBoundingClientRect();
+    return location.pathname === '/echo/spaces/${seeded.spaceId}/orchestrator' &&
+      nav?.querySelector('[data-echo-workspace="${seeded.spaceId}"]') &&
+      nav.querySelectorAll('li[aria-hidden]').length === 1 &&
+      !document.querySelector('nav[aria-label="Thread breadcrumb"]') &&
+      !document.querySelector('[data-thread-details-block-id="git"]') &&
+      pane?.querySelector('[aria-label="Back to Action"]') &&
+      newChat?.width > 0 && newChat.right <= pane.getBoundingClientRect().right &&
+      pane.querySelector('[contenteditable=true]') &&
+      !Array.from(pane.querySelectorAll('[data-chat-provider-model-picker], [data-resting-block="mode"], [data-composer-permissions-trigger]'))
+        .some(el => el.getBoundingClientRect().width > 0) &&
+      pane.innerText.includes('Why do you recommend this?') &&
+      pane.innerText.includes('Fixture answer for the offline UI test.') &&
+      !/Echo Orchestrator|Action context|Answer the person’s question/.test(pane.innerText);
+  })()`;
+  assert(
+    await page.waitFor(sideChat, 12_000),
+    "The linked side chat lost its question, answer or Space, or exposed internal project controls",
+  );
+  await page.shot("e2e-13a-action-side-chat");
+  const nativeLink = await page.eval<string>(`(() => {
+    const entry = history.state.echoOrchestrator;
+    return '/' + encodeURIComponent(entry.environmentId) + '/' + encodeURIComponent(entry.sideChatId);
+  })()`);
+  await page.eval(
+    `document.querySelector('[data-echo-side-chat] [aria-label="Back to Action"]').click()`,
+  );
+  assert(
+    await page.waitFor(`location.pathname === '/echo/actions/${createdActionId}' &&
+      document.querySelector('main footer [aria-label="Remove attached side-chat note"]')`),
+    "Returning from the side chat lost the Action or its attached note",
+  );
+  await page.eval("history.forward()");
+  assert(await page.waitFor(sideChat), "Forward did not restore the linked side chat");
+  await page.goto(baseUrl + nativeLink, 0);
+  assert(
+    await page.waitFor(`!history.state.echoOrchestrator?.fromAction && ${sideChat}`, 15_000),
+    "A native link to the side chat lost its parent",
+  );
 }
 
 export async function verifyActionBesideSpace(

@@ -2,7 +2,7 @@ import { pendingActionCounts } from "../sidebar/spacePicker";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectGoalProgress, selectSpaceGoals } from "@echo/client/state/goals";
 import { type ActionId, type GoalId, type SpaceId } from "@echo/contracts";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   BotIcon,
   ActivityIcon,
@@ -19,6 +19,7 @@ import {
 import {
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -31,6 +32,7 @@ import { GoalMeter, formatShortDate } from "../components/EchoBrand";
 import { WorkspaceTools } from "../components/PageHeader";
 import { isEditableOrModalActive } from "../echoKeys";
 import { resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { isSideChatOf, previousConversation } from "../routes/orchestratorThread";
 import {
   DEFAULT_SCOPE_PANEL_STATE,
   useOrchestratorPanelStore,
@@ -60,6 +62,7 @@ import {
   cn,
   isElectron,
   observeResize,
+  readThreadShell,
   scopeThreadRef,
   scopedThreadKey,
   useQuietThreadShell,
@@ -438,6 +441,41 @@ export function OrchestratorView({
   const inlineRightPanelOpen = isDesktop && rightPanelOpen;
   const { work, error: workError } = useOrchestratorWork(spaceId, background);
   const threadId = resolveOrchestratorThreadId(state, spaceId);
+  const entry = useLocation({ select: (location) => location.state.echoOrchestrator });
+  const target =
+    !orbit && entry && entry.spaceId === spaceId && entry.environmentId === hostEnvironmentId
+      ? entry
+      : null;
+  const previous = previousConversation(state, hostEnvironmentId, target);
+  const previousThread = previous?.threadId;
+  const openSideChat = useOrchestratorPanelStore((s) => s.openScopeSideChat);
+  const openedEntry = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (background || !state.hydrated || !hostEnvironmentId) return;
+    if (!target || (!previousThread && target.threadId !== threadId)) {
+      openedEntry.current = null;
+      return;
+    }
+    const key = JSON.stringify([router.state.location.state.__TSR_key, previousThread]);
+    // Closing a Settings modal must not reopen a tab the user already dismissed.
+    if (openedEntry.current === key) return;
+    openedEntry.current = key;
+    const panels = useOrchestratorPanelStore.getState();
+    panels.bindHost(hostEnvironmentId);
+    if (previousThread) openScopePanel(scopeKey, { surface: { id: "history", kind: "history" } });
+    else if (target.sideChatId) openSideChat(scopeKey, target.sideChatId);
+  }, [
+    target,
+    hostEnvironmentId,
+    background,
+    scopeKey,
+    openSideChat,
+    previousThread,
+    threadId,
+    openScopePanel,
+    router,
+    state.hydrated,
+  ]);
   const liveRef =
     threadId && hostEnvironmentId ? scopeThreadRef(hostEnvironmentId, threadId) : null;
   const shell = useQuietThreadShell(liveRef);
@@ -475,7 +513,17 @@ export function OrchestratorView({
         threadRef,
       },
     });
-  useWorkerNavigation(background || rightPanelMaximized ? null : liveRef, onOpenWorker);
+  useWorkerNavigation(background || rightPanelMaximized ? null : liveRef, (ref) => {
+    if (
+      liveRef &&
+      ref.environmentId === liveRef.environmentId &&
+      isSideChatOf(readThreadShell(ref)?.lineage, liveRef.threadId)
+    ) {
+      openSideChat(scopeKey, ref.threadId);
+      return;
+    }
+    onOpenWorker(ref);
+  });
   const shared = {
     spaceId,
     work,
@@ -723,8 +771,13 @@ export function OrchestratorView({
             <OrchestratorGoalsSurface spaceId={spaceId} onOpenGoal={openGoal} />
           ) : activeSurface.kind === "history" ? (
             <OrchestratorHistory
+              key={previousThread}
+              initialConversation={previous}
               spaceId={spaceId}
-              onReturnToLive={() => closeScopePanel(scopeKey)}
+              onReturnToLive={() => {
+                closeScopePanel(scopeKey);
+                useOrchestratorPanelStore.getState().requestFocusComposer();
+              }}
             />
           ) : null}
         </div>

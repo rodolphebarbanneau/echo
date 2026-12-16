@@ -1,10 +1,25 @@
 import type { GoalId, OrchestratorWork, ScopedThreadRef, SpaceId, ThreadId } from "@echo/contracts";
-import { ChevronDownIcon, MessagesSquareIcon, PlusIcon, ShareIcon } from "lucide-react";
+import { useRouter } from "@tanstack/react-router";
+import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  MessagesSquareIcon,
+  PlusIcon,
+  ShareIcon,
+} from "lucide-react";
 import { useState } from "react";
 import { useEcho } from "../EchoProvider";
 import { attachClarification } from "../actions/AskFirst";
-import { actionDecision } from "../actions/ActionView.logic";
+import {
+  actionDecision,
+  canUseActionSideChat,
+  isAssistanceHistory,
+} from "../actions/ActionView.logic";
 import { useOpenAction } from "../actions/useActionOrigin";
+import { isSideChatOf, orchestratorThreadEntry } from "../routes/orchestratorThread";
+import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
+import { ComposerHost } from "./composerHost";
+import { HistoryReader } from "./OrchestratorHistory";
 import {
   BackgroundThreadContext,
   Button,
@@ -15,15 +30,19 @@ import {
   MenuItem,
   MenuPopup,
   MenuTrigger,
+  SharedTooltipTrigger,
   Spinner,
   newThreadId,
   randomUUID,
   scopeThreadRef,
   threadEnvironment,
   useAtomCommand,
-  useT3ThreadShells,
+  useOpenThreadFamily,
+  useQuietThreadProjection,
+  useThreadError,
+  useThreadRelationshipShells,
+  useThreadStatus,
   useThreadVisibleTurnItems,
-  waitForThreadShell,
 } from "../t3";
 
 interface ChatProps {
@@ -105,22 +124,61 @@ function ChatTools({
 }
 
 export function OrchestratorSideChat(props: ChatProps) {
-  const { parent } = props;
-  const shells = useT3ThreadShells();
-  const related = shells.filter(
-    (t) =>
-      parent &&
-      t.environmentId === parent.environmentId &&
-      t.lineage.sideChat &&
-      t.lineage.parentThreadId === parent.threadId,
+  if (!props.parent) return <Spinner size="sm" />;
+  return <SideChats {...props} parent={props.parent} />;
+}
+
+function SideChats(props: ChatProps & { parent: ScopedThreadRef }) {
+  const { parent, picked, onPick: setPicked, spaceId } = props;
+  const { state, status } = useEcho();
+  const router = useRouter();
+  const related = useThreadRelationshipShells(parent).filter(
+    (t) => isSideChatOf(t.lineage, parent.threadId) && !t.archivedAt && !t.deletedAt,
   );
-  const { picked, onPick: setPicked } = props;
+  const listed = picked ? related.find((t) => t.id === picked) : related[0];
+  // A linked chat may be outside the settled window or still arriving after the RPC.
+  // Never substitute a different Action's conversation while waiting for it.
+  const pickedRef = picked ? scopeThreadRef(parent.environmentId, picked) : null;
+  const missing = listed ? null : pickedRef;
+  useOpenThreadFamily(pickedRef, !!missing);
+  const detail = useQuietThreadProjection(missing)?.projection.thread;
+  const missingStatus = useThreadStatus(missing);
+  const missingError = useThreadError(missing);
+  const selectedId = listed?.id ?? picked;
+  const action = selectedId
+    ? [...state.actions.values()].find(
+        (a) => a.spaceId === spaceId && a.sideChatThreadId === selectedId,
+      )
+    : undefined;
+  // Expired links are lookups only. The current conversation may have
+  // changed, so verify the saved fork against the Space's earlier wakes.
+  const archivedEntry =
+    missing && detail && action && isAssistanceHistory(action)
+      ? orchestratorThreadEntry(state, parent.environmentId, missing, detail.lineage)
+      : null;
+  const expectedParent =
+    archivedEntry?.spaceId === spaceId && archivedEntry.sideChatId === selectedId
+      ? archivedEntry.threadId
+      : parent.threadId;
+  const selected =
+    listed ??
+    (detail &&
+    detail.id === picked &&
+    !detail.deletedAt &&
+    !detail.archivedAt &&
+    isSideChatOf(detail.lineage, expectedParent)
+      ? detail
+      : null);
+  const target = selected ? scopeThreadRef(parent.environmentId, selected.id) : null;
+  const scope = spaceId ? state.spaces.get(spaceId)?.name : "Root";
+  // The host can expire an Action while its side chat is open. Until the
+  // Action link arrives, a clarification fork has no authority for a new turn.
+  const historyOnly = action
+    ? isAssistanceHistory(action) || !canUseActionSideChat(action)
+    : target?.threadId.startsWith("thr_clarification_");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const fork = useAtomCommand(threadEnvironment.forkSideChat, { reportFailure: false });
-  if (!parent) return <Spinner size="sm" />;
-  const selected = related.find((t) => t.id === picked) ?? related[0];
-  const target = selected ? scopeThreadRef(parent.environmentId, selected.id) : null;
   const create = async () => {
     if (pending) return;
     setPending(true);
@@ -136,10 +194,7 @@ export function OrchestratorSideChat(props: ChatProps) {
           title: "Side chat",
         },
       });
-      if (
-        result._tag === "Failure" ||
-        !(await waitForThreadShell(scopeThreadRef(parent.environmentId, targetThreadId)))
-      ) {
+      if (result._tag === "Failure") {
         setError("Couldn’t open the side chat. Check the Master connection and try again.");
         return;
       }
@@ -151,7 +206,12 @@ export function OrchestratorSideChat(props: ChatProps) {
     }
   };
   return (
-    <div data-echo-side-chat="" className="flex min-h-0 flex-1 flex-col">
+    <div
+      data-echo-side-chat=""
+      data-echo-locked-composer=""
+      data-side-chat-pane={target?.threadId}
+      className="flex min-h-0 flex-1 flex-col [&_[data-chat-provider-model-picker]]:!hidden [&_[data-composer-permissions-trigger]]:!hidden"
+    >
       {error && (
         <p className="p-3 text-xs text-destructive-foreground" role="alert">
           {error}
@@ -160,12 +220,46 @@ export function OrchestratorSideChat(props: ChatProps) {
       {target && selected ? (
         <>
           <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border/60 px-2">
+            {action && (
+              <SharedTooltipTrigger
+                label="Back to Action"
+                render={
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-xs"
+                    aria-label="Back to Action"
+                    onClick={() => {
+                      const source = router.state.location.state.echoOrchestrator;
+                      if (source?.fromAction === action.id && router.history.canGoBack()) {
+                        router.history.back();
+                      } else {
+                        useOrchestratorPanelStore
+                          .getState()
+                          .openScopeActionDetail(spaceId ?? "root", action.id);
+                      }
+                    }}
+                  />
+                }
+              >
+                <ArrowLeftIcon />
+              </SharedTooltipTrigger>
+            )}
             <Menu>
-              <MenuTrigger render={<Button variant="ghost" size="xs" className="min-w-0" />}>
+              <MenuTrigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="min-w-0 shrink"
+                    title={selected.title}
+                  />
+                }
+              >
                 <span className="truncate">{selected.title}</span>
                 <ChevronDownIcon />
               </MenuTrigger>
-              <MenuPopup align="start">
+              <MenuPopup align="start" className="max-w-[min(24rem,90vw)] [overflow-wrap:anywhere]">
+                {!listed && <MenuItem disabled>{selected.title}</MenuItem>}
                 {related.map((t) => (
                   <MenuItem key={t.id} onClick={() => setPicked(t.id)}>
                     {t.title}
@@ -173,30 +267,85 @@ export function OrchestratorSideChat(props: ChatProps) {
                 ))}
               </MenuPopup>
             </Menu>
-            <span className="ml-auto shrink-0 text-2xs text-muted-foreground">Read only</span>
-            <ChatTools {...props} threadRef={target} />
-            <Button
-              size="icon-xs"
-              variant="ghost-muted"
-              disabled={pending}
-              aria-label="New side chat"
-              onClick={() => void create()}
-            >
-              <PlusIcon />
-            </Button>
+            {!historyOnly && (
+              <>
+                <span
+                  className="ml-auto shrink-0 text-2xs text-muted-foreground"
+                  title="You can ask questions here. This side chat can’t change files or make decisions for you."
+                >
+                  Read only
+                </span>
+                <ChatTools {...props} threadRef={target} />
+                <Button
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  disabled={pending}
+                  aria-label="New side chat"
+                  onClick={() => void create()}
+                >
+                  <PlusIcon />
+                </Button>
+              </>
+            )}
           </div>
-          <BackgroundThreadContext value>
-            <ComposerHandleContext value={null}>
-              <ChatView
+          {historyOnly ? (
+            <>
+              {action && isAssistanceHistory(action) && (
+                <p className="px-4 pt-3 text-xs text-muted-foreground">
+                  This approval expired. Ask the Orchestrator for a fresh request.
+                </p>
+              )}
+              <HistoryReader
                 key={target.threadId}
-                environmentId={target.environmentId}
-                threadId={target.threadId}
-                routeKind="server"
-                embedded={{ hostRef: parent, openToolDiff: () => {}, runShellCommand: () => {} }}
+                threadRef={target}
+                sideChatParentId={expectedParent}
+                conversation={undefined}
               />
-            </ComposerHandleContext>
-          </BackgroundThreadContext>
+            </>
+          ) : (
+            <BackgroundThreadContext value>
+              <ComposerHandleContext value={null}>
+                <ComposerHost
+                  value={{
+                    sideChatParentTitle: scope ? `${scope} / Orchestrator` : "Orchestrator",
+                  }}
+                >
+                  <ChatView
+                    key={target.threadId}
+                    environmentId={target.environmentId}
+                    threadId={target.threadId}
+                    routeKind="server"
+                    embedded={{
+                      hostRef: parent,
+                      openToolDiff: () => {},
+                      runShellCommand: () => {},
+                    }}
+                  />
+                </ComposerHost>
+              </ComposerHandleContext>
+            </BackgroundThreadContext>
+          )}
         </>
+      ) : missing &&
+        !detail &&
+        !missingError &&
+        missingStatus !== "deleted" &&
+        status !== "unavailable" ? (
+        <div className="m-auto" role="status">
+          <Spinner size="sm" /> Opening side chat…
+        </div>
+      ) : missing ? (
+        <div className="m-auto flex flex-col items-center gap-3 p-5 text-center" role="status">
+          <p className="text-sm">This side chat is unavailable.</p>
+          {related[0] && (
+            <Button size="sm" variant="outline" onClick={() => setPicked(related[0]!.id)}>
+              <span className="truncate">Open {related[0].title}</span>
+            </Button>
+          )}
+          <Button size="sm" variant="outline" disabled={pending} onClick={() => void create()}>
+            Start side chat
+          </Button>
+        </div>
       ) : (
         <div className="m-auto flex max-w-xs flex-col items-center gap-3 p-5 text-center">
           <MessagesSquareIcon className="size-5 text-muted-foreground" />

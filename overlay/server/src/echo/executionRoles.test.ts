@@ -1,14 +1,23 @@
 import type { EchoHost } from "@echo/server";
-import type {
-  EnvironmentId,
-  ModelSelection,
-  OrchestrationV2ServerCommand,
-  ProviderInstanceId,
-  ThreadId,
+import {
+  MessageId,
+  ProjectId,
+  type EnvironmentId,
+  type ModelSelection,
+  type OrchestrationV2ServerCommand,
+  type ProviderInstanceId,
+  type ThreadId,
 } from "@t3tools/contracts";
+import {
+  formatComposerContextReference,
+  projectComposerContextForProvider,
+  toComposerContextId,
+} from "@t3tools/shared/composerContextReferences";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 import type { ProjectionStoreV2Shape } from "../orchestration-v2/ProjectionStore.ts";
+import { clarificationProviderMessage } from "./clarification.ts";
 import {
   ExecutionRoles,
   checkEchoCommand,
@@ -19,7 +28,7 @@ import {
   restrictedCodexConfig,
 } from "./executionRoles.ts";
 
-function authorityFixture() {
+function authorityFixture(clarificationContext?: (threadId: ThreadId) => string | null) {
   const thread = {
     projectId: "echo_internal_demo",
     id: "thr_echo_master" as ThreadId,
@@ -37,7 +46,9 @@ function authorityFixture() {
       Effect.succeed({
         ...thread,
         id,
-        ...(id === "side" ? { lineage: { sideChat: true, parentThreadId: thread.id } } : {}),
+        ...(id === "side" || id.startsWith("thr_clarification_")
+          ? { lineage: { sideChat: true, parentThreadId: thread.id } }
+          : {}),
       }),
     getThreadRecords: (appThreadId: ThreadId) =>
       Effect.succeed({
@@ -85,6 +96,7 @@ function authorityFixture() {
     scope: "space",
     mcpUrl: "http://127.0.0.1/api/echo/mcp",
     brief: () => "Coordinate this Space.",
+    ...(clarificationContext ? { clarificationContext } : {}),
     issue: (session) => {
       claims.push(session);
       return {
@@ -118,6 +130,61 @@ function authorityFixture() {
 }
 
 describe("Echo provider authority", () => {
+  it.each(["web", "mobile"] as const)(
+    "adds the linked Action to the first %s question only for its current parent",
+    (creationSource) => {
+      const id = "thr_clarification_thr_echo_master_action" as ThreadId;
+      const { thread, roles, store } = authorityFixture((linked) =>
+        linked === id ? "Approve deployment?\nWait · Keep staging active" : null,
+      );
+      const side = {
+        id,
+        projectId: ProjectId.make(thread.projectId),
+        lineage: { parentThreadId: thread.id, sideChat: true },
+      };
+      const mention = {
+        version: 1,
+        contextId: toComposerContextId("report"),
+        kind: "mention",
+        path: "report.md",
+        label: "Report",
+      } as const;
+      const message = {
+        id: MessageId.make("native"),
+        threadId: id,
+        role: "user",
+        createdBy: "user",
+        creationSource,
+        text: `Quelle option ? ${formatComposerContextReference(mention)}`,
+        context: { version: 1, records: [mention] },
+        attachments: [],
+        nodeId: null,
+        runId: null,
+        streaming: false,
+        createdAt: DateTime.makeUnsafe(0),
+        updatedAt: DateTime.makeUnsafe(0),
+      } as const;
+      const request = clarificationProviderMessage(store, side, message);
+      const prompt = projectComposerContextForProvider({
+        text: request.text,
+        records: request.context?.records ?? [],
+      });
+      expect(prompt).toContain("Quelle option ?");
+      expect(prompt).toContain("Wait · Keep staging active");
+      expect(prompt).toContain("path: report.md");
+      expect(message.text).not.toContain("Approve deployment?");
+      expect(message.context.records).toEqual([mention]);
+
+      const command = { ...message, text: "/compact" };
+      expect(clarificationProviderMessage(store, side, command)).toBe(command);
+      const unlinked = { ...side, id: (id + "-other") as ThreadId };
+      const other = { ...message, threadId: unlinked.id };
+      expect(clarificationProviderMessage(store, unlinked, other)).toBe(other);
+      roles.activate(thread.projectId, "rotated" as ThreadId);
+      expect(clarificationProviderMessage(store, side, message)).toBe(message);
+    },
+  );
+
   it("permits one host-authorized switch on a side chat only while its parent is current", async () => {
     const { roles, store, thread } = authorityFixture();
     const change = {
@@ -134,6 +201,30 @@ describe("Echo provider authority", () => {
     roles.modelChanges.add(change);
     roles.activate(thread.projectId, "rotated" as ThreadId);
     await expect(dispatch()).rejects.toThrow();
+  });
+
+  it("rechecks the Action link before native sends without restricting ordinary side chats", async () => {
+    const id = "thr_clarification_thr_echo_master_action" as ThreadId;
+    let available = true;
+    const { roles, store, thread } = authorityFixture((linked) =>
+      available && linked === id ? "Approve deployment?" : null,
+    );
+    const send = (threadId: ThreadId) =>
+      Effect.runPromise(
+        checkEchoCommand(store, {
+          commandId: "native",
+          type: "message.dispatch",
+          threadId,
+          modelSelection: thread.modelSelection,
+        } as OrchestrationV2ServerCommand),
+      );
+    await expect(send(id)).resolves.toBeUndefined();
+    available = false;
+    await expect(send(id)).rejects.toThrow(/read-only/);
+    await expect(send("side" as ThreadId)).resolves.toBeUndefined();
+    available = true;
+    roles.activate(thread.projectId, "rotated" as ThreadId);
+    await expect(send(id)).rejects.toThrow(/read-only/);
   });
 
   it("checks raw native mutations and leaves ordinary workers with their own permissions", async () => {

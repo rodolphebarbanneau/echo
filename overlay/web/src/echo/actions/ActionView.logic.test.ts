@@ -26,6 +26,7 @@ import {
   canAskAboutAction,
   canAskAboutDecision,
   canUseActionSideChat,
+  isAssistanceHistory,
   canSaveActionRule,
   deliverySource,
   describeActionEffect,
@@ -129,6 +130,14 @@ describe("supervised browser handoff", () => {
     ]) {
       expect(assistanceWorker(action, [{ ...helper, ...change }])).toBeNull();
     }
+  });
+  it("keeps the existing side chat for expired assistance available only as history", () => {
+    const expired = { ...action, status: "expired" } as const;
+    expect(canUseActionSideChat(expired)).toBe(true);
+    expect(canAskAboutAction(expired)).toBe(false);
+    expect(isAssistanceHistory(expired)).toBe(true);
+    expect(isAssistanceHistory(action)).toBe(false);
+    expect(isAssistanceHistory({ ...expired, effect: null })).toBe(false);
   });
   it("requires a fresh list and a revealed, agent-owned tab in this thread, even for identical blank pages", () => {
     const tab = {

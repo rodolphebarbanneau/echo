@@ -112,17 +112,20 @@ export function resolveWorkerModel(input: {
   // A fixed choice is a cost boundary. Never substitute another model for it.
   const override = readWorkerOverride(launch.provider, launch.model);
   const pinned = override ?? input.workerModel;
+  const review = launch.purpose === "review";
   if (pinned) {
     if (available(pinned)) return pinned;
-    const remedy = override
-      ? "Remove the launch override"
-      : launch.purpose === "review"
-        ? "Check the Space’s Review model and Worker model"
-        : "Change the Space’s Worker model";
+    const role = review ? "Review" : "Worker";
+    const remedy = override ? "Remove the launch override" : `Change the Space’s ${role} model`;
     throw new WorkerModelConfigurationError({
-      message: `Worker model ${pinned.instanceId} / ${pinned.model} is unavailable on the target machine. ${remedy} or enable that model for the Project.`,
+      message: `${role} model ${pinned.instanceId} / ${pinned.model} is unavailable on the target machine. ${remedy} or enable that model for the Project.`,
     });
   }
+
+  if (review)
+    throw new WorkerModelConfigurationError({
+      message: "Choose an Orchestrator model or a separate Review model in Settings → Spaces.",
+    });
 
   const project = resolveProjectSettings(settings, launch.projectId, input.project);
   for (const candidate of [

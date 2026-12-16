@@ -323,7 +323,7 @@ export function buildWakePacket(input: {
           : "- worker model: use the target Project and environment settings",
         policy.reviewModelSelection
           ? `- review model: ${policy.reviewModelSelection.instanceId} / ${policy.reviewModelSelection.model}`
-          : "- reviews follow the worker model",
+          : "- reviews follow this Space’s Orchestrator model",
         ``,
       );
     }

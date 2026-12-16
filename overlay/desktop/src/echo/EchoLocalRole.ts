@@ -35,6 +35,7 @@ import {
   stopHost,
 } from "./EchoHostServices.ts";
 import { snapshotHost } from "./EchoHostBackup.ts";
+import { registerWindowIpc } from "./EchoWindowPrompts.ts";
 
 class HostOperationError extends Schema.TaggedError<HostOperationError>()(
   "EchoHostOperationError",
@@ -189,6 +190,7 @@ const manage = Effect.fn("desktop.ipc.echoHosts.manage")(function* (action: Host
 
 export const registerEchoLocalRoleIpc = Effect.gen(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
+  yield* registerWindowIpc;
   yield* ipc.handleSync(getEchoLocalRole);
   yield* ipc.handle(setEchoLocalRole);
   yield* ipc.handleSync(getEchoHosts);

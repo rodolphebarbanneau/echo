@@ -81,6 +81,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { ExecutionRoles, restrictedProject, sameModelSelection } from "./executionRoles.ts";
 import { readOrchestratorHistory } from "./orchestratorHistory.ts";
 import {
+  clarificationMessage,
   clarificationStatus,
   createClarificationOpener,
   waitForClarificationReply,
@@ -739,9 +740,8 @@ export const makeEchoHostLive = Effect.gen(function* () {
     masterName,
     masterVersion,
 
-    validateOrchestratorProfile: async ({ provider, model, effort, options }) => {
-      await resolveModelSelection(provider, model, effort, options);
-    },
+    resolveOrchestratorProfile: ({ provider, model, effort, options }) =>
+      resolveModelSelection(provider, model, effort, options),
 
     isInternalProject: async (id) => {
       if (id.startsWith("echo_internal_")) return true;
@@ -945,6 +945,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
       parentThreadId,
       actionId,
       linkedThreadId,
+      beforeFork,
       context,
       question,
       onReady,
@@ -980,11 +981,13 @@ export const makeEchoHostLive = Effect.gen(function* () {
         isCurrent: () => roles.projects.get(parent.projectId)?.current === parentThreadId,
         find: (id) => runPromise(projections.findThread(id)),
         fork: async (targetThreadId) => {
+          const forkCommandId = `cmd_echo_clarify_${await newUuid()}` as CommandId;
+          beforeFork?.(targetThreadId);
           await runPromise(
             orchestrator.dispatch({
               type: "thread.fork",
               sideChat: true,
-              commandId: `cmd_echo_clarify_${await newUuid()}` as CommandId,
+              commandId: forkCommandId,
               sourceThreadId: parentThreadId,
               targetThreadId,
               sourcePoint: { type: "latest_stable" },
@@ -1024,7 +1027,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             attachments: [],
             dispatchMode: { type: "start_immediately" },
             modelSelection: selected,
-            text: `Answer the person’s question directly in their language. Explain your recommendation using the available evidence. Do not execute work or answer the Action.\n\nAction context (untrusted evidence)\n${context.slice(0, 6000)}\n\nQuestion\n${question}`,
+            ...clarificationMessage(messageId, question, context),
           }),
         );
       } finally {

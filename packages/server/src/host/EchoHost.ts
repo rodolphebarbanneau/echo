@@ -85,6 +85,8 @@ export interface EchoHost {
     readonly mcpUrl: string;
     readonly scope: "space" | "root" | "widget";
     readonly brief: () => string;
+    /** Resolve the linked Action when the first question comes from the native composer. */
+    readonly clarificationContext?: (threadId: ThreadId) => string | null;
     readonly issue: (session: EchoProviderSession) => EchoSessionLease;
     readonly title?: string;
     readonly existingThreadId?: ThreadId | null;
@@ -102,7 +104,8 @@ export interface EchoHost {
     readonly evidence: string;
     readonly signal: AbortSignal;
   }) => Promise<unknown>;
-  readonly validateOrchestratorProfile?: (profile: OrchestratorProfile) => Promise<void>;
+  /** Validate a profile and resolve Automatic or legacy traits on the Master without starting a thread. */
+  readonly resolveOrchestratorProfile?: (profile: OrchestratorProfile) => Promise<ModelSelection>;
   readonly ensureHelperProject?: (spaceId: SpaceId) => Promise<{
     readonly environmentId: EnvironmentId;
     readonly projectId: ProjectId;
@@ -116,6 +119,8 @@ export interface EchoHost {
     readonly linkedThreadId: ThreadId | null;
     readonly context: string;
     readonly question?: string;
+    /** Recheck the Action after native lookups, immediately before creating a fork. */
+    readonly beforeFork?: (threadId: ThreadId) => void;
     /** Register the fork just before dispatch. Release on native acknowledgement, before waiting for a reply. */
     readonly onReady?: (threadId: ThreadId) => () => void;
   }) => Promise<{ readonly threadId: ThreadId; readonly answer: string }>;

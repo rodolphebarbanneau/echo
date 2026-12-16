@@ -179,6 +179,17 @@ export function restrictedProject(store: object, projectId: string): boolean {
   );
 }
 
+export function linkedClarificationContext(
+  store: object,
+  thread: Pick<OrchestrationV2AppThread, "id" | "projectId">,
+  parentThreadId: ThreadId,
+): string | null {
+  const workspace = authorities.get(store)?.projects.get(thread.projectId);
+  if (workspace?.current !== parentThreadId || workspace.registration.scope === "widget")
+    return null;
+  return workspace.registration.clarificationContext?.(thread.id) ?? null;
+}
+
 export function releaseEchoSession(store: object, threadId: ThreadId, credentialId?: string): void {
   authorities.get(store)?.release(threadId, credentialId);
 }
@@ -531,6 +542,19 @@ export const checkEchoCommand = Effect.fn("Echo.checkCommand")(function* (
     )
       return yield* denied;
     yield* Effect.tryPromise({ try: () => authority.checkProvider(selection), catch: roleError });
+    // The Action can expire or lose its link while the provider check is in flight.
+    // Native web and mobile sends can reach this lock without using the Action RPC.
+    if (
+      command.type === "message.dispatch" &&
+      command.threadId.startsWith("thr_clarification_") &&
+      (!("lineage" in thread) ||
+        !thread.lineage.sideChat ||
+        !thread.lineage.parentThreadId ||
+        !linkedClarificationContext(store, thread, thread.lineage.parentThreadId))
+    )
+      return yield* new RoleError({
+        message: "This Action side chat is read-only. Open the Action to check its status.",
+      });
   }
 });
 

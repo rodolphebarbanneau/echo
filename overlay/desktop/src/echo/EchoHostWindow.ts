@@ -8,6 +8,13 @@ import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { readRegistry, type Registry } from "./EchoHostRegistry.ts";
 import {
+  readCloseBehavior,
+  requestWindowPrompt,
+  saveCloseBehavior,
+  sendWindowEvent,
+  type CloseBehavior,
+} from "./EchoWindowPrompts.ts";
+import {
   composeBadgedTrayIcon,
   getNotificationBadgeState,
   subscribeNotificationBadge,
@@ -26,15 +33,22 @@ type HostTray = Pick<Electron.Tray, "isDestroyed" | "setToolTip" | "setImage" | 
 interface TrayHost {
   loadIcon(path: string): Electron.NativeImage;
   createFromBitmap(buffer: Buffer, size: Electron.Size): Electron.NativeImage;
-  createTray(icon: Electron.NativeImage, open: () => void): HostTray;
+  createTray(
+    icon: Electron.NativeImage,
+    open: () => void,
+    navigate: (target: "workspaces" | "settings") => void,
+  ): HostTray;
 }
 
 const desktopTray: TrayHost = {
   loadIcon: (path) => Electron.nativeImage.createFromPath(path).resize({ width: 32, height: 32 }),
   createFromBitmap: (buffer, size) => Electron.nativeImage.createFromBitmap(buffer, size),
-  createTray(icon, open) {
+  createTray(icon, open, navigate) {
     const menu = Electron.Menu.buildFromTemplate([
       { label: "Open Echo", click: open },
+      { type: "separator" },
+      { label: "Workspaces…", click: () => navigate("workspaces") },
+      { label: "Settings…", click: () => navigate("settings") },
       { type: "separator" },
       { label: "Quit Echo and stop local services", click: () => Electron.app.quit() },
     ]);
@@ -59,6 +73,7 @@ export function showTray(
   >,
   iconPath: string | undefined,
   host: TrayHost = desktopTray,
+  navigate: (target: "workspaces" | "settings") => void = () => {},
 ) {
   if (!iconPath) return null;
   let tray: HostTray | undefined;
@@ -74,7 +89,11 @@ export function showTray(
       window.show();
       window.focus();
     };
-    tray = host.createTray(baseIcon, open);
+    tray = host.createTray(baseIcon, open, (target) => {
+      if (window.isDestroyed()) return;
+      open();
+      navigate(target);
+    });
     const syncBadge = (badge: DesktopNotificationBadgeState) => {
       if (!tray || tray.isDestroyed()) return;
       tray.setToolTip(trayTooltipForBadge(badge.count));
@@ -111,50 +130,68 @@ export function guardHostWindow(
   prompt: (summary: string, signal: AbortSignal) => Promise<number>,
   makeTray: () => Pick<Electron.Tray, "destroy"> | null,
   quit: () => void,
+  behavior: () => CloseBehavior = () => "ask",
+  isMain: () => boolean = () => true,
 ) {
   let pending: AbortController | undefined;
   let tray: ReturnType<typeof makeTray> = null;
   let ending = false;
-  const clearTray = () => {
-    tray?.destroy();
-    tray = null;
+  const ensureTray = () => {
+    if (!ending && !window.isDestroyed() && isMain()) tray ??= makeTray();
   };
+  const background = () => {
+    ensureTray();
+    // A missing icon or unsupported tray must never strand a hidden app.
+    if (tray) window.hide();
+    else window.minimize();
+  };
+  const cancel = () => pending?.abort();
   const shutdown = () => {
     ending = true;
     pending?.abort();
     window.removeListener("close", onClose);
-    window.removeListener("show", clearTray);
-    window.removeListener("query-session-end", shutdown);
+    window.removeListener("show", ensureTray);
+    window.removeListener("query-session-end", cancel);
+    window.removeListener("session-end", shutdown);
     window.removeListener("closed", shutdown);
-    clearTray();
+    tray?.destroy();
+    tray = null;
   };
   const choose = async (summary: string) => {
-    pending = new AbortController();
+    const controller = new AbortController();
+    pending = controller;
     try {
-      const response = await prompt(summary, pending.signal);
-      if (ending || window.isDestroyed()) return;
+      const response = await prompt(summary, controller.signal);
+      if (controller.signal.aborted || ending || window.isDestroyed() || !isMain()) return;
       if (response === 1) return quit();
-      if (response !== 0 || !active()) return;
-      tray = makeTray();
-      // A missing icon or unsupported tray must never strand a hidden app.
-      if (tray) window.hide();
-      else window.minimize();
+      if (response !== 0) return;
+      background();
     } catch {
-      clearTray();
+      // If the renderer and native dialog both fail, leave the window open.
     } finally {
       pending = undefined;
     }
   };
   const onClose = (event: Electron.Event) => {
-    if (ending || event.defaultPrevented) return;
-    const summary = active();
-    if (!summary) return;
+    if (ending || event.defaultPrevented || !isMain()) return;
+    const preference = behavior();
+    if (preference === "quit") {
+      event.preventDefault();
+      quit();
+      return;
+    }
+    const summary = preference === "ask" ? active() : "";
+    if (!summary && preference !== "background") return;
     event.preventDefault();
-    if (!pending && !tray) void choose(summary);
+    if (pending) return;
+    if (preference === "background") background();
+    else void choose(summary);
   };
   window.on("close", onClose);
-  window.on("show", clearTray);
-  window.once("query-session-end", shutdown);
+  window.on("show", ensureTray);
+  if (window.isVisible()) ensureTray();
+  window.on("query-session-end", cancel);
+  window.once("session-end", shutdown);
   window.once("closed", shutdown);
   return shutdown;
 }
@@ -175,26 +212,47 @@ export const registerHostWindows = Effect.gen(function* () {
     if (window.isDestroyed() || guards.has(window)) return;
     const dispose = guardHostWindow(
       window,
-      () => {
-        if (runSync(Ref.get(state.quitting))) return "";
-        const main = runSync(windows.main);
-        if (Option.isNone(main) || main.value !== window) return "";
-        return activeServices(readRegistry(environment.stateDir));
-      },
+      () => activeServices(readRegistry(environment.stateDir)),
       async (summary, signal) => {
+        const title = "Keep Echo running in the background?";
+        const description =
+          "You can reopen Echo from the system tray. Quitting stops " +
+          summary +
+          " on this computer and may disconnect other devices.";
+        const buttons = ["Keep running", "Quit Echo", "Cancel"];
+        const remember = (behavior: CloseBehavior) => {
+          saveCloseBehavior(environment.stateDir, behavior);
+          sendWindowEvent(window, { kind: "preference", behavior });
+        };
+        const result = await requestWindowPrompt(
+          window,
+          { title, description, buttons, cancelId: 2, closeWindow: true },
+          signal,
+          remember,
+        );
+        if (result !== null) return result;
+        if (signal.aborted || window.isDestroyed()) return 2;
         const answer = await Electron.dialog.showMessageBox(window, {
           type: "question",
-          message: "Keep Echo running in the background?",
-          detail: "Quitting stops " + summary + " on this computer. Other devices may lose access.",
-          buttons: ["Keep running", "Quit Echo", "Cancel"],
+          message: title,
+          detail: description,
+          buttons,
+          checkboxLabel: "Remember my choice",
           defaultId: 0,
           cancelId: 2,
           signal,
         });
+        if (answer.checkboxChecked && answer.response !== 2 && !signal.aborted)
+          remember(answer.response === 0 ? "background" : "quit");
         return answer.response;
       },
-      () => showTray(window, icon),
+      () => showTray(window, icon, desktopTray, (kind) => sendWindowEvent(window, { kind })),
       () => Electron.app.quit(),
+      () => readCloseBehavior(environment.stateDir),
+      () => {
+        const main = runSync(windows.main);
+        return !runSync(Ref.get(state.quitting)) && Option.isSome(main) && main.value === window;
+      },
     );
     guards.set(window, dispose);
   };

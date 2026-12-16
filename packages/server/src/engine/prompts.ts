@@ -1,4 +1,35 @@
-import { ROOT_ORCHESTRATOR_TITLE, orchestratorTitle } from "@echo/contracts";
+import {
+  ROOT_ORCHESTRATOR_TITLE,
+  assistanceExpiresAt,
+  isManualSetupAction,
+  orchestratorTitle,
+  type Action,
+} from "@echo/contracts";
+
+/** Both Ask first and the native side chat use the same public Action fields. */
+export function clarificationContext(action: Action): string | null {
+  if (
+    isManualSetupAction(action) ||
+    action.steps.some((step) => step.kind === "secret") ||
+    (action.status === "expired" && assistanceExpiresAt(action) !== null)
+  )
+    return null;
+  return [
+    action.ask,
+    `Action ID for echo_read_action: ${action.id}`,
+    action.summary,
+    action.recommendation?.rationale,
+    ...action.steps.flatMap((step) => [
+      step.question,
+      ...(step.choices ?? []).map((choice) =>
+        [choice.label, choice.hint].filter(Boolean).join(" · "),
+      ),
+    ]),
+    ...action.options.map((option) => [option.label, option.hint].filter(Boolean).join(" · ")),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
 
 /**
  * Standing brief templates for Echo's Master orchestrator and Widget Builder threads.

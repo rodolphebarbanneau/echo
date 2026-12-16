@@ -541,7 +541,7 @@ export {
   useVisibleThreadShells,
   useThreadStatus,
   useThreadVisibleTurnItems,
-  waitForThreadShell,
+  readThreadShell,
 } from "~/state/entities";
 export { presentThreadShellFromProjection } from "~/components/ChatView.logic";
 export {

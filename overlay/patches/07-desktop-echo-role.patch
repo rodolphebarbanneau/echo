@@ -357,10 +357,19 @@ diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
 index 672644af..f65b83bb 100644
 --- a/apps/desktop/src/preload.ts
 +++ b/apps/desktop/src/preload.ts
-@@ -178,6 +178,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
+@@ -10,6 +10,7 @@
+ } from "@t3tools/contracts";
+ import { exposeClerkBridge } from "@clerk/electron/preload";
+ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
++import { echoWindow } from "./echo/EchoWindowPreload.ts";
+
+ import * as IpcChannels from "./ipc/channels.ts";
+ import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
+@@ -178,6 +179,13 @@ contextBridge.exposeInMainWorld("desktopBridge", {
      cachedLocalEnvironmentEnabled = undefined;
      return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
    },
++  echoWindow,
 +  getEchoLocalRole: () => (ipcRenderer.sendSync("echo:get-local-role") as "master" | "worker" | "off") || "off",
 +  getEchoHosts: () => ipcRenderer.sendSync("echo:get-hosts") ?? {
 +    status: "recovery", workerAutoStart: false, hosts: [],

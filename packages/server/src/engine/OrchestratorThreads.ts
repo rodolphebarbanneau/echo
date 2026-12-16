@@ -21,6 +21,7 @@ import {
   buildRootOrchestratorBrief,
   buildSpaceOrchestratorBrief,
   buildWidgetBuilderBrief,
+  clarificationContext,
 } from "./prompts.ts";
 
 export interface OrchestratorTokenBinding {
@@ -444,6 +445,11 @@ export class OrchestratorThreads {
           mcpUrl,
           scope: scope.scope,
           brief,
+          clarificationContext: (threadId) => {
+            if (scope.scope === "widget" || this.resolveMcpToken(token) !== binding) return null;
+            const action = this.store.actions.findActionBySideChat(threadId);
+            return action?.spaceId === scope.spaceId ? clarificationContext(action) : null;
+          },
           issue: (session) => this.issueProviderSession(binding, session),
           title,
           existingThreadId,

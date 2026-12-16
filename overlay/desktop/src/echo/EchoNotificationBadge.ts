@@ -83,9 +83,7 @@ export function notificationBadgeDescription(count: number): string {
 }
 
 export function trayTooltipForBadge(count: number): string {
-  return count > 0
-    ? `Echo: ${notificationBadgeDescription(count)}`
-    : "Echo is running in the background";
+  return count > 0 ? `Echo: ${notificationBadgeDescription(count)}` : "Echo";
 }
 
 /**

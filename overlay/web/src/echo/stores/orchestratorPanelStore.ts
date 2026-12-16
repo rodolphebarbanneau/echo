@@ -109,6 +109,7 @@ interface OrchestratorPanelState {
   readonly openScopeActionDetail: (scopeKey: string, actionId: ActionId) => void;
   readonly closeScopeSurface: (scopeKey: string, surfaceId: string) => void;
   readonly setScopeMaximized: (scopeKey: string, maximized: boolean) => void;
+  readonly openScopeSideChat: (scopeKey: string, id: ThreadId) => void;
   readonly pickSideChat: (scopeKey: string, id: ThreadId) => void;
   readonly setScopeActionsFilter: (scopeKey: string, filter: ActionsSurfaceFilter) => void;
 }
@@ -264,6 +265,10 @@ export const useOrchestratorPanelStore = create<OrchestratorPanelState>((set, ge
         },
       };
     });
+  },
+  openScopeSideChat: (scopeKey, sideChatId) => {
+    get().pickSideChat(scopeKey, sideChatId);
+    get().openScopePanel(scopeKey, { surface: { id: "side-chat", kind: "side-chat" } });
   },
   pickSideChat: (scopeKey, sideChatId) =>
     set((s) => ({

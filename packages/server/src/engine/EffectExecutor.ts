@@ -6,6 +6,7 @@ import {
 import { assertReviewDispatch } from "./ReviewLoop.ts";
 import { assertWorkerLaunchMode, prepareWorkerEffect } from "./workerDispatch.ts";
 export { prepareWorkerEffect } from "./workerDispatch.ts";
+import { SUPERVISED_APPROVAL_EXPIRED } from "./assistanceThread.ts";
 import { assistanceProposalExpired, requireAssistanceTarget } from "./ActionProposals.ts";
 import * as Schema from "effect/Schema";
 import { nowIso } from "../time.ts";
@@ -719,9 +720,7 @@ export class EffectExecutor {
             throw new Error("This task requires a supervised worker and explicit approval.");
           }
           if (assistanceProposalExpired(consent)) {
-            throw new Error(
-              "This assistance request expired. Request fresh approval for the current machine and task.",
-            );
+            throw new Error(SUPERVISED_APPROVAL_EXPIRED);
           }
           if (!payload.projectId.startsWith("echo_helper_"))
             requireAssistanceTarget(this.store, spaceId, payload.environmentId, payload.projectId);
@@ -794,7 +793,7 @@ export class EffectExecutor {
         effect.payload.kind === "launch_thread" && spaceId ? this.store.getPolicy(spaceId) : null;
       const workerModel =
         effect.payload.kind === "launch_thread" && effect.payload.purpose === "review"
-          ? (launchPolicy?.reviewModelSelection ?? launchPolicy?.workerModelSelection)
+          ? launchPolicy?.reviewModelSelection
           : launchPolicy?.workerModelSelection;
       const ownerAtDispatch =
         "threadId" in payload && payload.threadId
@@ -841,7 +840,7 @@ export class EffectExecutor {
                   status: "resolved",
                   resolvedBy: "external",
                   snoozedUntil: null,
-                  resolution: { note: "The configured worker model is available again." },
+                  resolution: { note: "The configured model is available again." },
                   resolvedAt: nowIso(),
                 },
                 "action.resolved",
@@ -987,10 +986,7 @@ export class EffectExecutor {
       threadId: null,
       checkId: launch.checkId ?? null,
       source: "engine",
-      sourceRef:
-        launch.purpose === "review" && this.store.getPolicy(spaceId)?.reviewModelSelection
-          ? "review-model"
-          : "worker-model",
+      sourceRef: launch.purpose === "review" ? "review-model" : "worker-model",
       dedupeKey: workerModelActionKey(spaceId, launch),
       kind: "failed",
       rank: 12,

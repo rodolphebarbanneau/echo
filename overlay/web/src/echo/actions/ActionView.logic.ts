@@ -319,6 +319,11 @@ export function canAskAboutAction(action: Action | null): boolean {
   return action?.status === "open" && canUseActionSideChat(action);
 }
 
+/** Expired supervised requests retain a transcript but cannot authorize a new turn. */
+export function isAssistanceHistory(action: Action): boolean {
+  return action.status === "expired" && assistanceExpiresAt(action) !== null;
+}
+
 export function canUseActionSideChat(action: Action): boolean {
   return (
     action.kind !== "failed" &&

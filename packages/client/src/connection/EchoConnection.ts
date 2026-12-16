@@ -1,6 +1,5 @@
 // oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers, effecttsgo/crypto-random-uuid -- Browser transport owns the fetch and reconnect lifecycle outside an Effect runtime.
 import {
-  ASSISTANCE_TTL_MS,
   assistanceExpiresAt,
   ECHO_API_VERSION,
   ECHO_RPC_METHODS,
@@ -31,6 +30,9 @@ export interface EchoTransport {
   ) => () => void;
 }
 
+// The server emits a comment every 20 seconds. Allow three missed
+// heartbeats before resuming the desktop stream from its last cursor.
+const STREAM_IDLE_MS = 65_000;
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 5_000;
 const isEchoHello = Schema.is(EchoHello);
@@ -199,11 +201,24 @@ export function createHttpEchoTransport(options?: {
         if (closed) return;
         const controller = new AbortController();
         activeAbort = controller;
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        const armWatchdog = () => {
+          clearTimeout(idle);
+          idle = setTimeout(() => {
+            if (closed || activeAbort !== controller) return;
+            controller.abort();
+            onError(new Error("Echo live event stream timed out. Reconnecting…"));
+            scheduleReconnect(() => void connectFetchSse());
+          }, STREAM_IDLE_MS);
+        };
+        const clearWatchdog = () => clearTimeout(idle);
+        controller.signal.addEventListener("abort", clearWatchdog, { once: true });
         try {
           const credentials = resolveCredentials();
           const url = eventUrl();
           const authHeaders = (await options?.getAuthHeaders?.({ method: "GET", url })) ?? {};
           if (closed) return;
+          armWatchdog();
           const response = await fetch(url, {
             method: "GET",
             redirect: "error",
@@ -214,7 +229,7 @@ export function createHttpEchoTransport(options?: {
             },
             signal: controller.signal,
           });
-          if (closed) return;
+          if (closed || controller.signal.aborted) return;
           if (!response.ok) {
             if (response.status === 401 || response.status === 403)
               throw new WorkspaceAccessError();
@@ -248,7 +263,9 @@ export function createHttpEchoTransport(options?: {
           for (;;) {
             if (closed) break;
             const { done, value } = await reader.read();
+            if (controller.signal.aborted) return;
             if (done || closed) break;
+            armWatchdog();
             buffer += decoder.decode(value, { stream: true });
             const frames = buffer.split(/\r?\n\r?\n/u);
             buffer = frames.pop() ?? "";
@@ -271,6 +288,8 @@ export function createHttpEchoTransport(options?: {
             void connectFetchSse();
           });
         } finally {
+          clearWatchdog();
+          controller.signal.removeEventListener("abort", clearWatchdog);
           if (activeAbort === controller) {
             activeAbort = null;
           }
@@ -339,6 +358,7 @@ export class EchoConnection {
   // device hides expired choices. A later receipt can still supersede them.
   private visible = this.state;
   private readonly assistanceDeadlines = new Map<ActionId, number>();
+  private nextAssistanceDeadline = Infinity;
   private assistanceTimer: ReturnType<typeof setTimeout> | null = null;
   private serverOffsetMs = 0;
   private readonly listeners = new Set<EchoStateListener>();
@@ -415,6 +435,33 @@ export class EchoConnection {
   private clearAssistanceTimer(): void {
     if (this.assistanceTimer !== null) clearTimeout(this.assistanceTimer);
     this.assistanceTimer = null;
+    this.nextAssistanceDeadline = Infinity;
+  }
+
+  private readonly checkAssistanceDeadline = () => {
+    if (!this.active || !Number.isFinite(this.nextAssistanceDeadline)) return;
+    if (
+      DateTime.toEpochMillis(DateTime.nowUnsafe()) + this.serverOffsetMs >=
+      this.nextAssistanceDeadline
+    )
+      this.refreshAssistance();
+  };
+
+  private scheduleAssistanceCheck(remaining: number): void {
+    // OS sleep can suspend monotonic timers. Recheck wall time without
+    // publishing a new React snapshot until a choice actually expires.
+    this.assistanceTimer = setTimeout(
+      () => {
+        this.assistanceTimer = null;
+        if (!this.active) return;
+        const left =
+          this.nextAssistanceDeadline -
+          (DateTime.toEpochMillis(DateTime.nowUnsafe()) + this.serverOffsetMs);
+        if (left > 0) this.scheduleAssistanceCheck(left);
+        else this.refreshAssistance();
+      },
+      Math.min(30_000, remaining),
+    );
   }
 
   private refreshAssistance(): void {
@@ -442,10 +489,8 @@ export class EchoConnection {
       });
     }
     if (this.active && Number.isFinite(earliest)) {
-      this.assistanceTimer = setTimeout(
-        () => this.refreshAssistance(),
-        Math.min(ASSISTANCE_TTL_MS, earliest - now),
-      );
+      this.nextAssistanceDeadline = earliest;
+      this.scheduleAssistanceCheck(earliest - now);
     }
     this.publish(projected ?? this.state.actions);
   }
@@ -500,6 +545,10 @@ export class EchoConnection {
       }
     };
 
+    // A resumed window may still have focus and receive input before
+    // the browser has delivered a timer, focus or network event.
+    window.addEventListener("pointerdown", this.checkAssistanceDeadline, true);
+    window.addEventListener("keydown", this.checkAssistanceDeadline, true);
     window.addEventListener("focus", handleWake);
     window.addEventListener("online", handleWake);
     window.addEventListener("pageshow", handleWake);
@@ -508,6 +557,8 @@ export class EchoConnection {
     }
 
     this.detachWindowListeners = () => {
+      window.removeEventListener("pointerdown", this.checkAssistanceDeadline, true);
+      window.removeEventListener("keydown", this.checkAssistanceDeadline, true);
       window.removeEventListener("focus", handleWake);
       window.removeEventListener("online", handleWake);
       window.removeEventListener("pageshow", handleWake);

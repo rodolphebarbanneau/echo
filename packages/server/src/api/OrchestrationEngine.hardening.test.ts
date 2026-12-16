@@ -1118,6 +1118,37 @@ describe("Orchestration RPC authorization and recovery", () => {
     });
   });
 
+  it("reads public Action context for a native question only while the Space owns the link", async () => {
+    const { engine, registrations } = createEngineFixture();
+    const action = await proposeMerge(engine);
+    const threadId = "thr_sidechat_99" as ThreadId;
+    await engine.orchestratorThreads.ensureOrchestratorWorkspace(action.spaceId);
+    const read = registrations.find(({ scope }) => scope === "space")!.clarificationContext!;
+    expect(read(threadId)).toBeNull();
+    await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAttachSideChat, {
+      actionId: action.id,
+    });
+    const context = read(threadId);
+    expect(context).toContain(action.ask);
+    expect(context).toContain(action.summary);
+    expect(context).toContain(action.options[0]!.label);
+    expect(read("another" as ThreadId)).toBeNull();
+    await engine.orchestratorThreads.ensureOrchestratorWorkspace(null);
+    const root = registrations.find(({ scope }) => scope === "root")!.clarificationContext!;
+    expect(root(threadId)).toBeNull();
+
+    const linked = engine.store.actions.getAction(action.id)!;
+    engine.store.actions.updateAction("test", {
+      ...linked,
+      steps: [{ id: "token", kind: "secret", heading: "Token", question: "Private" }],
+    });
+    expect(read(threadId)).toBeNull();
+    engine.store.actions.updateAction("test", linked);
+    expect(read(threadId)).toBe(context);
+    engine.orchestratorThreads.revokeWorkspace({ spaceId: action.spaceId! });
+    expect(read(threadId)).toBeNull();
+  });
+
   it("passes the verified replacement to the next question and never trusts a client link", async () => {
     const { engine, host } = createEngineFixture();
     const action = await proposeMerge(engine);
@@ -3240,6 +3271,188 @@ describe("Orchestrator handoffs", () => {
     },
   );
 
+  it("opens only the linked side chat of expired assistance without starting a conversation", async () => {
+    const { engine, host, binding, target, openedThreads, executedEffects } = await setup();
+    const offer = (task: string) =>
+      engine.mcpServer.callTool(binding, "echo_request_assistance", {
+        ...target,
+        task,
+      }) as Promise<{
+        actionId: ActionId;
+        expiresAt: string;
+      }>;
+    const clarify = vi.spyOn(host, "clarify");
+    const attach = (actionId: ActionId, sideChatThreadId?: string, mutationId?: string) =>
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAttachSideChat, {
+        actionId,
+        sideChatThreadId,
+        mutationId,
+      });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { actionId, expiresAt } = await offer("Show settings.");
+      const unlinked = await offer("Show preferences.");
+      const linked = (await attach(actionId, undefined, "original-link")) as {
+        parentThreadId: ThreadId;
+        sideChatThreadId: ThreadId;
+      };
+      vi.setSystemTime(Date.parse(expiresAt));
+      await expect(attach(actionId)).resolves.toMatchObject({
+        status: "expired",
+        options: [],
+        parentThreadId: linked.parentThreadId,
+        sideChatThreadId: linked.sideChatThreadId,
+        sideChatEnvironmentId: host.masterEnvironmentId,
+      });
+      await expect(attach(actionId, "another-thread")).rejects.toMatchObject({
+        code: "invalid_input",
+      });
+      await expect(attach(actionId, undefined, "original-link")).resolves.toMatchObject({
+        status: "expired",
+        sideChatThreadId: linked.sideChatThreadId,
+      });
+      await expect(attach(actionId, "another-thread", "original-link")).rejects.toMatchObject({
+        code: "conflict",
+      });
+      await expect(attach(unlinked.actionId, linked.sideChatThreadId)).rejects.toMatchObject({
+        code: "conflict",
+      });
+      await expect(
+        engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsAskFirst, { actionId, question: "Why?" }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(clarify).toHaveBeenCalledTimes(1);
+      expect(openedThreads).toHaveLength(1);
+      expect(executedEffects).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["attach", "fork", "question", "resolve", "receipt"] as const)(
+    "publishes one durable expiration when assistance runs out during %s",
+    async (stage) => {
+      const { engine, host, space, binding, target, executedEffects } = await setup();
+      const { database, store, feed } = engine;
+      await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.orchestratorEnsureThread, {
+        spaceId: space.id,
+      });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const { actionId, expiresAt } = (await engine.mcpServer.callTool(
+          binding,
+          "echo_request_assistance",
+          {
+            ...target,
+            task: "Show my preferences.",
+          },
+        )) as { actionId: ActionId; expiresAt: string };
+        const deadline = Date.parse(expiresAt);
+        vi.setSystemTime(deadline - 1);
+        const revision = database.getRevision();
+        const subscriber = vi.fn();
+        const unsubscribe = feed.listen(subscriber);
+        const mutationId = "deadline-race";
+        const nativeWork = vi.fn();
+        if (stage === "resolve" || stage === "receipt") {
+          if (stage === "resolve") {
+            const read = store.actions.getAction.bind(store.actions);
+            vi.spyOn(store.actions, "getAction").mockImplementation((id) => {
+              if (id === actionId && database.db.isTransaction) vi.setSystemTime(deadline);
+              return read(id);
+            });
+          } else {
+            const save = store.mutations.saveCachedMutation.bind(store.mutations);
+            vi.spyOn(store.mutations, "saveCachedMutation").mockImplementation((...args) => {
+              save(...args);
+              vi.setSystemTime(deadline);
+            });
+          }
+          await expect(
+            engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
+              actionId,
+              mutationId,
+              resolution: { optionId: "approve" },
+            }),
+          ).rejects.toMatchObject({ code: "conflict" });
+        } else {
+          const started = Promise.withResolvers<void>();
+          const resume = Promise.withResolvers<void>();
+          vi.spyOn(host, "clarify").mockImplementation(async ({ beforeFork, onReady }) => {
+            const threadId = "deferred-side-chat" as ThreadId;
+            started.resolve();
+            await resume.promise;
+            if (stage === "fork") {
+              beforeFork?.(threadId);
+              nativeWork();
+            } else if (stage === "question") {
+              const release = onReady?.(threadId);
+              nativeWork();
+              release?.();
+            }
+            return { threadId, answer: "Late reply." };
+          });
+          const request = engine.handleRpc(
+            ADMIN_A,
+            stage === "question"
+              ? ECHO_RPC_METHODS.actionsAskFirst
+              : ECHO_RPC_METHODS.actionsAttachSideChat,
+            { actionId, mutationId, ...(stage === "question" ? { question: "Why?" } : {}) },
+          );
+          await started.promise;
+          vi.setSystemTime(deadline);
+          resume.resolve();
+          await expect(request).rejects.toMatchObject({ code: "conflict" });
+        }
+        unsubscribe();
+        // Check the raw row and live subscriber before any read that reconciles deadlines.
+        expect(
+          database.db
+            .prepare(
+              "SELECT status, options_json, resolved_at, resolution_json, side_chat_thread_id, ask_history_json FROM action WHERE id=?",
+            )
+            .get(actionId),
+        ).toMatchObject({
+          status: "expired",
+          options_json: "[]",
+          resolved_at: expiresAt,
+          resolution_json: null,
+          side_chat_thread_id: null,
+          ask_history_json: "[]",
+        });
+        expect(database.getRevision()).toBe(revision + 1);
+        expect(subscriber).toHaveBeenCalledExactlyOnceWith({
+          type: "delta",
+          revision: revision + 1,
+          changes: [
+            {
+              kind: "action",
+              value: expect.objectContaining({ id: actionId, status: "expired", options: [] }),
+            },
+            {
+              kind: "activity",
+              value: expect.objectContaining({ subjectId: actionId, verb: "action.expired" }),
+            },
+          ],
+        });
+        expect(
+          database.db.prepare("SELECT 1 FROM action_delivery WHERE action_id=?").get(actionId),
+        ).toBeUndefined();
+        expect(
+          store.mutations.getCachedMutation(
+            mutationId,
+            ECHO_RPC_METHODS.actionsResolve,
+            `user:${ADMIN_A.sessionId}`,
+          ),
+        ).toBeNull();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(executedEffects).toEqual([]);
+        expect(store.pendingWakes()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("retires overdue assistance at restart and pushes the next deadline while paused and idle", async () => {
     const { engine, binding, target, host, gateway, executedEffects } = await setup();
     const offer = (task: string) =>
@@ -3280,6 +3493,33 @@ describe("Orchestrator handoffs", () => {
       } finally {
         restarted.stop();
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a lapsed approval accurately when the deadline falls between saving and dispatch", async () => {
+    const { engine, binding, target, answer, executedEffects } = await setup();
+    vi.useFakeTimers();
+    try {
+      const start = Date.parse("2026-12-10T10:00:00Z");
+      vi.setSystemTime(start);
+      const { actionId } = (await engine.mcpServer.callTool(binding, "echo_request_assistance", {
+        ...target,
+        task: "Open settings to check the display.",
+      })) as { actionId: ActionId };
+      const dispatch = engine.executor.dispatchPlannedEffect.bind(engine.executor);
+      vi.spyOn(engine.executor, "dispatchPlannedEffect").mockImplementationOnce((...args) => {
+        vi.setSystemTime(start + 901_000);
+        return dispatch(...args);
+      });
+      await answer(actionId, "approve");
+      await vi.advanceTimersByTimeAsync(0);
+      const saved = engine.store.actions.getAction(actionId)!;
+      const failure = engine.store.actions.findActionByDedupeKey("delivery:" + saved.deliveryId);
+      expect(saved.status).toBe("resolved");
+      expect(failure?.summary).toContain("approval expired before the browser started");
+      expect(executedEffects).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

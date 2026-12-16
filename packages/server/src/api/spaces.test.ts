@@ -26,6 +26,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
+  ProviderInstanceId,
   type ModelSelection,
 } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -1002,7 +1003,7 @@ describe("Spaces", () => {
         environmentId,
         projectId,
         prompt: "Check tests",
-        purpose: "review",
+        purpose: "work",
       });
     await expect(launch()).resolves.toMatchObject({
       outcome: "refused",
@@ -1032,6 +1033,68 @@ describe("Spaces", () => {
     expect(engine.store.actions.getAction(blockers[0]!.id)?.status).toBe("resolved");
   });
 
+  it("inherits this Space’s Orchestrator account and traits for reviews until pinned", async () => {
+    const { engine, create, host, launchModels, created } = await fixture();
+    const { id: spaceId } = await create("Review models");
+    await engine.handleRpc(user, rpc.spacesLinkProject, { spaceId, environmentId, projectId });
+    const token = await engine.orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
+    const inherited = {
+      instanceId: ProviderInstanceId.make("codex-plan"),
+      model: "planner",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
+    const automatic = { ...inherited, instanceId: ProviderInstanceId.make("codex-default") };
+    const read = vi.fn(async () => inherited);
+    const resolve = vi.fn(async () => automatic);
+    Object.assign(host, {
+      resolveOrchestratorProfile: resolve,
+      readMasterOrchestratorModelSelection: read,
+    });
+    const update = (patch: Record<string, unknown>) =>
+      engine.handleRpc(
+        { ...user, scopes: [...user.scopes, AuthSettingsWriteScope] },
+        rpc.policyUpdate,
+        {
+          spaceId,
+          patch,
+        },
+      );
+    const launch = () =>
+      engine.mcpServer.callTool(token, "echo_launch_thread", {
+        environmentId,
+        projectId,
+        prompt: "Check tests",
+        purpose: "review",
+      });
+    const worker = { instanceId: "codex-work", model: "worker" };
+    await update({ workerModelSelection: worker });
+    await launch();
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({ provider: "", model: "" });
+    expect(created).toHaveLength(0);
+    await engine.handleRpc(user, rpc.orchestratorEnsureThread, { spaceId });
+    await launch();
+    expect(read).toHaveBeenCalledExactlyOnceWith(created[0]);
+    const review = { ...inherited, model: "reviewer", options: [{ id: "fastMode", value: true }] };
+    await update({ reviewModelSelection: review });
+    await launch();
+    expect(read).toHaveBeenCalledTimes(1);
+    await update({ reviewModelSelection: null });
+    await launch();
+    expect(launchModels).toEqual([automatic, inherited, review, inherited]);
+    expect(engine.store.getPolicy(spaceId)?.workerModelSelection).toEqual(worker);
+
+    read.mockRejectedValueOnce(new Error("private provider details"));
+    await expect(launch()).resolves.toMatchObject({ outcome: "refused" });
+    const blocker = engine.store.getSnapshot().actions.find((a) => a.sourceRef === "review-model");
+    expect(blocker?.summary).toContain("Orchestrator model");
+    expect(blocker?.summary).not.toContain("private provider details");
+    expect(launchModels).toHaveLength(4);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    await update({ reviewModelSelection: review });
+    await launch();
+    expect(engine.store.actions.getAction(blocker!.id)?.status).toBe("resolved");
+  });
+
   it("applies the saved worker choice and gates a one-off model change", async () => {
     const { engine, create, launchModels, launches } = await fixture();
     const admin = { ...user, scopes: [...user.scopes, AuthSettingsWriteScope] };
@@ -1048,7 +1111,7 @@ describe("Spaces", () => {
       patch: { workerModelSelection: choice },
     });
     expect(engine.store.getPolicy(spaceId)?.workerModelSelection).toEqual(choice);
-    const args = { environmentId, projectId, prompt: "Check tests", purpose: "review" };
+    const args = { environmentId, projectId, prompt: "Check tests", purpose: "work" };
     await engine.mcpServer.callTool(token, "echo_launch_thread", args);
     expect(launchModels).toEqual([choice]);
     await expect(

@@ -72,7 +72,13 @@ function makeTrayHost() {
     baseIcon,
     tray,
     loadIcon: () => baseIcon,
-    createTray: vi.fn((_icon: Electron.NativeImage, _open: () => void) => tray),
+    createTray: vi.fn(
+      (
+        _icon: Electron.NativeImage,
+        _open: () => void,
+        _navigate: (target: "workspaces" | "settings") => void,
+      ) => tray,
+    ),
     createFromBitmap: vi.fn().mockImplementation((buffer: Buffer, size: Electron.Size) => ({
       buffer,
       size,
@@ -290,7 +296,8 @@ describe("EchoNotificationBadge", () => {
             expect.objectContaining({ url: sampleBadge.image }),
             "2 unread notifications",
           );
-          const tray = showTray(host, "echo.ico", trayHost);
+          const navigate = vi.fn();
+          const tray = showTray(host, "echo.ico", trayHost, navigate);
           if (!tray) throw new Error("Missing Echo tray");
           try {
             expect(setToolTip).toHaveBeenLastCalledWith("Echo: 2 unread notifications");
@@ -305,14 +312,17 @@ describe("EchoNotificationBadge", () => {
             yield* update(1);
             expect(trayHost.createFromBitmap).toHaveBeenCalledTimes(1);
 
-            host.once("show", tray.destroy);
             host.show.mockImplementation(() => host.emit("show"));
-            const [, open] = trayHost.createTray.mock.calls[0]!;
+            const [, open, goTo] = trayHost.createTray.mock.calls[0]!;
             open();
             expect(host.restore).toHaveBeenCalledOnce();
             expect(host.show).toHaveBeenCalledOnce();
             expect(host.focus).toHaveBeenCalledOnce();
-            expect(destroy).toHaveBeenCalledOnce();
+            expect(destroy).not.toHaveBeenCalled();
+            goTo("workspaces");
+            goTo("settings");
+            expect(navigate.mock.calls).toEqual([["workspaces"], ["settings"]]);
+            expect(host.focus).toHaveBeenCalledTimes(3);
 
             host.isVisible.mockReturnValue(true);
             host.isMinimized.mockReturnValue(false);
@@ -326,7 +336,7 @@ describe("EchoNotificationBadge", () => {
             expect(host.setOverlayIcon).toHaveBeenLastCalledWith(null, "");
             expect(host.webContents.send).toHaveBeenCalledWith("desktop:set-notification-badge");
             expect(getNotificationBadgeState().count).toBe(0);
-            expect(setToolTip).toHaveBeenLastCalledWith("Echo: 1 unread notification");
+            expect(setToolTip).toHaveBeenLastCalledWith("Echo");
           } finally {
             tray.destroy();
           }
@@ -343,7 +353,7 @@ describe("EchoNotificationBadge", () => {
     expect(notificationBadgeDescription(0)).toBe("");
     expect(notificationBadgeDescription(1)).toBe("1 unread notification");
     expect(notificationBadgeDescription(5)).toBe("5 unread notifications");
-    expect(trayTooltipForBadge(0)).toBe("Echo is running in the background");
+    expect(trayTooltipForBadge(0)).toBe("Echo");
     expect(trayTooltipForBadge(1)).toBe("Echo: 1 unread notification");
     expect(trayTooltipForBadge(3)).toBe("Echo: 3 unread notifications");
 

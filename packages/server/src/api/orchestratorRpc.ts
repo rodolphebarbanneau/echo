@@ -429,7 +429,7 @@ export function createOrchestratorHandlers({
         });
       }
       if (override.selection)
-        await host.validateOrchestratorProfile?.(profileFromSelection(override.selection));
+        await host.resolveOrchestratorProfile?.(profileFromSelection(override.selection));
       return commit(() => store.setRootModel(actor, override));
     },
 

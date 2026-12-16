@@ -105,6 +105,15 @@ diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/Chat
    const gt = useGT();
    const messages = useMessages();
    const {
+@@ -1129,7 +1131,7 @@ export default function ChatView(props: ChatViewProps) {
+   const parentThreadLink = (() => {
+     if (sideChatParentRef !== null) {
+-      const title = sideChatParent?.title ?? gt`Parent thread`;
++      const title = composerHost?.sideChatParentTitle ?? sideChatParent?.title ?? gt`Parent thread`;
+       // Embedded, the parent is the view around it.
+       if (embedded) return { title, sideChat: true };
+       return {
+         title,
 @@ -2335,6 +2337,8 @@ export default function ChatView(props: ChatViewProps) {
        : null;
    const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
@@ -141,6 +150,23 @@ diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/Chat
                  <BranchRestoreConfirmHost
                    threadKey={activeThreadKey}
                    threadBranch={localCheckoutBranchMismatch?.threadBranch ?? ""}
+diff --git a/apps/web/src/session-logic.ts b/apps/web/src/session-logic.ts
+--- a/apps/web/src/session-logic.ts
++++ b/apps/web/src/session-logic.ts
+@@ -1,3 +1,4 @@
++import { clarificationQuestion } from "./echo/orchestrator/clarificationQuestion";
+ import type { ThreadStructure, ThreadStructureRuntime } from "@t3tools/client-runtime/state/shell";
+ import { msg, plural, part } from "gt-react";
+ import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+@@ -666,7 +667,7 @@
+       const message: ChatMessage = {
+         id: item.messageId,
+         role: item.type === "user_message" ? "user" : "assistant",
+-        text: item.text,
++        text: item.type === "user_message" ? clarificationQuestion(row.sourceThreadId, item) : item.text,
+         ...(item.type === "user_message" && item.context ? { context: item.context } : {}),
+         ...((item.attachments?.length ?? 0) > 0
+           ? {
 diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
 --- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
 +++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts

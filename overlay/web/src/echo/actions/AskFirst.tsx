@@ -1,11 +1,11 @@
-import { threadRouteState } from "../sidebar/threadRouteState";
-import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
+import { resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { orchestratorThreadDestination } from "../routes/orchestratorThread";
+import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
   ECHO_RPC_METHODS,
   type Action,
   type ActionId,
   type EnvironmentId,
-  type SpaceId,
   type ThreadId,
 } from "@echo/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
@@ -31,17 +31,7 @@ import {
   resolveAttachedExchangeId,
 } from "./ActionView.logic";
 import { waitForClarification } from "./clarification";
-import {
-  Button,
-  ChatMarkdown,
-  Spinner,
-  cn,
-  randomUUID,
-  scopeThreadRef,
-  toastManager,
-  useRightPanelStore,
-  waitForThreadShell,
-} from "../t3";
+import { Button, ChatMarkdown, Spinner, cn, randomUUID, toastManager } from "../t3";
 
 export type { SideChatExchange } from "./actionDiscussionState";
 
@@ -158,7 +148,6 @@ interface SideChatInput {
 
 export function useActionSideChat(input: SideChatInput): ActionSideChatController {
   const { state, mutate, activeHostEnvironmentId } = useEcho();
-  const originSpaceId = useEffectiveSpaceId();
   const action = input.actionId ? (state.actions.get(input.actionId) ?? null) : null;
   return useActionDiscussion({
     ...input,
@@ -166,7 +155,6 @@ export function useActionSideChat(input: SideChatInput): ActionSideChatControlle
     action,
     mutate,
     activeHostEnvironmentId,
-    originSpaceId,
   });
 }
 
@@ -179,11 +167,9 @@ export function useActionDiscussion({
   onAnswered,
   mutate,
   activeHostEnvironmentId,
-  originSpaceId,
 }: SideChatInput &
   Pick<EchoContextValue, "mutate" | "activeHostEnvironmentId"> & {
     readonly action: Action | null;
-    readonly originSpaceId: SpaceId | null;
     readonly paused?: boolean;
   }): ActionSideChatController {
   const navigate = useNavigate();
@@ -344,9 +330,10 @@ export function useActionDiscussion({
         parentThreadId: sourceThreadId,
         sideChatThreadId: targetThreadId,
       } = linked;
-      const sourceRef = scopeThreadRef(sourceEnvId, sourceThreadId);
-      await waitForThreadShell(scopeThreadRef(sourceEnvId, targetThreadId), 4_000);
       if (!stillHere()) return;
+      if (sourceEnvId !== activeHostEnvironmentId) {
+        throw new Error("This conversation belongs to another workspace.");
+      }
       const current = useSideChatSessions.getState().get(key);
       persistSession({
         history: current?.history ?? history,
@@ -354,16 +341,26 @@ export function useActionDiscussion({
         attachedId: current?.attachedId ?? null,
         attachedTo: current?.attachedTo ?? null,
       });
-      useRightPanelStore.getState().openThread(sourceRef, targetThreadId);
-      void navigate({
-        to: "/$environmentId/$threadId",
-        state: threadRouteState(originSpaceId),
-        params: { environmentId: sourceEnvId, threadId: sourceThreadId },
-      });
+      const currentRoute = resolveEchoRouteTarget(router.state.location.pathname);
+      if (currentRoute?.kind === "orchestrator" && currentRoute.spaceId === action.spaceId) {
+        useOrchestratorPanelStore
+          .getState()
+          .openScopeSideChat(action.spaceId ?? "root", targetThreadId);
+        return;
+      }
+      await navigate(
+        orchestratorThreadDestination({
+          environmentId: sourceEnvId,
+          spaceId: action.spaceId,
+          threadId: sourceThreadId,
+          sideChatId: targetThreadId,
+          fromAction: action.id,
+        }),
+      );
     } catch (err) {
       if (!stillHere()) return;
       toastManager.add({
-        title: "Couldn't link thread side chat",
+        title: "Couldn't open side chat",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -430,8 +427,8 @@ export function useActionDiscussion({
 /**
  * Inline "Before you answer" side-chat thread rendered directly below an Action's content.
  * Questions what the thread knows without committing a resolution, persists every Q&A exchange
- * in SQLite so past Actions preserve full audit context, and links to a real T3 side chat on
- * the originating worker thread when available.
+ * in SQLite so past Actions preserve full audit context, and opens a side chat
+ * beside the Orchestrator that owns this Action.
  */
 export function AskFirst({
   sideChat,
@@ -510,9 +507,7 @@ export function AskFirst({
             ) : (
               <ExternalLinkIcon className="size-3" />
             )}
-            <span>
-              {sideChat.sideChatThreadId ? "Open in thread side-chat" : "Ask in thread side-chat"}
-            </span>
+            <span>{sideChat.sideChatThreadId ? "Open side chat" : "Ask in side chat"}</span>
           </Button>
         ) : null}
       </div>

@@ -409,7 +409,7 @@ export function createSpaceHandlers({
         });
       }
       if (patch.actionModelSelection) {
-        await host.validateOrchestratorProfile?.(profileFromSelection(patch.actionModelSelection));
+        await host.resolveOrchestratorProfile?.(profileFromSelection(patch.actionModelSelection));
       }
       if (patch.orchestratorProfile) {
         patch = {

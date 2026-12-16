@@ -328,6 +328,14 @@ export class ActionStore {
     return row ? this.expireIfDue(mapAction(row)) : null;
   }
 
+  /** An ambiguous link cannot establish which Action the side chat is about. */
+  findActionBySideChat(threadId: ThreadId): Action | null {
+    const rows = this.db
+      .prepare("SELECT id FROM action WHERE side_chat_thread_id = ? LIMIT 2")
+      .all(threadId);
+    return rows.length === 1 ? this.getAction(rows[0]!.id as ActionId) : null;
+  }
+
   findActionByDedupeKey(dedupeKey: string): Action | null {
     const row = this.db.prepare(`${selectActions} WHERE dedupe_key = ?`).get(dedupeKey) as
       | Record<string, unknown>

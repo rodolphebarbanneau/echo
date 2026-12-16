@@ -13,6 +13,7 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderInstanceId,
   WS_METHODS,
 } from "@t3tools/contracts";
 import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@echo/contracts";
@@ -910,8 +911,18 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     const feed = new ChangeFeed();
     const store = new OrchestrationStore(db, feed);
     const secrets = new Map<string, string>([["w2_sec", "w2_tok"]]);
+    const planningModel = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
     const host: EchoHost = {
       echoHome: "/tmp/echo-gw-w2",
+      resolveOrchestratorProfile: async ({ provider, model, effort }) => ({
+        instanceId: ProviderInstanceId.make(provider),
+        model,
+        options: [{ id: "reasoningEffort", value: effort! }],
+      }),
       masterEnvironmentId: "env_master" as EnvironmentId,
       masterLoopbackUrl: "http://127.0.0.1:3773",
       getMasterLoopbackToken: async () => "m_tok",
@@ -1040,21 +1051,27 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       expect(command?.explicitQueue).toBe(thread === "thr_wt" ? true : undefined);
     }
 
-    await gateway.executeEffect(
-      {
-        kind: "launch_thread",
-        environmentId: workerEnvId,
-        projectId: "proj_r2" as ProjectId,
-        prompt: "Review feature",
-        purpose: "review",
-      },
-      "cmd_launch_inherited",
-    );
+    const review = {
+      kind: "launch_thread",
+      environmentId: workerEnvId,
+      projectId: "proj_r2" as ProjectId,
+      prompt: "Review feature",
+      purpose: "review",
+    } as const;
+    const space = store.createSpace({ actor: "test", name: "Remote review", color: "#0ea5e9" });
+    store.addSpaceProject("test", space.id, workerEnvId, review.projectId);
+    const profile = { provider: "codex", model: "gpt-5.4", effort: "high" };
+    store.updatePolicy("test", space.id, { orchestratorProfile: profile });
+    await gateway.executeEffect(review, "cmd_launch_inherited", null, space.id);
     expect(wsCalls.at(-1)?.payload.initialMessage).not.toHaveProperty("outputSchema");
-    expect(
-      wsCalls.filter((call) => call.tag === ORCHESTRATION_V2_WS_METHODS.launchThread).at(-1)
-        ?.payload.modelSelection,
-    ).toEqual({ instanceId: "codex", model: "gpt-5.4-mini" });
+    expect(wsCalls.at(-1)?.payload.modelSelection).toEqual(planningModel);
+    store.updatePolicy("test", space.id, {
+      orchestratorProfile: { ...profile, provider: "codex-other" },
+    });
+    await expect(gateway.executeEffect(review, "wrong-account", null, space.id)).rejects.toThrow(
+      /Review model codex-other/,
+    );
+    expect(wsCalls.at(-1)?.tag).toBe(WS_METHODS.serverGetConfig);
 
     // The remote must enforce supervision before accepting the initial turn.
     const helper = {

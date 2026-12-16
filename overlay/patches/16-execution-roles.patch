@@ -279,6 +279,25 @@ diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/s
                );
                const mcpCredentialId = prepared.mcpCredentialId;
                let reservationDropped = mcpCredentialId === undefined;
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -1,5 +1,6 @@
+ import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
+ import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
++import { clarificationProviderMessage } from "../echo/clarification.ts";
+ import { modelSelectionsEqual } from "@t3tools/shared/model";
+ import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+@@ -1138,7 +1139,7 @@
+         resumeSource !== undefined
+           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
+           : undefined;
+-      const providerMessage = unsentResumeMessage ?? message;
++      const providerMessage = clarificationProviderMessage(projectionStore, projection.thread, unsentResumeMessage ?? message);
+       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
+         function* (failed: {
+           readonly signal: string;
 diff --git a/apps/server/src/orchestration-v2/runOutput.ts b/apps/server/src/orchestration-v2/runOutput.ts
 --- a/apps/server/src/orchestration-v2/runOutput.ts
 +++ b/apps/server/src/orchestration-v2/runOutput.ts
@@ -419,3 +438,14 @@ diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
    environment: ExecutionEnvironmentDescriptor,
    auth: ServerAuthDescriptor,
    cwd: TrimmedNonEmptyString,
+diff --git a/packages/shared/src/composerContextClipboard.ts b/packages/shared/src/composerContextClipboard.ts
+--- a/packages/shared/src/composerContextClipboard.ts
++++ b/packages/shared/src/composerContextClipboard.ts
+@@ -13,6 +13,7 @@
+ export function encodeComposerContextFragment(
+   fragment: ComposerContextClipboardFragment,
+ ): string | null {
++  if (fragment.records.some(({ kind }) => kind === "echo-action")) return null;
+   const encoded = JSON.stringify(fragment);
+   return encoded.length <= MAX_FRAGMENT_CHARS ? encoded : null;
+ }

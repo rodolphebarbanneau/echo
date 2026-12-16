@@ -61,7 +61,11 @@ import { isVerifiedPullRequestMiss } from "../inspection/repositories.ts";
 import { MAX_INSPECTION_FILE_BYTES, type VerifiedProjectFile } from "../inspection/projectFile.ts";
 import { workerDeletions, type WorkerSnapshot } from "./workerDeletions.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { readRemoteWorkerConfig, resolveWorkerModel } from "./workerModel.ts";
+import {
+  readRemoteWorkerConfig,
+  resolveWorkerModel,
+  WorkerModelConfigurationError,
+} from "./workerModel.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { WakeNotDeliveredError } from "./T3Gateway.ts";
 import type {
@@ -1839,6 +1843,29 @@ export class T3GatewayLive implements T3Gateway {
     );
   }
 
+  private async inheritedReviewModel(spaceId: SpaceId): Promise<ModelSelection> {
+    const profile = this.store.getPolicy(spaceId)?.orchestratorProfile;
+    const threadId = this.store.getSpace(spaceId)?.orchestratorThreadId;
+    // Automatic keeps the account of the live Space conversation, even if the
+    // Master's provider order changed. Never discover an account on the worker.
+    try {
+      if (profile) {
+        const current =
+          !profile.provider && threadId
+            ? await this.host.readMasterOrchestratorModelSelection?.(threadId)
+            : null;
+        const selection = current ?? (await this.host.resolveOrchestratorProfile?.(profile));
+        if (selection) return selection;
+      }
+    } catch {
+      // Provider errors can contain private account configuration.
+    }
+    throw new WorkerModelConfigurationError({
+      message:
+        "Echo couldn’t determine this Space’s Orchestrator model. Check the Orchestrator account on the Master or choose a separate Review model.",
+    });
+  }
+
   async executeEffect(
     effect: EffectPayload,
     t3CommandId: string,
@@ -1863,6 +1890,14 @@ export class T3GatewayLive implements T3Gateway {
         throw new AutomationPausedError({ message: "Automation is paused." });
     };
     ensureRunning();
+    const reviewSpaceId =
+      effect.kind === "launch_thread" &&
+      effect.purpose === "review" &&
+      !workerModel &&
+      effect.provider === undefined &&
+      effect.model === undefined
+        ? spaceId
+        : null;
     if (effect.environmentId === this.host.masterEnvironmentId && this.host.executeMasterEffect) {
       // Local provider and repository lookups can outlive a Project link, even
       // for launches and merges without a thread. Internal replies omit the Space.
@@ -1882,7 +1917,8 @@ export class T3GatewayLive implements T3Gateway {
           guard = this.guardTarget(effect, AuthOrchestrationOperateScope, spaceId);
         }
       }
-      return this.host.executeMasterEffect(effect, t3CommandId, workerModel, () => {
+      const model = reviewSpaceId ? await this.inheritedReviewModel(reviewSpaceId) : workerModel;
+      return this.host.executeMasterEffect(effect, t3CommandId, model, () => {
         ensureRunning();
         guard?.();
       });
@@ -2106,7 +2142,7 @@ export class T3GatewayLive implements T3Gateway {
           throw new Error(SUPERVISED_BROWSER_UNAVAILABLE);
         const modelSelection = resolveWorkerModel({
           launch: effect,
-          workerModel,
+          workerModel: reviewSpaceId ? await this.inheritedReviewModel(reviewSpaceId) : workerModel,
           ...readRemoteWorkerConfig(config, project),
         });
 

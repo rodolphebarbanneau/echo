@@ -108,6 +108,43 @@ describe("Supervised assistance deadlines", () => {
     };
   }
 
+  it.each(["pointerdown", "keydown", "timer"])(
+    "retires stale choices on %s after system sleep without a stream or focus event",
+    async (trigger) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(start);
+      const target = new EventTarget();
+      vi.stubGlobal("window", target);
+      const item = offer("sleep");
+      const conn = new EchoConnection({
+        async call<TResult>(method: string) {
+          return (
+            method === "echo.hello"
+              ? { ...makeHello(1), serverTimeMs: Date.parse(start) }
+              : { ...makeSnapshot(1), actions: [item] }
+          ) as TResult;
+        },
+        subscribe() {
+          return () => {};
+        },
+      });
+      await conn.start();
+      const seen = vi.fn();
+      conn.subscribe(seen);
+      vi.advanceTimersByTime(60_000);
+      expect(seen).not.toHaveBeenCalled();
+      vi.setSystemTime(Date.parse(start) + 42 * 60_000);
+      if (trigger === "timer") vi.advanceTimersByTime(30_000);
+      else target.dispatchEvent(new Event(trigger));
+      expect(conn.getState().actions.get(item.id)).toMatchObject({
+        status: "expired",
+        options: [],
+      });
+      expect(seen).toHaveBeenCalledOnce();
+      conn.stop();
+    },
+  );
+
   it("uses host time to retire open and snoozed offers offline without advancing the cursor", async () => {
     vi.useFakeTimers();
     vi.setSystemTime("2026-12-10T20:00:00.000Z");
@@ -602,6 +639,46 @@ describe("EchoConnection lifecycle, /pair 401 retry & SSE transport", () => {
     streams[0]?.({ type: "delta", revision: 4, changes: [] });
     expect(conn.getState().rootOrchestratorThreadId).toBe("manual");
     conn.stop();
+  });
+
+  it("reconnects a silent desktop stream after three missed heartbeats and keeps its cursor", async () => {
+    vi.useFakeTimers();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const fetch = vi.fn(
+      async (_url: string, options: RequestInit) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+              options.signal!.addEventListener("abort", () =>
+                controller.error(new Error("aborted")),
+              );
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const errors = vi.fn();
+    const off = createHttpEchoTransport({ credentials: "omit" }).subscribe(5, vi.fn(), errors);
+    await vi.advanceTimersByTimeAsync(0);
+    stream.enqueue(
+      new TextEncoder().encode('data: {"type":"delta","revision":6,"changes":[]}\n\n'),
+    );
+    await vi.advanceTimersByTimeAsync(50_000);
+    stream.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+    await vi.advanceTimersByTimeAsync(64_999);
+    expect(errors).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      "/api/echo/events?since=5",
+      "/api/echo/events?since=6",
+    ]);
+    off();
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("resyncs after malformed SSE and discards later frames from the broken stream", async () => {

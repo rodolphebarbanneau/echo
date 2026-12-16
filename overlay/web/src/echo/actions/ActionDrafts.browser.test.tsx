@@ -241,7 +241,6 @@ function Discussion({ action, host = "one" }: { action: Action; host?: string })
     action,
     actionId: action.id,
     activeHostEnvironmentId: host as EnvironmentId,
-    originSpaceId: null,
     mutate: vi.fn().mockResolvedValue({ exchangeId: "reply", answer: "Local reply" }),
   });
   return (

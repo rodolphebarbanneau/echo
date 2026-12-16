@@ -13,7 +13,7 @@ import {
 } from "@echo/contracts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import { isUserDenial } from "../AutomationDispatches.ts";
-import { SUPERVISED_BROWSER_UNAVAILABLE } from "./assistanceThread.ts";
+import { SUPERVISED_APPROVAL_EXPIRED, SUPERVISED_BROWSER_UNAVAILABLE } from "./assistanceThread.ts";
 import { redactCredentials } from "../redaction.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
@@ -209,9 +209,11 @@ export class DecisionDelivery {
         rank: 10,
         ask: "Check your answer to “" + action.ask + "”",
         summary:
-          "Your answer was saved. " +
-          cause +
-          " Check the original request before retrying. Echo won’t send your answer twice.",
+          cause === SUPERVISED_APPROVAL_EXPIRED
+            ? cause
+            : "Your answer was saved. " +
+              cause +
+              " Check the original request before retrying. Echo won’t send your answer twice.",
         options: [
           ...(action.spaceId
             ? [{ id: "inspect_delivery", label: "Ask the Orchestrator to check the outcome" }]
@@ -369,9 +371,10 @@ export class DecisionDelivery {
       } else if (
         payload.kind === "launch_thread" &&
         payload.supervisedAssistance &&
-        result.error === SUPERVISED_BROWSER_UNAVAILABLE
+        (result.error === SUPERVISED_BROWSER_UNAVAILABLE ||
+          result.error === SUPERVISED_APPROVAL_EXPIRED)
       ) {
-        this.attention(row, SUPERVISED_BROWSER_UNAVAILABLE);
+        this.attention(row, result.error);
       } else this.attention(row, "The worker didn’t confirm receipt.");
     } catch {
       this.attention(row, "Delivery could not be confirmed.");

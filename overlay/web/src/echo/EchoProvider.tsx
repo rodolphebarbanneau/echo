@@ -41,6 +41,8 @@ import {
   usePrimaryEnvironmentId,
 } from "./t3";
 
+import { EchoWindowHost } from "./desktop/EchoWindowHost";
+
 export interface EchoContextValue {
   readonly state: EchoClientState;
   readonly layout: ReturnType<typeof useWorkspaceLayout>;
@@ -368,18 +370,21 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
   };
 
   return (
-    <EchoConnectionSession
-      key={targetKey}
-      resolvedTarget={resolvedTarget}
-      activeTargetPreparedUrl={activeTargetPreparedUrl}
-      primaryEnvironmentId={primaryEnvironmentId}
-      candidates={candidates}
-      hostProbes={hostProbes}
-      localRole={localRole}
-      refreshHostProbes={refreshHostProbes}
-    >
-      {children}
-    </EchoConnectionSession>
+    <>
+      <EchoWindowHost />
+      <EchoConnectionSession
+        key={targetKey}
+        resolvedTarget={resolvedTarget}
+        activeTargetPreparedUrl={activeTargetPreparedUrl}
+        primaryEnvironmentId={primaryEnvironmentId}
+        candidates={candidates}
+        hostProbes={hostProbes}
+        localRole={localRole}
+        refreshHostProbes={refreshHostProbes}
+      >
+        {children}
+      </EchoConnectionSession>
+    </>
   );
 }
 

@@ -3,6 +3,8 @@ import { sha256Hex } from "../recordIdentity.ts";
 
 const ASSISTANCE_PREFIX = "thr_echo_assist_";
 
+export const SUPERVISED_APPROVAL_EXPIRED =
+  "The approval expired before the browser started. Ask the Orchestrator for a fresh request.";
 export const SUPERVISED_BROWSER_UNAVAILABLE =
   "This machine cannot verify a supervised browser. Update Echo on the machine or complete the task manually.";
 

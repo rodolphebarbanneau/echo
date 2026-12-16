@@ -41,9 +41,9 @@ const roles = {
   },
   review: {
     title: "Review model",
-    fallback: "Use worker model",
+    fallback: "Use Orchestrator model",
     description:
-      "Checks completed work in a separate review thread. Follows the worker setting unless overridden.",
+      "New reviews use this Space’s Orchestrator model in a separate thread on the worker’s machine.",
   },
   action: {
     title: "Action questions",

@@ -125,6 +125,22 @@ describe("worker model selection", () => {
     expect(() => readWorkerOverride(instanceId, "  ")).toThrow(/both/);
   });
 
+  it("never falls through to a Project or machine default for a review", () => {
+    const input = {
+      ...config({ defaultModelSelection: premium }),
+      launch: { ...launch, purpose: "review" },
+    };
+    expect(() => resolveWorkerModel(input)).toThrow(/Review model/);
+    expect(resolveWorkerModel({ ...input, workerModel: cheap })).toEqual(cheap);
+    expect(
+      resolveWorkerModel({
+        ...input,
+        workerModel: cheap,
+        launch: { ...input.launch, provider: instanceId, model: premium.model },
+      }),
+    ).toEqual(premium);
+  });
+
   it("does not include private configuration in a decoding error", () => {
     expect(() => readRemoteWorkerConfig({ settings: "sensitive configuration" }, {})).toThrow(
       /^Cannot read the target machine’s T3 Code model settings\. Check the connection and provider configuration\.$/,

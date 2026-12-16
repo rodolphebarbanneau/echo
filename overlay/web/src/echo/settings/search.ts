@@ -1,6 +1,17 @@
 import { msg } from "gt-react";
 
 export const orchestrationSettings = [
+  ...(typeof window !== "undefined" && window.desktopBridge?.echoWindow?.getCloseBehavior
+    ? ([
+        {
+          id: "window-close-behavior",
+          to: "/settings/general",
+          desktopOnly: true,
+          title: msg("When closing Echo"),
+          searchTerms: [msg("system tray minimize background keep running ask quit close window")],
+        },
+      ] as const)
+    : []),
   {
     id: "workspace-devices",
     to: "/settings/access",

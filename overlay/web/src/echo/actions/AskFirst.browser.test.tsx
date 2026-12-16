@@ -46,7 +46,6 @@ function Discussion(props: {
     ...props,
     actionId: props.action.id,
     activeHostEnvironmentId: "test" as EnvironmentId,
-    originSpaceId: null,
   });
   // Observe each exchange directly, independently of the lazy Markdown renderer.
   return (
@@ -125,7 +124,7 @@ it("removes clarification and side chat when an Orchestrator adds a private step
     <Discussion action={current} mutate={mutate} onAnswered={onAnswered} />
   );
   await using screen = await render(stage(action));
-  const thread = screen.getByRole("button", { name: "Ask in thread side-chat" });
+  const thread = screen.getByRole("button", { name: "Ask in side chat" });
   const ask = screen.getByRole("button", { name: question });
   await expect.element(thread).toBeVisible();
   await expect.element(ask).toBeVisible();

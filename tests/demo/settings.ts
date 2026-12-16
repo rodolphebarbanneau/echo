@@ -373,7 +373,7 @@ export async function verifyScopedSettings(
 const modelRoles = {
   orchestrator: ["Orchestrator model", "Simulated agent"],
   worker: ["Worker model", "Use Project settings"],
-  review: ["Review model", "Use worker model"],
+  review: ["Review model", "Use Orchestrator model"],
   action: ["Action questions", "Use Orchestrator model"],
   widget: ["Widget Studio model", "Use Orchestrator model"],
 } as const;

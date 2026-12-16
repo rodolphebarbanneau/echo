@@ -11,6 +11,7 @@ import {
 import { ArrowLeftIcon, ChevronRightIcon, HistoryIcon, SearchIcon, XIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
+import { isSideChatOf, type PreviousConversation } from "../routes/orchestratorThread";
 import { resolveOrchestratorThreadId } from "../sidebar/scope";
 import {
   Button,
@@ -22,12 +23,14 @@ import {
   scopeThreadRef,
   threadEnvironment,
   useAtomCommand,
+  useQuietThreadProjection,
   useThreadError,
   useThreadHistory,
   useThreadStatus,
   useThreadVisibleTurnItems,
 } from "../t3";
 import { mergeConversations, conversationDate, shouldExtendSearch } from "./history";
+import { clarificationQuestion } from "./clarificationQuestion";
 
 function HistoryNotice({ children }: { readonly children: ReactNode }) {
   return (
@@ -42,9 +45,11 @@ function HistoryNotice({ children }: { readonly children: ReactNode }) {
 
 export function OrchestratorHistory({
   spaceId,
+  initialConversation,
   onReturnToLive,
 }: {
   readonly spaceId: SpaceId | null;
+  readonly initialConversation: PreviousConversation | null;
   readonly onReturnToLive: () => void;
 }) {
   const { activeHostEnvironmentId, state, status, retryConnection } = useEcho();
@@ -75,6 +80,7 @@ export function OrchestratorHistory({
       spaceId={spaceId}
       masterId={activeHostEnvironmentId}
       liveThreadId={liveThreadId}
+      initialConversation={initialConversation}
       onReturnToLive={onReturnToLive}
     />
   );
@@ -84,11 +90,13 @@ function HistoryBrowser({
   spaceId,
   masterId,
   liveThreadId,
+  initialConversation,
   onReturnToLive,
 }: {
   readonly spaceId: SpaceId | null;
   readonly masterId: ScopedThreadRef["environmentId"];
   readonly liveThreadId: ThreadId | null;
+  readonly initialConversation: PreviousConversation | null;
   readonly onReturnToLive: () => void;
 }) {
   const { rpc } = useEcho();
@@ -97,7 +105,9 @@ function HistoryBrowser({
   const [request, setRequest] = useState<{ cursor: string | null } | null>({ cursor: null });
   const [failed, setFailed] = useState(false);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<ThreadId | null>(null);
+  const [selected, setSelected] = useState<ThreadId | null>(initialConversation?.threadId ?? null);
+  const sideChatParentId =
+    selected === initialConversation?.threadId ? initialConversation.sideChatParentId : null;
 
   useEffect(() => {
     if (!request) return;
@@ -145,7 +155,7 @@ function HistoryBrowser({
       });
   return (
     <div data-echo-orchestrator-history="" className="flex min-h-0 flex-1 flex-col">
-      {selectedItem ? (
+      {selected && (selectedItem || selected === initialConversation?.threadId) ? (
         <>
           <div className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5">
             <Button
@@ -158,13 +168,14 @@ function HistoryBrowser({
               History
             </Button>
             <Button size="xs" variant="outline" onClick={onReturnToLive}>
-              Return to live
+              {sideChatParentId ? "Ask in current conversation" : "Return to live"}
             </Button>
           </div>
           <HistoryReader
-            key={selectedItem.threadId}
-            threadRef={scopeThreadRef(masterId, selectedItem.threadId)}
+            key={selected}
+            threadRef={scopeThreadRef(masterId, selected)}
             conversation={selectedItem}
+            sideChatParentId={sideChatParentId}
           />
         </>
       ) : (
@@ -270,21 +281,35 @@ function HistoryBrowser({
 
 // Subscribe directly to the native thread projection. Historical threads need
 // neither a sidebar shell nor the live ChatView's composer, shortcuts or commands.
-function HistoryReader({
+export function HistoryReader({
   threadRef,
   conversation,
+  sideChatParentId,
 }: {
   readonly threadRef: ScopedThreadRef;
-  readonly conversation: OrchestratorHistoryItem;
+  readonly conversation: OrchestratorHistoryItem | undefined;
+  readonly sideChatParentId: ThreadId | null;
 }) {
   const rows = useThreadVisibleTurnItems(threadRef);
   const status = useThreadStatus(threadRef);
   const error = useThreadError(threadRef);
   const history = useThreadHistory(threadRef);
+  const sideChat = useQuietThreadProjection(sideChatParentId ? threadRef : null)?.projection.thread;
   const loadEarlier = useAtomCommand(threadEnvironment.loadEarlierHistory, {
     label: "load earlier thread history",
     reportFailure: false,
   });
+  if (sideChatParentId && !isSideChatOf(sideChat?.lineage, sideChatParentId)) {
+    return (
+      <HistoryNotice>
+        {sideChat || status === "deleted" || error ? (
+          "This side chat is unavailable."
+        ) : (
+          <Spinner size="sm" />
+        )}
+      </HistoryNotice>
+    );
+  }
   const load = (target: { gapSeamItemId?: string; runId?: RunId }) => {
     void loadEarlier({
       environmentId: threadRef.environmentId,
@@ -292,8 +317,8 @@ function HistoryReader({
     });
   };
 
-  const messages = rows.flatMap(({ item, sourceItemId }) => {
-    const message = renderMessage(item);
+  const messages = rows.flatMap(({ item, sourceItemId, sourceThreadId }) => {
+    const message = renderMessage(item, sourceThreadId);
     const gap = history.gaps?.find((entry) => entry.seamItemId === sourceItemId);
     const runId = item.deferredWork?.deferredTurn && item.runId;
     if (!message && !gap && !runId) return [];
@@ -329,7 +354,11 @@ function HistoryReader({
   return (
     <div data-echo-history-reader="" className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4 py-2 text-2xs text-muted-foreground">
-        <time dateTime={conversation.createdAt}>{conversationDate(conversation)}</time>
+        {conversation ? (
+          <time dateTime={conversation.createdAt}>{conversationDate(conversation)}</time>
+        ) : (
+          <span>{sideChatParentId ? "Previous side chat" : "Previous conversation"}</span>
+        )}
         <span>Read-only</span>
       </div>
       <ScrollArea scrollFade focusRing={false} className="min-h-0 flex-1">
@@ -376,7 +405,10 @@ function HistoryReader({
   );
 }
 
-function renderMessage(item: ReturnType<typeof useThreadVisibleTurnItems>[number]["item"]) {
+function renderMessage(
+  item: ReturnType<typeof useThreadVisibleTurnItems>[number]["item"],
+  threadId: ThreadId,
+) {
   if (
     item.type === "user_message" &&
     (item.createdBy !== "user" || item.scheduledTaskId || item.workflowScript)
@@ -395,7 +427,7 @@ function renderMessage(item: ReturnType<typeof useThreadVisibleTurnItems>[number
     item.type === "proposed_plan"
       ? item.markdown
       : item.type === "user_message"
-        ? (orchestratorHistoryUserText(item.text) ?? "")
+        ? (orchestratorHistoryUserText(clarificationQuestion(threadId, item)) ?? "")
         : item.text;
   if (!text.trim() && !attachments.length) return null;
   return (

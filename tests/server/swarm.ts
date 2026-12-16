@@ -49,26 +49,39 @@ type Session = {
 };
 // A wake packet can quote a worker's entire prompt. Attribute turns to
 // actual thread ownership, never to words appearing in a message.
-function verifyTurns(db: DatabaseSync, turns: Turn[], role: Role, count: number) {
+function verifyTurns(
+  db: DatabaseSync,
+  turns: Turn[],
+  role: Role,
+  count: number,
+  inheritReviewsIn?: string,
+) {
   const sources = {
     worker: "SELECT thread_id id FROM managed_thread WHERE purpose='work'",
-    review: "SELECT thread_id id FROM managed_thread WHERE purpose='review'",
+    review: "SELECT thread_id id, space_id FROM managed_thread WHERE purpose='review'",
     action: "SELECT side_chat_thread_id id FROM action WHERE side_chat_thread_id IS NOT NULL",
     orchestrator:
       "SELECT orchestrator_thread_id id FROM space WHERE orchestrator_thread_id IS NOT NULL",
   };
-  const threads = new Set(
+  const threads = new Map(
     db
       .prepare(sources[role])
       .all()
-      .map((row) => row.id),
+      .map((row) => [row.id, row.space_id]),
   );
   assert.equal(threads.size, count, `Expected ${count} ${role} threads`);
   const matches = turns.filter((t) => threads.has(t.threadId));
   assert.equal(matches.length, count, `Expected ${count} ${role} turns`);
   assert.equal(new Set(matches.map((t) => t.threadId)).size, count);
-  for (const { selection } of matches)
-    assert.deepEqual(selection, modelFor(role), `Wrong account, model or traits in ${role} turn`);
+  for (const { selection, threadId } of matches) {
+    const expected =
+      inheritReviewsIn && threads.get(threadId) === inheritReviewsIn ? "orchestrator" : role;
+    assert.deepEqual(
+      selection,
+      modelFor(expected),
+      `Wrong account, model or traits in ${role} turn`,
+    );
+  }
 }
 type Decision = { spaceId: string; actionId: string };
 type Receipt = { outcome: string; effectId: string };
@@ -155,7 +168,7 @@ async function createSpace({ fixture, client: { mut, rpc } }: Session, index: nu
         options: modelFor("orchestrator").options,
       },
       workerModelSelection: modelFor("worker"),
-      reviewModelSelection: modelFor("review"),
+      ...(index === 0 ? {} : { reviewModelSelection: modelFor("review") }),
       actionModelSelection: modelFor("action"),
     },
   });
@@ -272,7 +285,7 @@ async function exercise(session: Session) {
     "Duplicate clarification",
   );
   verifyTurns(db, session.turns, "worker", total);
-  verifyTurns(db, session.turns, "review", total);
+  verifyTurns(db, session.turns, "review", total, teams[0]!.spaceId);
   verifyTurns(db, session.turns, "action", spaces);
   return { workers, decisions, pauseId: paused.pauseId };
 }

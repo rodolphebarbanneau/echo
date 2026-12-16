@@ -522,7 +522,7 @@ export class OrchestrationEngine {
       ? requireSpace(this.store, spaceId).orchestratorThreadId
       : this.orchestratorThreads.getRootThreadId();
     if (threadId) await this.host.setMasterOrchestratorModelSelection?.({ threadId, ...profile });
-    else if (profile.provider) await this.host.validateOrchestratorProfile?.(profile);
+    else if (profile.provider) await this.host.resolveOrchestratorProfile?.(profile);
     return profile;
   }
 
@@ -738,7 +738,8 @@ export class OrchestrationEngine {
         this.assistanceTimer = null;
         this.scheduleAssistanceExpiry(this.store.actions.expireAssistance());
       },
-      Math.max(0, deadline - epochMillis()),
+      // A host can suspend its timers while real time continues to elapse.
+      Math.max(0, Math.min(30_000, deadline - epochMillis())),
     );
     this.assistanceTimer.unref?.();
   }
@@ -957,6 +958,22 @@ export class OrchestrationEngine {
                 throw new EchoRpcError({
                   code: "conflict",
                   reason: "Assistance is no longer available.",
+                });
+              if (
+                method === ECHO_RPC_METHODS.actionsAttachSideChat &&
+                (!current.sideChatThreadId ||
+                  current.sideChatThreadId !== saved.sideChatThreadId ||
+                  (payload.sideChatThreadId !== undefined &&
+                    payload.sideChatThreadId !== current.sideChatThreadId) ||
+                  !current.spaceId ||
+                  current.spaceId !== saved.spaceId ||
+                  this.store.getSpace(current.spaceId)?.status !== "active" ||
+                  this.store.actions.findActionBySideChat(current.sideChatThreadId)?.id !==
+                    current.id)
+              )
+                throw new EchoRpcError({
+                  code: "conflict",
+                  reason: "This conversation is no longer linked to this assistance request.",
                 });
               return { ...saved, ...current };
             }

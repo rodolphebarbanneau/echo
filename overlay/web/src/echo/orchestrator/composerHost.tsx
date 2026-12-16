@@ -11,6 +11,7 @@ export interface ComposerControls {
 
 /** Embedded composer slots. Outside a provider, ChatView retains native behavior. */
 interface Host {
+  readonly sideChatParentTitle?: string;
   readonly register?: (controls: ComposerControls) => void;
   readonly setModel?: (model: ModelSelection) => Promise<unknown>;
   readonly details?: OrchestratorDetailsSlot | undefined;

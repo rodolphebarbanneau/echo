@@ -567,8 +567,12 @@ export async function verifyWidgetPlacementAndReset({ page, baseUrl }: E2eSessio
   );
   await page.eval(`document.querySelector('[data-widget-appearance-reset]').click()`);
   assert(
-    await page.waitFor(`document.querySelector('[data-widget-appearance-save]:enabled')`),
-    "Cannot save widget appearance reset",
+    // Save is already enabled before React commits the reset. Wait for the
+    // cleared draft so the next click cannot save the old customization.
+    await page.waitFor(`document.querySelector('[data-widget-appearance-reset]:disabled') &&
+      document.querySelector('[data-widget-appearance-title]')?.value === '' &&
+      document.querySelector('[data-widget-appearance-save]:enabled')`),
+    "The appearance reset did not clear the widget name before saving",
   );
   await page.eval(`document.querySelector('[data-widget-appearance-save]').click()`);
   const resetVisible = await page.waitFor(`!document.querySelector('[data-widget-appearance]') &&

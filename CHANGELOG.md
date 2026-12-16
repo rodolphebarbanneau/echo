@@ -4,6 +4,22 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.15] - 2026-12-16
+
+### Desktop windows and system tray
+
+- On Windows and Linux, use the tray icon to reopen Echo, manage workspaces, open Settings or quit. **Keep running** leaves hosted workspaces available when you close the window. Choose **Remember my choice** or change it later under **Settings → General → When closing Echo**. [Managing workspaces](docs/workspaces.mdx)
+- The close prompt and manual update dialogs now follow Echo’s theme. If the tray is unavailable, **Keep running** minimizes the window so you can still reach it.
+
+### Actions and side chats
+
+- **Ask in side chat** opens the discussion beside the Space’s Orchestrator. Use **Back to Action** to return with your attached note. Direct links and history keep the conversation in its Space, and the transcript shows your question without the internal instructions. [Answering Actions](docs/actions.mdx)
+- Supervised assistance requests now recheck their 15-minute deadline after sleep or an interrupted connection and when you submit a decision. An expired request stays in history and requires a fresh approval.
+
+### Review models
+
+- New reviews inherit the Space’s Orchestrator model and options by default. Existing threads and explicit Review model choices stay unchanged. If that model is unavailable on the worker’s machine, choose an available one under **Settings → Spaces → Review model**. [Choosing models](docs/providers.mdx)
+
 ## [0.1.0-alpha.14] - 2026-12-16
 
 ### Supervised assistance

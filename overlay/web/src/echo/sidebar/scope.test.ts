@@ -6,6 +6,11 @@ import {
   reconcileDrafts,
 } from "./draftAssignment";
 import { indexSpaces } from "./scope";
+import {
+  orchestratorThreadDestination,
+  orchestratorThreadEntry,
+  previousConversation,
+} from "../routes/orchestratorThread";
 import { survivingAnchor } from "./queueAnchor";
 import {
   emptyEchoState,
@@ -220,6 +225,7 @@ describe("Space scope", () => {
       };
 
       const state = makeState({
+        hydrated: true,
         rootOrchestratorThreadId: rootOrch,
         spaces: new Map([
           [SPACE_A, makeSpace({ id: SPACE_A, name: "Alpha", orchestratorThreadId: projOrch })],
@@ -234,7 +240,87 @@ describe("Space scope", () => {
       expect(ids.has(wakeOrch)).toBe(true);
       expect(ids.has(widgetBuilder)).toBe(true);
       expect(ids.has("thr_work" as ThreadId)).toBe(false);
+      const history = orchestratorThreadEntry(state, ENV_MASTER, {
+        environmentId: ENV_MASTER,
+        threadId: wakeOrch,
+      });
+      expect(history).toEqual({ environmentId: ENV_MASTER, threadId: wakeOrch, spaceId: null });
+      const child = "old-chat" as ThreadId;
+      expect(previousConversation(state, ENV_MASTER, history)).toEqual({
+        threadId: wakeOrch,
+        sideChatParentId: null,
+      });
+      expect(previousConversation(state, ENV_MASTER, { ...history!, sideChatId: child })).toEqual({
+        threadId: child,
+        sideChatParentId: wakeOrch,
+      });
+      expect(
+        previousConversation(state, ENV_MASTER, {
+          ...history!,
+          threadId: rootOrch,
+          sideChatId: child,
+        }),
+      ).toBeNull();
+      expect(
+        orchestratorThreadEntry(state, ENV_MASTER, {
+          environmentId: ENV_MASTER,
+          threadId: widgetBuilder,
+        }),
+      ).toBeNull();
     });
+  });
+
+  it("routes live conversations and their own side chats to the canonical Root or Space", () => {
+    const root = "root-orchestrator" as ThreadId;
+    const space = "space-orchestrator" as ThreadId;
+    const child = "side-chat" as ThreadId;
+    const state = makeState({
+      hydrated: true,
+      rootOrchestratorThreadId: root,
+      spaces: new Map([[SPACE_A, makeSpace({ id: SPACE_A, orchestratorThreadId: space })]]),
+    });
+    for (const [threadId, spaceId, route] of [
+      [root, null, { to: "/echo/orchestrator" }],
+      [space, SPACE_A, { to: "/echo/spaces/$spaceId/orchestrator", params: { spaceId: SPACE_A } }],
+    ] as const) {
+      const ref = { environmentId: ENV_MASTER, threadId };
+      const parent = orchestratorThreadEntry(state, ENV_MASTER, ref);
+      expect(parent).toEqual({ ...ref, spaceId });
+      const side = orchestratorThreadEntry(
+        state,
+        ENV_MASTER,
+        { environmentId: ENV_MASTER, threadId: child },
+        { sideChat: true, parentThreadId: threadId },
+      );
+      expect(orchestratorThreadDestination(side!)).toEqual({
+        ...route,
+        state: { echoOrchestrator: { ...ref, spaceId, sideChatId: child } },
+      });
+      expect(orchestratorThreadEntry(state, ENV_WORKER, ref)).toBeNull();
+      expect(orchestratorThreadEntry({ ...state, hydrated: false }, ENV_MASTER, ref)).toBeNull();
+      expect(
+        orchestratorThreadEntry(
+          state,
+          ENV_MASTER,
+          { ...ref, threadId: child },
+          {
+            sideChat: false,
+            parentThreadId: threadId,
+          },
+        ),
+      ).toBeNull();
+    }
+    expect(
+      orchestratorThreadEntry(
+        state,
+        ENV_MASTER,
+        {
+          environmentId: ENV_MASTER,
+          threadId: child,
+        },
+        { sideChat: true, parentThreadId: "native" as ThreadId },
+      ),
+    ).toBeNull();
   });
 
   describe("resolveEffectiveSpaceId", () => {

@@ -1,10 +1,11 @@
 import {
   assistanceExpiresAt,
   type Action,
+  type EffectId,
   type ManagedThread,
   type ScopedThreadRef,
 } from "@echo/contracts";
-import { managedThreadKey } from "@echo/client/sync";
+import { managedThreadKey, type EchoClientState } from "@echo/client/sync";
 import { AuthPreviewOperateScope } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { MonitorIcon } from "lucide-react";
@@ -34,10 +35,39 @@ import {
 export function AssistanceSession({ action }: { action: Action }) {
   const { state } = useEcho();
   const worker = assistanceWorker(action, state.managedThreads.values());
-  return worker ? <WorkerBrowser worker={worker} /> : <AssistanceNotice action={action} />;
+  if (worker) return <WorkerBrowser worker={worker} />;
+  return <AssistanceNotice action={action} state={state} />;
 }
 
-export function AssistanceNotice({ action }: { action: Action }) {
+function deliveryIssue(action: Action, state: Pick<EchoClientState, "effects" | "actions">) {
+  if (action.deliveryId && approvedAssistance(action)) {
+    const delivery = state.effects.get(action.deliveryId as EffectId);
+    // A restart can leave the launch planned but marked for attention.
+    // Only the engine's exact failure receipt is relevant to this approval.
+    for (const notice of state.actions.values()) {
+      if (
+        notice.kind === "failed" &&
+        notice.source === "engine" &&
+        notice.spaceId === action.spaceId &&
+        notice.sourceRef === action.id &&
+        notice.dedupeKey === "delivery:" + action.deliveryId
+      ) {
+        return notice.summary;
+      }
+    }
+    if (delivery?.actionId === action.id && delivery.status === "failed")
+      return "Echo couldn’t confirm the browser started. Check the worker before requesting fresh approval.";
+  }
+  return null;
+}
+
+export function AssistanceNotice({
+  action,
+  state,
+}: {
+  action: Action;
+  state: Pick<EchoClientState, "effects" | "actions">;
+}) {
   const expires = assistanceExpiresAt(action);
   if (expires === null) return null;
   if (action.status === "expired" || !Number.isFinite(expires))
@@ -57,6 +87,13 @@ export function AssistanceNotice({ action }: { action: Action }) {
       </p>
     );
   if (!approvedAssistance(action)) return null;
+  const failure = deliveryIssue(action, state);
+  if (failure)
+    return (
+      <p role="status" className="my-2 text-sm text-warning-foreground">
+        {failure}
+      </p>
+    );
   return (
     <p className="my-2 text-sm text-muted-foreground">
       No shared browser is linked yet. The link appears here when the helper starts.

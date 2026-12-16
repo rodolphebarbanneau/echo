@@ -11,6 +11,7 @@ import { msg } from "gt-i18n";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
+import { requestWindowPrompt } from "../echo/EchoWindowPrompts.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as DesktopCustomFrontend from "../app/DesktopCustomFrontend.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
@@ -82,21 +83,51 @@ const trackLabel = (channel: DesktopUpdateChannel) =>
     ? m(msg({ context: "release track" })`Nightly`)
     : m(msg({ context: "release track" })`Stable`);
 
+// Use the app's normal alert surface. A menu can also be used before a renderer
+// is ready, or from the Dock with no open window.
+const showUpdateMessage = Effect.fn("desktop.menu.showUpdateMessage")(function* (
+  options: Electron.MessageBoxOptions,
+) {
+  const windows = yield* ElectronWindow.ElectronWindow;
+  const main = yield* windows.main;
+  const owner = Option.getOrUndefined(main);
+  if (owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized()) {
+    const buttons = options.buttons ?? ["OK"];
+    const result = yield* Effect.promise((signal) =>
+      requestWindowPrompt(
+        owner,
+        {
+          title: options.title ?? options.message,
+          description: [options.title ? options.message : "", options.detail]
+            .filter(Boolean)
+            .join(" "),
+          buttons,
+          cancelId: options.cancelId ?? buttons.length - 1,
+          closeWindow: false,
+        },
+        signal,
+      ),
+    );
+    if (result !== null) return { response: result };
+  }
+  const dialog = yield* ElectronDialog.ElectronDialog;
+  return yield* dialog.showMessageBox(options);
+});
+
 const checkForUpdatesFromMenu = Effect.gen(function* () {
   const updates = yield* DesktopUpdates.DesktopUpdates;
-  const electronDialog = yield* ElectronDialog.ElectronDialog;
   const result = yield* updates.check("menu");
   const updateState = result.state;
 
   if (updateState.status === "up-to-date") {
-    yield* electronDialog.showMessageBox({
+    yield* showUpdateMessage({
       type: "info",
       title: m(msg("You're up to date!")),
       message: `Echo ${updateState.currentVersion} is currently the newest version available.`,
       buttons: [m(msg("OK"))],
     });
   } else if (updateState.status === "available") {
-    const { response } = yield* electronDialog.showMessageBox({
+    const { response } = yield* showUpdateMessage({
       type: "info",
       title: m(msg("Update available")),
       message:
@@ -110,7 +141,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
     });
     if (response === 0) yield* updates.download;
   } else if (updateState.status === "downloading") {
-    yield* electronDialog.showMessageBox({
+    yield* showUpdateMessage({
       type: "info",
       title: m(msg("Update downloading")),
       message:
@@ -121,7 +152,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
     });
   } else if (updateState.status === "downloaded") {
     const version = updateState.downloadedVersion ?? updateState.availableVersion;
-    const { response } = yield* electronDialog.showMessageBox({
+    const { response } = yield* showUpdateMessage({
       type: "info",
       title: m(msg("Update ready")),
       message:
@@ -135,7 +166,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
     });
     if (response === 0) yield* updates.install;
   } else if (updateState.status === "error") {
-    yield* electronDialog.showMessageBox({
+    yield* showUpdateMessage({
       type: "warning",
       title: m(msg("Update check failed")),
       message: m(msg("Could not check for updates.")),
@@ -152,13 +183,12 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
 
 const handleCheckForUpdatesMenuClick = Effect.gen(function* () {
   const updates = yield* DesktopUpdates.DesktopUpdates;
-  const electronDialog = yield* ElectronDialog.ElectronDialog;
   const disabledReason = yield* updates.disabledReason;
   if (Option.isSome(disabledReason)) {
     yield* logUpdaterInfo("manual update check requested, but updates are disabled", {
       disabledReason: disabledReason.value,
     });
-    yield* electronDialog.showMessageBox({
+    yield* showUpdateMessage({
       type: "info",
       title: m(msg("Updates unavailable")),
       message: m(msg("Automatic updates are not available right now.")),

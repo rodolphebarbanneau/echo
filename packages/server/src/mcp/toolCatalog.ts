@@ -654,7 +654,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, McpJsonSchema> = {
       model: {
         type: "string",
         description:
-          "Exact model slug. Omit both fields to inherit the Space worker model or target Project and environment settings.",
+          "Exact model slug. Omit both fields to use the Space’s Review model (defaults to the Orchestrator) for reviews, or the Worker model (defaults to Project and environment settings) for other workers.",
       },
       prompt: { type: "string" },
       title: { type: "string" },

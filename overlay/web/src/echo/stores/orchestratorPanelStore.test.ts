@@ -157,4 +157,24 @@ describe("orchestratorPanelStore", () => {
     expect(panels().space?.open).toBe(false);
     expect(useOrchestratorPanelStore.getState().draftPrompt).toBe("Keep this draft");
   });
+
+  it("opens each requested side chat in the owning scope without replacing Action tabs", () => {
+    const store = useOrchestratorPanelStore.getState();
+    store.openScopeActionDetail("space", "request" as ActionId);
+    store.openScopeSideChat("root", "root-chat" as ThreadId);
+    store.openScopeSideChat("space", "first" as ThreadId);
+    store.closeScopePanel("space");
+    store.openScopeSideChat("space", "second" as ThreadId);
+    const panels = useOrchestratorPanelStore.getState().panelsByScope;
+    expect(panels.space?.surfaces.map((surface) => surface.id)).toEqual([
+      "action:request",
+      "side-chat",
+    ]);
+    expect(panels.space).toMatchObject({
+      open: true,
+      activeSurfaceId: "side-chat",
+      sideChatId: "second",
+    });
+    expect(panels.root?.sideChatId).toBe("root-chat");
+  });
 });

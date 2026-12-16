@@ -307,45 +307,74 @@ async function exerciseWorkspaces() {
   await checkDraft(page, "/echo/orbit", firstDraft);
   await restoreWorkspace(page, second, "/echo", secondDraft);
   await restoreWorkspace(page, first, "/echo/orbit", firstDraft);
-  // Exercise native window events without showing a system dialog or modifying
-  // login settings. A regular quit must still close the disposable profile.
+  // Exercise the real Electron close event, preload and themed dialog. The test
+  // window is already hidden, so observe hides without stealing desktop focus.
   if (process.platform !== "darwin") {
-    const closeCheck = await app!.evaluate(async ({ BrowserWindow, dialog }) => {
-      const main = BrowserWindow.getAllWindows().find((win) =>
-        win.webContents.getURL().includes("/echo/orbit"),
-      );
-      if (!main) throw new Error("Missing Orbit window");
-      const original = dialog.showMessageBox;
-      const prompts: string[] = [];
-      dialog.showMessageBox = async (...args: unknown[]) => {
-        const options = args.at(-1);
-        if (
-          options &&
-          typeof options === "object" &&
-          "message" in options &&
-          typeof options.message === "string"
-        )
-          prompts.push(options.message);
-        return { response: 2, checkboxChecked: false };
+    const main = await app!.browserWindow(page);
+    const probe = await main.evaluateHandle((win) => {
+      const hide = win.hide,
+        minimize = win.minimize;
+      let backgrounds = 0;
+      win.hide = () => {
+        backgrounds++;
+        hide.call(win);
       };
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error("Missing native close event")), 5_000);
-          main.once("close", () => {
-            clearTimeout(timeout);
-            resolve();
-          });
-          main.close();
-        });
-        return { prompts, closed: main.isDestroyed() };
-      } finally {
-        dialog.showMessageBox = original;
-      }
+      win.minimize = () => {
+        backgrounds++;
+        minimize.call(win);
+      };
+      return {
+        close: () => win.close(),
+        getCount: () => backgrounds,
+        restore: () => {
+          win.hide = hide;
+          win.minimize = minimize;
+        },
+      };
     });
-    assert.deepEqual(closeCheck, {
-      prompts: ["Keep Echo running in the background?"],
-      closed: false,
-    });
+    try {
+      const prompt = page.getByRole("alertdialog", {
+        name: "Keep Echo running in the background?",
+      });
+      await probe.evaluate((p) => p.close());
+      await prompt.waitFor();
+      await prompt.getByRole("button", { name: "Cancel" }).waitFor();
+      const checkbox = prompt.getByRole("checkbox", { name: "Remember my choice" });
+      const inset = await checkbox.evaluate((element) => {
+        const dialog = element.closest('[role="alertdialog"]');
+        return dialog
+          ? element.getBoundingClientRect().left - dialog.getBoundingClientRect().left
+          : 0;
+      });
+      assert(inset >= 16, "The preference must align with the message in the close dialog");
+      await page.keyboard.press("Escape");
+      await prompt.waitFor({ state: "detached" });
+      assert.equal(await probe.evaluate((p) => p.getCount()), 0);
+      assert.equal(
+        await page.evaluate(() => window.desktopBridge!.echoWindow!.getCloseBehavior!()),
+        "ask",
+      );
+      await probe.evaluate((p) => p.close());
+      await prompt.getByRole("checkbox", { name: "Remember my choice" }).click();
+      await prompt.getByRole("button", { name: "Keep running" }).click();
+      await prompt.waitFor({ state: "detached" });
+      assert.equal(
+        await page.evaluate(() => window.desktopBridge!.echoWindow!.getCloseBehavior!()),
+        "background",
+      );
+      assert.equal(await probe.evaluate((p) => p.getCount()), 1);
+      await probe.evaluate((p) => p.close());
+      await probe.evaluate(async (p) => {
+        const until = Date.now() + 5000;
+        while (p.getCount() < 2 && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+        if (p.getCount() !== 2)
+          throw new Error("Saved close behavior did not move Echo to the background");
+      });
+      assert.equal(await prompt.count(), 0);
+    } finally {
+      await probe.evaluate((p) => p.restore());
+      await probe.dispose();
+    }
     await expectDistinctServers();
   }
   if (process.platform === "win32") await checkWindowsBadge(app!, page);
@@ -356,6 +385,22 @@ async function exerciseWorkspaces() {
   await expectRoute(page, "/echo/orbit");
   await expectDistinctServers();
 
+  if (process.platform !== "darwin") {
+    assert.equal(
+      await page.evaluate(() => window.desktopBridge!.echoWindow!.getCloseBehavior!()),
+      "background",
+    );
+    const main = await app!.browserWindow(page);
+    await main.evaluate((win) => win.webContents.send("echo:window-event", { kind: "settings" }));
+    const preference = page.getByRole("combobox", { name: "When closing Echo" });
+    await preference.waitFor();
+    await page.getByRole("button", { name: "Reset window close behavior to default" }).click();
+    await page.waitForFunction(
+      async () => (await window.desktopBridge!.echoWindow!.getCloseBehavior!()) === "ask",
+    );
+    await page.keyboard.press("Escape");
+    await expectRoute(page, "/echo/orbit");
+  }
   type Command = Parameters<NonNullable<DesktopBridge["manageEchoHost"]>>[0];
   const manage = (action: Command) =>
     page.evaluate((command) => window.desktopBridge!.manageEchoHost!(command), {
@@ -419,9 +464,22 @@ async function exerciseWorkspaces() {
         .some((host) => host.id === "echo:" + id && host.httpBaseUrl && host.bootstrapToken),
     first.id,
   );
+  if (process.platform !== "darwin") {
+    const main = await app!.browserWindow(page);
+    await main.evaluate((win) => win.webContents.send("echo:window-event", { kind: "settings" }));
+    await page.getByRole("combobox", { name: "When closing Echo" }).click();
+    await page.getByRole("option", { name: "Quit Echo", exact: true }).click();
+    await page.waitForFunction(
+      async () => (await window.desktopBridge!.echoWindow!.getCloseBehavior!()) === "quit",
+    );
+    const ended = app!.waitForEvent("close", { timeout: 20_000 });
+    await main.evaluate((win) => win.close());
+    await ended;
+    app = undefined;
+  }
   assert.deepEqual(errors, []);
   console.log(
-    "Desktop onboarding, host isolation, draft and navigation restoration, restart and recovery passed.",
+    "Desktop onboarding, host isolation, draft and navigation restoration, close preferences, restart and recovery passed.",
   );
 }
 

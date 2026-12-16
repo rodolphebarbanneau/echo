@@ -9,6 +9,7 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 import { expect, it } from "vite-plus/test";
+import { emptyEchoState } from "@echo/client/sync";
 import { render } from "../../../test/render";
 import {
   AssistanceNotice,
@@ -17,6 +18,9 @@ import {
   SharedBrowserView,
 } from "./AssistanceSession";
 import { assistanceWorker, type PreviewState } from "./sharedBrowser";
+
+const actions = new Map<ActionId, Action>();
+const state = { ...emptyEchoState(), actions };
 
 const environmentId = "remote" as EnvironmentId;
 const threadId = "helper-thread" as ThreadId;
@@ -215,7 +219,30 @@ it.each(["denied permission", "missing viewer"])(
 it("keeps an expired request out of the helper session", async () => {
   const expired: Action = { ...action, status: "expired", resolution: null };
   expect(assistanceWorker(expired, [helper])).toBeNull();
-  await using screen = await render(<AssistanceNotice action={expired} />);
+  await using screen = await render(<AssistanceNotice state={state} action={expired} />);
   await expect.element(screen.getByText(/approval expired/)).toBeVisible();
   await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
+});
+
+it("identifies the exact failed approval even if the worker has no receipt yet", async () => {
+  const approved = { ...action, deliveryId: "delivery-1" };
+  const notice: Action = {
+    ...action,
+    id: "notice" as ActionId,
+    sourceRef: approved.id,
+    dedupeKey: "delivery:delivery-1",
+    kind: "failed",
+    status: "open",
+    effect: null,
+    summary: "The approval expired before the browser started.",
+  };
+  actions.set(notice.id, notice);
+  await using screen = await render(
+    <AssistanceNotice state={state} action={{ ...approved, deliveryId: "another" }} />,
+  );
+  await expect.element(screen.getByText(/link appears here/)).toBeVisible();
+  await screen.rerender(<AssistanceNotice state={state} action={approved} />);
+  await expect.element(screen.getByText(/expired before/)).toBeVisible();
+  await expect.element(screen.getByText(/link appears here/)).not.toBeInTheDocument();
+  actions.clear();
 });

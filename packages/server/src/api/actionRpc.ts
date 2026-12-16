@@ -1,4 +1,5 @@
-import { applyProposal } from "../engine/ActionProposals.ts";
+import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
+import { clarificationContext } from "../engine/prompts.ts";
 import { isUserDenial } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
 import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
@@ -39,6 +40,7 @@ import { canonicalJson, sha256Hex, newId } from "../recordIdentity.ts";
 import {
   requireGoal,
   requireCheck,
+  requireActiveSpace,
   requireRpcString,
   type RpcHandlers,
   type RpcRequest,
@@ -117,36 +119,91 @@ export function createActionHandlers({
   metrics,
   executor,
 }: ActionServices) {
-  function requireAction(actionId: ActionId): Action {
+  function readAction(actionId: ActionId): Action {
     const action = store.actions.getAction(actionId);
     if (!action) {
       throw new EchoRpcError({ code: "not_found", reason: `Action not found: ${actionId}` });
     }
-    if (
-      action.status === "expired" &&
-      action.effect?.kind === "launch_thread" &&
-      action.effect.supervisedAssistance
-    )
-      throw new EchoRpcError({
-        code: "conflict",
-        reason: "Assistance expired. Request a fresh supervised session.",
-      });
     return action;
+  }
+
+  function expiredAssistance() {
+    return new EchoRpcError({
+      code: "conflict",
+      reason: "Assistance expired. Request a fresh supervised session.",
+    });
+  }
+
+  function requireAction(actionId: ActionId): Action {
+    const action = readAction(actionId);
+    if (action.status === "expired" && assistanceExpiresAt(action) !== null)
+      throw expiredAssistance();
+    return action;
+  }
+
+  function guardActionCommit(action: Action, commit: RpcRequest["commit"]): RpcRequest["commit"] {
+    if (
+      (action.status !== "open" && action.status !== "snoozed") ||
+      assistanceExpiresAt(action) === null
+    )
+      return commit;
+    return (write) => {
+      try {
+        return commit(() => {
+          const result = write();
+          // Consent must still be valid after reserving any delivery or handoff.
+          if (assistanceProposalExpired(action)) throw expiredAssistance();
+          return result;
+        });
+      } catch (error) {
+        // A read inside the failed transaction can itself expire the Action.
+        // Reconcile after rollback so that the expiry and its delta survive.
+        store.actions.getAction(action.id);
+        throw error;
+      }
+    };
+  }
+
+  function checkSideChatId(payload: RpcRequest["payload"], threadId: string) {
+    if (payload.sideChatThreadId !== undefined && payload.sideChatThreadId !== threadId)
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: "This conversation does not belong to this Action.",
+      });
   }
 
   // Only one turn can start in a native side chat at a time. A retry from the
   // UI may have a new mutation ID even while the original answer is on its way.
   const pendingQuestions = new Map<ActionId, { question: string; result: Promise<unknown> }>();
   async function clarifyAction(request: RpcRequest) {
-    const action = requireAction(requireRpcString(request.payload, "actionId") as ActionId);
-    if (isManualSetupAction(action) || action.steps.some((step) => step.kind === "secret")) {
+    const action = readAction(requireRpcString(request.payload, "actionId") as ActionId);
+    if (action.status === "expired" && assistanceExpiresAt(action) !== null) {
+      // History is a lookup only. Never ensure a parent, replace a fork, change
+      // its model or send a question on the strength of expired consent.
+      const threadId = action.sideChatThreadId;
+      if (
+        request.method !== ECHO_RPC_METHODS.actionsAttachSideChat ||
+        !threadId ||
+        !action.spaceId ||
+        isManualSetupAction(action) ||
+        action.steps.some((step) => step.kind === "secret") ||
+        store.actions.findActionBySideChat(threadId)?.id !== action.id
+      )
+        throw expiredAssistance();
+      checkSideChatId(request.payload, threadId);
+      const parentThreadId = requireActiveSpace(store, action.spaceId).orchestratorThreadId;
+      if (!parentThreadId) throw expiredAssistance();
+      return { ...action, parentThreadId, sideChatEnvironmentId: host.masterEnvironmentId };
+    }
+    const context = clarificationContext(action);
+    if (context === null) {
       throw new EchoRpcError({
         code: "invalid_input",
         reason: "Handle private setup directly on the worker.",
       });
     }
     if (request.method === ECHO_RPC_METHODS.actionsAttachSideChat)
-      return runClarification(request, action);
+      return runClarification(request, action, context);
     const question = requireRpcString(request.payload, "question");
     const current = pendingQuestions.get(action.id);
     if (current) {
@@ -156,7 +213,7 @@ export function createActionHandlers({
         reason: "A question is already in progress. Check the side chat before asking again.",
       });
     }
-    const result = runClarification(request, action, question);
+    const result = runClarification(request, action, context, question);
     pendingQuestions.set(action.id, { question, result });
     try {
       return await result;
@@ -165,27 +222,10 @@ export function createActionHandlers({
     }
   }
 
-  function clarificationContext(action: Action) {
-    return [
-      action.ask,
-      `Action ID for echo_read_action: ${action.id}`,
-      action.summary,
-      action.recommendation?.rationale,
-      ...action.steps.flatMap((step) => [
-        step.question,
-        ...(step.choices ?? []).map((choice) =>
-          [choice.label, choice.hint].filter(Boolean).join(" · "),
-        ),
-      ]),
-      ...action.options.map((option) => [option.label, option.hint].filter(Boolean).join(" · ")),
-    ]
-      .filter(Boolean)
-      .join("\n");
-  }
-
   async function runClarification(
-    { commit, actor, payload }: RpcRequest,
+    { commit: save, actor, payload }: RpcRequest,
     action: Action,
+    context: string,
     question?: string,
   ) {
     if (!host.clarify) {
@@ -194,7 +234,7 @@ export function createActionHandlers({
         reason: "This Master cannot open a read-only clarification.",
       });
     }
-    const context = clarificationContext(action);
+    const commit = guardActionCommit(action, save);
     let linkedThreadId = action.sideChatThreadId ?? null;
     const currentAction = (replyThreadId?: string) => {
       const current = requireAction(action.id);
@@ -204,8 +244,6 @@ export function createActionHandlers({
         current.threadId !== action.threadId ||
         current.sourceRef !== action.sourceRef ||
         current.payloadDigest !== action.payloadDigest ||
-        isManualSetupAction(current) ||
-        current.steps.some((step) => step.kind === "secret") ||
         clarificationContext(current) !== context
       )
         throw new EchoRpcError({
@@ -243,6 +281,7 @@ export function createActionHandlers({
       parentThreadId: parent.threadId,
       actionId: action.id,
       linkedThreadId,
+      beforeFork: beforeDispatch,
       context,
       ...(question === undefined
         ? {}
@@ -251,23 +290,20 @@ export function createActionHandlers({
             onReady: (threadId) => {
               const current = beforeDispatch(threadId);
               linkedThreadId = threadId;
-              if (current.sideChatThreadId !== threadId)
+              if (current.sideChatThreadId !== threadId) {
                 store.actions.updateAction(
                   actor,
                   { ...current, sideChatThreadId: threadId },
                   "action.side_chat_linked",
                 );
+                beforeDispatch(threadId);
+              }
               return store.automationDispatches.begin();
             },
           }),
     });
     if (question === undefined) {
-      if (payload.sideChatThreadId !== undefined && payload.sideChatThreadId !== replyThreadId) {
-        throw new EchoRpcError({
-          code: "invalid_input",
-          reason: "This conversation does not belong to this Action.",
-        });
-      }
+      checkSideChatId(payload, replyThreadId);
       return commit(() => {
         const current = currentAction(replyThreadId);
         const updated =
@@ -664,7 +700,8 @@ export function createActionHandlers({
         action.kind === "failed" &&
         action.sourceRef === action.dedupeKey &&
         action.dedupeKey.startsWith(`wake_delivery:${action.spaceId ?? "root"}:`);
-      const { saved, pending, delivery, resume, afterDeliveryDecision } = store.atomic(() => {
+      const atomic = guardActionCommit(action, (write) => store.atomic(write));
+      const { saved, pending, delivery, resume, afterDeliveryDecision } = atomic(() => {
         const current = requireAction(actionId);
         if (
           current.status !== action.status ||
@@ -1006,7 +1043,8 @@ export function createActionHandlers({
           code: "invalid_input",
           reason: "Choose a reminder before this assistance request expires.",
         });
-      return commit(() =>
+      const save = guardActionCommit(action, commit);
+      return save(() =>
         store.actions.updateAction(
           actor,
           {
@@ -1027,7 +1065,8 @@ export function createActionHandlers({
           reason: `Action "${action.id}" is ${action.status} and cannot be woken.`,
         });
       }
-      return commit(() =>
+      const save = guardActionCommit(action, commit);
+      return save(() =>
         store.actions.updateAction(
           actor,
           { ...action, status: "open", snoozedUntil: null },
@@ -1045,7 +1084,8 @@ export function createActionHandlers({
         });
       }
       let unblocked = false;
-      const dismissed = commit(() => {
+      const save = guardActionCommit(action, commit);
+      const dismissed = save(() => {
         const updated = store.actions.updateAction(
           actor,
           {
