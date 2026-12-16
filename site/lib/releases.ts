@@ -4,7 +4,7 @@ export const repository = "https://github.com/rodolphebarbanneau/echo";
 export const latestRelease = "https://api.github.com/repos/rodolphebarbanneau/echo/releases/latest";
 
 // Keep the fallback tied to a published, complete set, even on an offline build.
-const fallbackTag = "v0.1.0-alpha.14";
+const fallbackTag = "v0.1.0-alpha.15";
 const formats = {
   "mac-arm64-dmg": "arm64.dmg",
   "mac-x64-dmg": "x64.dmg",
