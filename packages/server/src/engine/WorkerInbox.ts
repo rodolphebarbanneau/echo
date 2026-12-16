@@ -16,8 +16,13 @@ import type {
   WakeId,
   WakeRecord,
 } from "@echo/contracts";
-import { EchoRpcError, isReportDecision, workerThreadTitle } from "@echo/contracts";
-import { sha256Hex } from "../recordIdentity.ts";
+import {
+  EchoRpcError,
+  isReportDecision,
+  reportDecisionContext,
+  workerThreadTitle,
+} from "@echo/contracts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -69,6 +74,7 @@ type Report = ReturnType<typeof parseWorkerReport>["report"] & {
 };
 const itemsOf = (row: ResultRow) => JSON.parse(row.items_json) as ReportItem[];
 const reportOf = (row: ResultRow) => JSON.parse(row.report_json) as Report;
+const itemIdentity = (item: ReportItem) => JSON.stringify([item.id, item.kind, item.text]);
 const linkedDecisions = (items: ReportItem[]) =>
   new Set(
     items.flatMap(({ disposition }) =>
@@ -887,23 +893,115 @@ export class WorkerInbox {
       .get(row.id, item.id, row.space_id, row.assignment_revision);
   }
 
+  private dependencyRows(spaceId: SpaceId, actionId: ActionId) {
+    const candidates = this.db
+      .prepare(`SELECT * FROM worker_result WHERE space_id=? AND handled_at IS NULL
+        AND instr(items_json, ?) > 0 ORDER BY received_at DESC, rowid DESC`)
+      .all(spaceId, actionId) as unknown as ResultRow[];
+    return candidates.filter(
+      (row) => linkedDecisions(itemsOf(row)).has(actionId) && this.owns(row),
+    );
+  }
+
+  // Resolving a decision clears its dependencies so work can continue. The
+  // prior revision identifies which pending items belonged to this answer,
+  // including decisions saved by earlier versions. Only the current report
+  // and its current owner can establish whether a stop is still possible.
+  private releasedItems(action: Action) {
+    const released = new Map<string, Map<string, ReportItem>>();
+    if (!action.spaceId || !action.resolvedAt) return released;
+    const snapshots = this.db
+      .prepare(`SELECT h.result_id,h.items_json FROM worker_result r
+        JOIN worker_item_history h ON h.result_id=r.id AND h.revision<r.revision
+          AND h.source_event_id IS r.source_event_id
+        WHERE r.space_id=? AND (r.handled_at IS NULL OR r.handled_at>=?)
+          AND h.at>=? AND instr(h.items_json,?)>0`)
+      .iterate(action.spaceId, action.resolvedAt, action.resolvedAt, action.id);
+    for (const snapshot of snapshots) {
+      const id = String(snapshot.result_id);
+      for (const item of JSON.parse(String(snapshot.items_json)) as ReportItem[]) {
+        const link = item.disposition;
+        if (
+          link?.kind !== "blocked" ||
+          link.reference !== action.id ||
+          link.at > action.resolvedAt ||
+          (item.kind !== "task" && item.kind !== "blocker")
+        )
+          continue;
+        const items = released.get(id) ?? new Map<string, ReportItem>();
+        items.set(itemIdentity(item), item);
+        released.set(id, items);
+      }
+    }
+    return released;
+  }
+
+  // Undo the release in the same transaction that reopens the decision. A
+  // later deferral, operation, recovery or a different decision takes priority.
+  restoreDecisionLinks(previous: Action) {
+    const { spaceId, threadId, environmentId } = previous;
+    if (
+      !spaceId ||
+      previous.resolvedBy !== "user" ||
+      (threadId &&
+        (!environmentId || this.store.resolveThreadSpace(environmentId, threadId) !== spaceId))
+    )
+      return;
+    for (const [resultId, released] of this.releasedItems(previous)) {
+      const row = this.row(spaceId, resultId);
+      if (!row || row.handled_at) continue;
+      let changed = false;
+      const items = itemsOf(row).map((item) => {
+        if (item.disposition) return item;
+        const original = released.get(itemIdentity(item));
+        if (!original) return item;
+        const { disposition, ...before } = original;
+        if (
+          !disposition ||
+          canonicalJson(before) !== canonicalJson(item) ||
+          !this.canStop(row, item)
+        )
+          return item;
+        changed = true;
+        return { ...item, disposition: { ...disposition, at: nowIso() } };
+      });
+      if (changed) this.saveItems(row, items, false);
+    }
+  }
+
   // Filter by ownership and item state before the preview limit. Older tasks
   // can be selected explicitly even after the worker thread was archived.
   activity(spaceId: SpaceId | null, id?: string, action?: Action, includePending = false) {
-    const linked = (item: ReportItem) =>
+    const released = action?.status === "resolved" ? this.releasedItems(action) : undefined;
+    const wasReleased = (row: ResultRow, item: ReportItem) =>
+      released?.get(row.id)?.has(itemIdentity(item));
+    const linked = (row: ResultRow, item: ReportItem) =>
       action !== undefined &&
       ((item.disposition?.kind === "blocked" && item.disposition.reference === action.id) ||
-        item.userDecisions?.some((decision) => decision.actionId === action.id));
+        item.userDecisions?.some((decision) => decision.actionId === action.id) ||
+        (wasReleased(row, item) && this.canStop(row, item, action)));
     const matches = action
       ? (row: ResultRow) => {
-          if (!includePending && !row.items_json.includes(action.id)) return false;
+          if (!includePending && !released?.has(row.id) && !row.items_json.includes(action.id))
+            return false;
           const items = itemsOf(row);
           return includePending
-            ? items.some((item) => !linked(item) && this.canStop(row, item, action))
-            : items.some(linked);
+            ? items.some((item) => !linked(row, item) && this.canStop(row, item, action))
+            : items.some((item) => linked(row, item));
         }
       : undefined;
-    return this.rows(spaceId, id ? 1 : 80, id, matches).map((row) => {
+    // Keep an Action's own links accessible after saving, too. History excludes
+    // them from "other pending items", so truncation would strand older ones.
+    const limit = id ? 1 : action && !includePending ? Infinity : 80;
+    const rows =
+      spaceId &&
+      (action?.status === "open" || action?.status === "snoozed") &&
+      matches &&
+      !id &&
+      !includePending
+        ? this.dependencyRows(spaceId, action.id).filter(matches)
+        : this.rows(spaceId, limit, id, matches);
+    return rows.map((row) => {
       const report = reportOf(row);
       const items = itemsOf(row);
       const source = id && this.ownsSource(row);
@@ -942,8 +1040,15 @@ export class WorkerInbox {
         items:
           id || action
             ? items
-                .map((item) => ({ ...item, canStop: this.canStop(row, item, action) }))
-                .filter((item) => !includePending || (!linked(item) && item.canStop))
+                .map((item) => {
+                  const canStop = this.canStop(row, item, action);
+                  return {
+                    ...item,
+                    canStop,
+                    ...(canStop && wasReleased(row, item) ? { linkedToDecision: true } : {}),
+                  };
+                })
+                .filter((item) => !includePending || (item.canStop && !linked(row, item)))
                 .map((item) => {
                   if (item.disposition?.kind === "delegated") {
                     const receipt = this.db
@@ -985,6 +1090,28 @@ export class WorkerInbox {
         evidence: source ? report.evidence : [],
       };
     });
+  }
+
+  /** Only version selectable follow-ups. A new link can leave the Action and
+   * every previously shown report unchanged. Also cover ownership changes and
+   * operation receipts that can change eligibility without revising a report. */
+  reportDecisionSnapshot(
+    action: Action,
+    results = this.activity(action.spaceId, undefined, action),
+  ) {
+    const links = results.flatMap((row) => {
+      const itemIds = row.items.filter((item) => item.canStop).map((item) => item.id);
+      return itemIds.length
+        ? [{ id: row.id, revision: row.revision, owner: row.assignmentRevision, itemIds }]
+        : [];
+    });
+    const { id, spaceId, status } = action;
+    return {
+      reportVersion: sha256Hex(
+        canonicalJson({ id, spaceId, status, ...reportDecisionContext(action), links }),
+      ),
+      reportItemCount: links.reduce((count, row) => count + row.itemIds.length, 0),
+    };
   }
 
   /** Called inside the user's decision or report-control transaction only.
@@ -1274,15 +1401,20 @@ export class WorkerInbox {
   // with an in-flight wake, which may be the very turn waiting for this answer.
   recheckAction(action: Action) {
     if (!action.spaceId) return false;
-    const candidates = this.db
-      .prepare(`SELECT * FROM worker_result WHERE space_id=? AND handled_at IS NULL
-        AND instr(items_json, ?) > 0`)
-      .all(action.spaceId, action.id) as unknown as ResultRow[];
+    // A worker can already be waiting on the approval when a person takes
+    // over. Its prerequisite still points to that approval, not the new card.
+    const decisions = [action.id];
+    if (
+      action.source === "engine" &&
+      action.sourceRef &&
+      action.dedupeKey === `handoff:${action.sourceRef}`
+    )
+      decisions.push(action.sourceRef as ActionId);
     let changed = false;
-    for (const row of candidates) {
-      if (!linkedDecisions(itemsOf(row)).has(action.id) || !this.owns(row)) continue;
-      if (this.recheckDependencies(row) !== row) changed = true;
-    }
+    for (const decision of decisions)
+      for (const row of this.dependencyRows(action.spaceId, decision)) {
+        if (this.recheckDependencies(row) !== row) changed = true;
+      }
     return changed;
   }
 

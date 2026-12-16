@@ -4,6 +4,18 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.16] - 2026-12-16
+
+### Supervised browsing
+
+- Open the helper’s shared browser directly from the approved Action. Find it again under **Actions → By you** in the same Space. If the picture stalls, **Reconnect** retries the same tab. [#15](https://github.com/rodolphebarbanneau/echo/issues/15)
+- The helper now waits until an interactive viewer displays the picture. Update the machine running the helper and reload any browser windows you left open during the update. [Using supervised assistance](docs/actions.mdx)
+
+### Follow-up decisions
+
+- Choosing an option loads the latest linked tasks and blockers. **Save answer only** leaves them pending. **Save and stop** applies only to the items you check. If the list changes while you decide, Echo asks you to review it again. [#16](https://github.com/rodolphebarbanneau/echo/issues/16)
+- Echo checks your rule before asking which items to stop. If saving fails, selections on unchanged reports stay checked when you retry. [#17](https://github.com/rodolphebarbanneau/echo/issues/17)
+
 ## [0.1.0-alpha.15] - 2026-12-16
 
 ### Desktop windows and system tray

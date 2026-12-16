@@ -315,6 +315,9 @@ export function createOrchestratorHandlers({
       return {
         workers,
         results,
+        ...(action?.status === "open" || action?.status === "snoozed"
+          ? inbox.reportDecisionSnapshot(action, results)
+          : {}),
         ...(policy ? budgets.workSummary(spaceId, policy) : { budget: null }),
         pendingOperations,
         pendingReports: inbox.pendingCount(spaceId),

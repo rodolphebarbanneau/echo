@@ -532,7 +532,24 @@ diff --git a/apps/web/src/components/preview/PreviewView.tsx b/apps/web/src/comp
 index 2767e06..4c7e416 100644
 --- a/apps/web/src/components/preview/PreviewView.tsx
 +++ b/apps/web/src/components/preview/PreviewView.tsx
-@@ -1141,7 +1141,7 @@ export function PreviewView({
+@@ -99,6 +99,7 @@
+   useRendersServerTabNatively,
+ } from "~/browser/previewRuntime";
+ import { ServerBrowserSurface, type ServerBrowserHandle } from "~/browser/ServerBrowserSurface";
++import { usePreviewStartPage } from "~/echo/EchoProvider";
+ import { cn } from "~/lib/utils";
+ import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
+ import { usePreviewSession } from "./usePreviewSession";
+@@ -274,7 +275,7 @@
+   const canGoForward = desktopOverlay?.canGoForward ?? snapshot?.canGoForward ?? false;
+   const refreshDisabled = navStatus._tag === "Idle";
+   const isUnreachable = navStatus._tag === "LoadFailed";
+-  const showEmptyState = navStatus._tag === "Idle";
++  const showEmptyState = usePreviewStartPage(navStatus._tag === "Idle", threadRef, snapshot);
+   const serverStreamPending =
+     isServerTab && !showEmptyState && !isUnreachable && serverStreamSettledTabId !== runtimeTabId;
+   const controller = desktopOverlay?.controller ?? "none";
+@@ -1141,7 +1142,7 @@ export function PreviewView({
            ) : (
              <div className="flex h-full items-center justify-center p-8 text-center">
                <p className="max-w-sm text-sm text-muted-foreground">

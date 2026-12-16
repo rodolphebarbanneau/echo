@@ -583,7 +583,15 @@ export { getCustomModelOptionsByInstance } from "~/modelSelection";
 export { CommandId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 export { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 export { useRightPanelStore } from "~/rightPanelStore";
-export { usePreviewAvailable } from "~/browser/previewRuntime";
+export { useEnvironmentSupportsServerBrowser } from "~/state/entities";
+export { previewEnvironment } from "~/state/preview";
+export const ServerBrowserSurface = createLazyBoundary(
+  () =>
+    import("~/browser/ServerBrowserSurface").then(({ ServerBrowserSurface }) => ({
+      default: ServerBrowserSurface,
+    })),
+  lazyBoundaryOptions,
+);
 export { dockFloatingPreviewInPanel } from "~/components/preview/agentOpenedPreviews";
 export { usePreviewSession } from "~/components/preview/usePreviewSession";
 export {

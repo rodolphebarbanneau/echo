@@ -72,9 +72,17 @@ export function decisionState(
       return "review";
   }
   if (delivery && delivery.state !== "completed") return "waiting";
-  const handoff = store.actions.findActionByDedupeKey("handoff:" + action.id);
-  if (handoff && (handoff.status !== "resolved" || handoff.resolution?.optionId !== "ready"))
-    return handoff.status === "open" || handoff.status === "snoozed" ? "waiting" : "stopped";
+  if (
+    option === "manual" &&
+    action.effect?.kind === "launch_thread" &&
+    action.effect.supervisedAssistance
+  ) {
+    const handoff = store.actions.findActionByDedupeKey("handoff:" + action.id);
+    if (!handoff || handoff.spaceId !== spaceId || handoff.sourceRef !== action.id)
+      return "stopped";
+    if (handoff.status === "open" || handoff.status === "snoozed") return "waiting";
+    if (handoff.status !== "resolved" || handoff.resolution?.optionId !== "ready") return "stopped";
+  }
   if (!action.resolution && !delivery) return "review";
   return "ready";
 }

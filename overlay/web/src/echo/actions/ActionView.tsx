@@ -2,8 +2,9 @@ import { ActionRecovery } from "./ActionRecovery";
 import { ActionImpact } from "./ActionImpact";
 import { AssistanceSession } from "./AssistanceSession";
 import { approvedAssistance } from "./sharedBrowser";
+import { useActionRule } from "./useActionRule";
 import { useReportDecision } from "./ActionReportItems";
-import { reportStopNotice } from "./reportItems";
+import { reportCommitFields, reportStopNotice, type ReportCommit } from "./reportItems";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { useActionQueue, useRegisterDetailSnooze } from "./useActionOrigin";
@@ -319,9 +320,6 @@ function ActionViewContent({
   const drafts = useActionDrafts(activeAction);
   const wizardRef = useRef<HTMLDivElement>(null);
   const [askMode, setAskMode] = useState(false);
-  const [saveAsRule, setSaveAsRule] = useState(false);
-  const [ruleText, setRuleText] = useState("");
-  const [ruleError, setRuleError] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [resnoozeOpen, setResnoozeOpen] = useState(false);
   // On phones an open tray can cover the question. Follow the layout until the user toggles it.
@@ -330,7 +328,6 @@ function ActionViewContent({
   const [showEvidence, setShowEvidence] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  const ruleInputRef = useRef<HTMLInputElement>(null);
   const askSectionRef = useRef<HTMLElement | null>(null);
   const optionsBeforeAskRef = useRef(true);
 
@@ -378,7 +375,7 @@ function ActionViewContent({
 
   const attachedSideChatNote = sideChat.attachedAnswer;
   const enterAskMode = () => {
-    if (!canAsk) return;
+    if (controlsDisabled || !canAsk) return;
     wizard.cancelPick();
     cancelPick();
     if (!askMode) {
@@ -444,26 +441,8 @@ function ActionViewContent({
     });
   };
 
-  const validateRuleSelection = (
-    action: Action,
-  ): { readonly ok: boolean; readonly text: string } => {
-    if (!saveAsRule || !canSaveRule) {
-      return { ok: true, text: "" };
-    }
-    const resolvedRule = ruleText.trim() || action.recommendation?.suggestedRule?.trim() || "";
-    if (!resolvedRule) {
-      setRuleError(true);
-      requestAnimationFrame(() => ruleInputRef.current?.focus());
-      toastManager.add({
-        title: "Add a rule before answering",
-        description: 'Describe the rule to save, or uncheck "Do this yourself next time".',
-        type: "warning",
-      });
-      return { ok: false, text: "" };
-    }
-    setRuleError(false);
-    return { ok: true, text: resolvedRule };
-  };
+  const rule = useActionRule(canSaveRule);
+  const { saveRule: saveAsRule, ruleText, ruleError, ruleInputRef, validateRuleSelection } = rule;
 
   const resolveAction = async (
     action: Action,
@@ -473,12 +452,13 @@ function ActionViewContent({
       readonly answers?: Record<string, string>;
       readonly note?: string;
     },
-  ) => {
-    if (busy || !acceptsActionReply(action, payload)) return;
+    commit?: ReportCommit,
+  ): Promise<boolean> => {
+    if (busy || !acceptsActionReply(action, payload)) return false;
     const ruleCheck = validateRuleSelection(action);
-    if (!ruleCheck.ok) return;
+    if (!ruleCheck.ok) return false;
 
-    if (!queue.begin(action)) return;
+    if (!queue.begin(action)) return false;
     setBusy(true);
     try {
       const resolution = {
@@ -488,29 +468,29 @@ function ActionViewContent({
       const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
         resolution,
+        ...reportCommitFields(action, commit),
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
       });
       drafts.clearAnswer(payload);
       sideChat.clearAttached();
-      if (!queue.isCurrent()) return;
-      setSaveAsRule(false);
-      setRuleText("");
-      setRuleError(false);
+      if (!queue.isCurrent()) return true;
+      rule.resetAfterResolve();
 
-      if (approvedAssistance(saved)) return;
+      if (approvedAssistance(saved)) return true;
+      const reportNotice = reportStopNotice(saved, commit);
       if (!canReopenAction(saved)) {
         toastManager.add(
-          reportStopNotice(saved) ??
+          reportNotice ??
             (saved.deliveryId
               ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
               : { title: "Decision recorded", description: action.ask, type: "success" }),
         );
         queue.advance();
-        return;
+        return true;
       }
       const toastId = toastManager.add({
-        title: "Action resolved",
-        description: action.ask,
+        title: reportNotice?.title ?? "Action resolved",
+        description: reportNotice?.description ?? action.ask,
         type: "success",
         actionProps: {
           children: "Undo",
@@ -535,12 +515,14 @@ function ActionViewContent({
         },
       });
       queue.advance();
+      return true;
     } catch (err) {
       toastManager.add({
         title: "Couldn't save change",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
+      return false;
     } finally {
       queue.end();
       setBusy(false);
@@ -551,29 +533,34 @@ function ActionViewContent({
     activeAction,
     drafts,
     !isMultiStepOpen || busy || background || askMode || replyHeld,
-    (target, answers) => resolveAction(target, { answers }),
+    async (target, answers) => {
+      await resolveAction(target, { answers });
+    },
   );
   const showComposer =
     isOpenAction &&
     ((canAsk && askMode) || isSingleStepOpen || (!decision && wizard.editor !== null));
 
-  const reports = useReportDecision(
-    activeAction,
-    busy || askMode || replyHeld,
-    resolveAction,
+  const reports = useReportDecision({
+    action: activeAction,
+    disabled: busy || askMode || replyHeld,
+    submit: resolveAction,
     background,
-  );
+    validateRule: validateRuleSelection,
+  });
   const { pickingOptionId, cancelPick, optionDisabled, pickOptionWithBeat } = useActionOptionPick({
     action: activeAction,
     asking: askMode,
-    disabled: !isSingleStepOpen || busy || background || replyHeld || reports.loading,
+    disabled: !isSingleStepOpen || busy || background || replyHeld || reports.disabled,
     automation,
     delay: 180,
     onChoose: reports.onChoose,
   });
 
+  const controlsDisabled = busy || background || reports.disabled || pickingOptionId !== null;
+
   const snoozeAction = async (action: Action, preset: SnoozePreset) => {
-    if (busy || !canSnoozeAction(action)) return;
+    if (controlsDisabled || !canSnoozeAction(action)) return;
     const wasSnoozed = action.status === "snoozed";
     if (!queue.begin(action)) return;
     setBusy(true);
@@ -623,7 +610,7 @@ function ActionViewContent({
   useRegisterDetailSnooze(snoozeAction);
 
   const wakeAction = async (action: Action) => {
-    if (busy) return;
+    if (controlsDisabled) return;
     if (!queue.begin(action)) return;
     setBusy(true);
     try {
@@ -647,7 +634,7 @@ function ActionViewContent({
   };
 
   const dismissAction = async (action: Action) => {
-    if (busy) return;
+    if (controlsDisabled) return;
     if (!queue.begin(action)) return;
     setBusy(true);
     try {
@@ -698,6 +685,7 @@ function ActionViewContent({
   };
 
   const canPickDirectOptions =
+    !controlsDisabled &&
     !askMode &&
     (shortViewport || optionsExpanded) &&
     isSingleStepOpen &&
@@ -737,20 +725,21 @@ function ActionViewContent({
         canPickDirectOptions && activeAction && enterOptionId
           ? () => pickOptionWithBeat(enterOptionId)
           : undefined,
-      onFocusReply: isOpenAction ? () => exitAskMode(true) : undefined,
-      onToggleAskFirst: canAsk ? toggleAskMode : undefined,
+      onFocusReply: isOpenAction && !controlsDisabled ? () => exitAskMode(true) : undefined,
+      onToggleAskFirst: canAsk && !controlsDisabled ? toggleAskMode : undefined,
       onExplainAction:
-        canAsk && activeAction
+        !controlsDisabled && canAsk && activeAction
           ? () => {
               enterAskMode();
               void sideChat.submitQuestion(explainActionQuestion(activeAction));
             }
           : undefined,
-      onSnooze: !canSnoozeAction(activeAction)
-        ? undefined
-        : isOpenAction
-          ? () => setSnoozeOpen(true)
-          : () => setResnoozeOpen(true),
+      onSnooze:
+        controlsDisabled || !canSnoozeAction(activeAction)
+          ? undefined
+          : isOpenAction
+            ? () => setSnoozeOpen(true)
+            : () => setResnoozeOpen(true),
       onOpenThread: canOpenThread ? () => openThreadForAction(activeAction) : undefined,
     });
     if (handled) event.preventDefault();
@@ -763,10 +752,9 @@ function ActionViewContent({
   }, [background]);
 
   const handleToggleSaveRule = (checked: boolean) => {
-    setSaveAsRule(checked);
-    setRuleError(false);
+    rule.onSaveRuleChange(checked);
     if (checked && !activeAction?.recommendation?.suggestedRule) {
-      requestAnimationFrame(() => ruleInputRef.current?.focus());
+      rule.focusRuleInput();
     }
   };
 
@@ -1054,7 +1042,7 @@ function ActionViewContent({
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <Button
                           size="xs"
-                          disabled={busy}
+                          disabled={controlsDisabled}
                           onClick={() => void wakeAction(activeAction)}
                         >
                           Wake now
@@ -1062,13 +1050,15 @@ function ActionViewContent({
                         <SnoozeMenu
                           open={resnoozeOpen}
                           onOpenChange={setResnoozeOpen}
-                          disabled={busy}
+                          disabled={controlsDisabled}
                           dueAt={linkedGoal?.dueAt ?? null}
                           action={activeAction}
                           side="bottom"
                           align="end"
                           triggerLabel="Change time"
-                          triggerRender={<Button variant="outline" size="xs" disabled={busy} />}
+                          triggerRender={
+                            <Button variant="outline" size="xs" disabled={controlsDisabled} />
+                          }
                           onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
                         />
                       </div>
@@ -1094,7 +1084,7 @@ function ActionViewContent({
                         </div>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        <ActionRecovery action={activeAction} disabled={busy} />
+                        <ActionRecovery action={activeAction} disabled={controlsDisabled} />
                       </div>
                     </div>
                   ) : null}
@@ -1129,7 +1119,7 @@ function ActionViewContent({
                         </div>
 
                         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                          <ActionRecovery action={activeAction} disabled={busy} />
+                          <ActionRecovery action={activeAction} disabled={controlsDisabled} />
                         </div>
                       </div>
 
@@ -1197,8 +1187,8 @@ function ActionViewContent({
                         action={activeAction}
                         canSavePermission={canSavePermission}
                         automation={automation}
-                        disabled={busy || background || askMode}
-                        onChoose={(optionId) => void resolveAction(activeAction, { optionId })}
+                        disabled={controlsDisabled || askMode}
+                        onChoose={(optionId) => reports.onChoose(activeAction, optionId)}
                         onOpenThread={() => openThreadForAction(activeAction)}
                       />
                     </div>
@@ -1260,13 +1250,15 @@ function ActionViewContent({
 
                   {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for full audit) */}
                   {decision !== "manual" && (
-                    <AskFirst
-                      sideChat={sideChat}
-                      highlighted={askMode}
-                      readOnly={!canAsk}
-                      canAttach={!decision}
-                      sectionRef={askSectionRef}
-                    />
+                    <fieldset className="contents" disabled={controlsDisabled}>
+                      <AskFirst
+                        sideChat={sideChat}
+                        highlighted={askMode}
+                        readOnly={!canAsk}
+                        canAttach={!decision}
+                        sectionRef={askSectionRef}
+                      />
+                    </fieldset>
                   )}
                 </article>
               )}
@@ -1339,10 +1331,11 @@ function ActionViewContent({
                         onToggle={canAsk ? toggleAskMode : undefined}
                         sideChat={sideChat}
                         attachedNote={attachedSideChatNote}
-                        busy={
-                          busy || pickingOptionId !== null || background || (!askMode && replyHeld)
-                        }
-                        onAnswer={(note) => resolveAction(activeAction, { note })}
+                        busy={busy || reports.loading || pickingOptionId !== null}
+                        disabled={background || reports.disabled || (!askMode && replyHeld)}
+                        onAnswer={async (note) => {
+                          await resolveAction(activeAction, { note });
+                        }}
                       />
                     </div>
                   </ComposerSurface.Host>
@@ -1361,6 +1354,7 @@ function ActionViewContent({
                       <ComposerBanner.Actions>
                         <ComposerBanner.Dismiss
                           aria-label="Remove attached side-chat note"
+                          disabled={controlsDisabled}
                           onClick={() => sideChat.clearAttached()}
                         />
                       </ComposerBanner.Actions>
@@ -1381,11 +1375,8 @@ function ActionViewContent({
                           "Describe the rule for future similar situations…"
                         }
                         value={ruleText}
-                        disabled={busy}
-                        onChange={(e) => {
-                          setRuleText(e.target.value);
-                          if (ruleError && e.target.value.trim()) setRuleError(false);
-                        }}
+                        disabled={controlsDisabled}
+                        onChange={(e) => rule.onRuleTextChange(e.target.value)}
                       />
                       {ruleError ? (
                         <p className="text-2xs text-destructive-foreground">
@@ -1400,7 +1391,7 @@ function ActionViewContent({
                       <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground transition-colors hover:text-foreground">
                         <Checkbox
                           checked={saveAsRule}
-                          disabled={busy}
+                          disabled={controlsDisabled}
                           onCheckedChange={(checked) => handleToggleSaveRule(Boolean(checked))}
                         />
                         <span className="truncate">
@@ -1416,13 +1407,17 @@ function ActionViewContent({
 
                     <div className="ms-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
                       {canAsk && !showComposer ? (
-                        <ActionModeToggle asking={false} onToggle={toggleAskMode} disabled={busy} />
+                        <ActionModeToggle
+                          asking={false}
+                          onToggle={toggleAskMode}
+                          disabled={controlsDisabled}
+                        />
                       ) : null}
 
                       <SnoozeMenu
                         open={snoozeOpen}
                         onOpenChange={setSnoozeOpen}
-                        disabled={busy}
+                        disabled={controlsDisabled}
                         dueAt={linkedGoal?.dueAt ?? null}
                         action={activeAction}
                         side="top"
@@ -1432,7 +1427,7 @@ function ActionViewContent({
                       <Button
                         variant="ghost-muted"
                         size="xs"
-                        disabled={busy}
+                        disabled={controlsDisabled}
                         onClick={() => void dismissAction(activeAction)}
                       >
                         <XIcon className="size-3.5" />

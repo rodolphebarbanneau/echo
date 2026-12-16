@@ -53,7 +53,13 @@ For a **Private step**, open the worker thread and use its secure prompt. Comple
 
 Check the task, machine and Project before choosing **Start supervised assistance**. Each request expires after 15 minutes. An expired request and its existing discussion stay in history. After expiry you can read them, but you can no longer approve the request or start a worker from it. Ask for a new request if you still need help.
 
-Choose **Open shared browser** when the helper opens its tab. You can also find the approved Action under **Actions → By you**. The helper opens a blank tab first. Keep it visible while it works. Echo waits for an interactive viewer to receive a frame. A read-only viewer cannot unlock the session. Opening a blank tab in the Orchestrator’s conversation won’t connect the helper. If the link is missing, choose **Open helper thread** to check its progress. A chat confirmation or a change of control cannot reconnect a hidden tab.
+Choose **Open shared browser** on the approved Action. To find it again, open **Actions → By you** in the same Space. If several tabs are listed, match the short ID (for example, `tab_3`) to the helper’s message.
+
+The helper starts with a blank tab. Keep the viewer open while it works. Echo waits for an interactive viewer to display the image. A read-only viewer, a chat confirmation or another blank tab cannot connect the helper.
+
+- If the picture stalls, choose **Reconnect** to retry the same tab. If you recently updated Echo, reload older browser windows so they can confirm the picture is visible.
+- To reply while watching, choose **Open in helper thread**. Opening a viewer alone does not restart a finished turn.
+- If no tab is listed, use **Open helper thread** to check its last update. There is no control to hand back on a missing tab.
 
 Handle sign-in and verification codes yourself in the service. If the machine lacks support for supervised browsing, use an updated Echo machine or choose the manual path.
 
@@ -61,9 +67,11 @@ Choose **I’ll do it myself** when offered to keep the task in your hands. Comp
 
 ## Stop a follow-up
 
-When a decision has pending worker tasks or blockers, select the items you want Echo to stop and choose **Save and stop**. Leave an item unchecked to keep it pending. Echo records your choice and stops reminders and retries for the selected items. Running workers and Goal checks stay unchanged.
+Choose a decision option to see the latest linked tasks and blockers. Check the items you want to stop and confirm the count on **Save and stop**. This stops reminders and retries for those items. Running workers and Goal checks stay unchanged.
 
-To include older work, open your saved decision under **Actions → By you**, choose **Manage report items** or **Report items and stop history**, then **Show other pending items in this Space**. Select the tasks or blockers from one report at a time. **Restart item** returns just that item to the queue and keeps the original decision in its history.
+**Save answer only** and written replies leave follow-ups pending, even when the option mentions stopping work. If Echo cannot load the list, choose **Retry** before deciding what to stop. If a worker changes the list while you’re choosing, review the refreshed items and confirm again.
+
+To change a saved choice, find the decision under **Actions → By you** and choose **Manage report items** or **Report items and stop history**. You can still stop linked items that remain pending. For unrelated work, choose **Show other pending items in this Space**. Select tasks or blockers from one report at a time. **Restart item** returns just that item to the queue and keeps the original decision in its history.
 
 ## Defer or revisit a decision
 

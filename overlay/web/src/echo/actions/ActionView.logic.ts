@@ -409,6 +409,12 @@ export function canBeginAction(
     current?.id === scheduled.id &&
     current.status === scheduled.status &&
     current.payloadDigest === scheduled.payloadDigest &&
+    current.spaceId === scheduled.spaceId &&
+    current.ask === scheduled.ask &&
+    current.summary === scheduled.summary &&
+    current.recommendation?.suggestedRule === scheduled.recommendation?.suggestedRule &&
+    (current.options === scheduled.options ||
+      JSON.stringify(current.options) === JSON.stringify(scheduled.options)) &&
     current.createdAt === scheduled.createdAt
   );
 }

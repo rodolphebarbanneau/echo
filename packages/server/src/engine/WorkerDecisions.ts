@@ -214,6 +214,40 @@ export function routeWorkerDecisions(
         return row;
     }
   }
+  // Capture, delayed analysis and corrections share one private step per
+  // report. Browser proposals belong to a Project, not the originating
+  // thread. Follow the stored link even after the helper prompt or title
+  // changes, and respect an answer or manual handoff already in progress.
+  function linkedSetup() {
+    const row = store.database.db
+      .prepare(`
+      SELECT a.id FROM worker_result r, json_each(r.items_json) item
+      JOIN action a ON a.id=json_extract(item.value,'$.disposition.reference')
+      WHERE r.id=? AND r.space_id=? AND r.environment_id=? AND r.thread_id=?
+        AND r.assignment_revision=? AND json_extract(r.report_json,'$.projectId') IS ?
+        AND json_extract(item.value,'$.disposition.kind')='action'
+        AND a.space_id=r.space_id AND a.environment_id=r.environment_id
+        AND a.source='engine' AND a.status<>'expired' AND (
+          (a.thread_id=r.thread_id AND a.kind='review' AND a.dedupe_key GLOB 'report-question:*')
+          OR (a.thread_id IS NULL AND a.kind='approval' AND a.dedupe_key GLOB 'proposal:*'
+            AND json_extract(a.effect_json,'$.kind')='launch_thread'
+            AND json_extract(a.effect_json,'$.supervisedAssistance')=1
+            AND json_extract(a.effect_json,'$.projectId')=? AND a.check_id IS ?))
+      ORDER BY a.status IN ('open','snoozed') DESC, a.rowid DESC LIMIT 1`)
+      .get(
+        resultId,
+        spaceId,
+        environmentId,
+        threadId,
+        owner.revision,
+        report.projectId ?? null,
+        report.projectId ?? null,
+        report.checkIds[0] ?? null,
+      );
+    // getAction also checks the consent deadline when maintenance is delayed.
+    const action = row && store.actions.getAction(row.id as ActionId);
+    return action?.status === "expired" ? undefined : action?.id;
+  }
   let setup: ActionId | undefined;
   for (const item of candidates) {
     const privateStep = isPrivateSetup(
@@ -225,6 +259,13 @@ export function routeWorkerDecisions(
       (a) =>
         a.spaceId === spaceId && (match(a.ask) || a.steps.some((step) => match(step.question))),
     );
+    if (privateStep && !pending) {
+      setup ??= linkedSetup();
+      if (setup) {
+        links.set(item.id, setup);
+        continue;
+      }
+    }
     const inferred = item.origin === "prose" || item.origin === "analysis";
     const existing = pending ?? previousQuestion(item, inferred);
     if (existing) {
@@ -256,17 +297,6 @@ export function routeWorkerDecisions(
       questions.push(item);
       continue;
     }
-    // Analysis and corrections route only their new items. Reuse an open
-    // manual setup already linked to this result, even if its wording differs.
-    setup ??= store.database.db
-      .prepare(`
-      SELECT a.id FROM worker_result r, json_each(r.items_json) item
-      JOIN action a ON a.id=json_extract(item.value,'$.disposition.reference')
-      WHERE r.id=? AND a.space_id=? AND a.environment_id=? AND a.thread_id=?
-        AND json_extract(item.value,'$.disposition.kind')='action'
-        AND a.source='engine' AND a.kind='review' AND a.dedupe_key GLOB 'report-question:*'
-        AND a.status IN ('open','snoozed') LIMIT 1`)
-      .get(resultId, spaceId, environmentId, threadId)?.id as ActionId | undefined;
     if (
       !setup &&
       report.projectId &&

@@ -1,4 +1,9 @@
-import type { Action, ActionResolution, ActionStep } from "@echo/contracts";
+import {
+  isReportDecision,
+  type Action,
+  type ActionResolution,
+  type ActionStep,
+} from "@echo/contracts";
 import {
   ArrowLeftIcon,
   ArrowUpIcon,
@@ -185,6 +190,7 @@ export function ActionReply({
   sideChat,
   attachedNote = sideChat.attachedAnswer,
   busy,
+  disabled: blocked,
   onAnswer,
   orbit = false,
 }: {
@@ -196,6 +202,7 @@ export function ActionReply({
   readonly sideChat: ActionSideChatController;
   readonly attachedNote?: string | null;
   readonly busy: boolean;
+  readonly disabled: boolean;
   readonly onAnswer: (text: string) => Promise<void>;
   readonly orbit?: boolean;
 }) {
@@ -210,7 +217,7 @@ export function ActionReply({
       : drafts.question
     : (step?.text ?? drafts.answer);
   const edit = asking ? drafts.setQuestion : (step?.edit ?? drafts.setAnswer);
-  const disabled = busy || (asking && (sideChat.loading || sideChat.paused));
+  const disabled = busy || blocked || (asking && (sideChat.loading || sideChat.paused));
   const submit = async () => {
     if (disabled) return;
     if (step) return step.advance();
@@ -236,6 +243,7 @@ export function ActionReply({
             variant="ghost-muted"
             size="icon-micro"
             aria-label="Remove attached side-chat note"
+            disabled={busy || blocked}
             onClick={sideChat.clearAttached}
           >
             <XIcon className="size-3" />
@@ -282,12 +290,17 @@ export function ActionReply({
           />
         </TextFieldDictationCover>
       </div>
+      {!asking && draft.trim() && isReportDecision(action) && (
+        <p className="px-4 pb-2 text-xs text-muted-foreground">
+          A written reply keeps follow-ups active. Choose an option to review what to stop.
+        </p>
+      )}
       <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-visible px-2 pb-2">
         {onToggle && (
           <ActionModeToggle
             asking={asking}
             onToggle={onToggle}
-            disabled={busy || Boolean(speech?.blocksSubmission)}
+            disabled={busy || blocked || Boolean(speech?.blocksSubmission)}
           />
         )}
         <span className="flex-1" />

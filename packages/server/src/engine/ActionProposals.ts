@@ -14,6 +14,7 @@ import {
   type SpaceId,
 } from "@echo/contracts";
 import { redactCredentials } from "../redaction.ts";
+import { SHARED_BROWSER_GUIDANCE } from "./assistanceThread.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
 import { epochMillis, isoAt } from "../time.ts";
 import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
@@ -153,6 +154,19 @@ export function proposalReceipt(action: Action) {
   return { actionId: action.id, status: action.status, ...assistanceTiming(action) };
 }
 
+const assistanceFooter =
+  "\n\nAfter approval, open the shared browser here and keep that tab visible. Handle sign-in and private details yourself.";
+
+/** Manual handoff needs the task, without instructions for an approved browser session. */
+export function assistanceTaskSummary(summary: string) {
+  if (summary.endsWith(assistanceFooter)) return summary.slice(0, -assistanceFooter.length);
+  // Older approvals also persisted a machine and project identifier in the footer.
+  return summary.replace(
+    /\n\nMachine: [^\n]+ · Project: [^\n]+\nA supervised worker will use the available browser tools for this task\.[^\n]*$/u,
+    "",
+  );
+}
+
 export function proposeAssistance(
   store: OrchestrationStore,
   actor: string,
@@ -180,7 +194,9 @@ export function proposeAssistance(
     prompt: [
       "Help the user with this one task on this machine through the native, visible browser tools, if available.",
       "Open one blank shared tab in this helper thread with preview_open, open: true and no URL. Use preview_status with its tab ID to confirm visibility and agent control before using preview_navigate or reading the page.",
-      "If no display is attached, ask once for the user to click Open shared browser on the approved Action and keep that exact tab visible. Wait for the native viewer to connect.",
+      "If no display is attached, give these directions once in the user's language. " +
+        SHARED_BROWSER_GUIDANCE,
+      "After prompting, check preview_status once for that same tab. If still hidden, report the display blocker and finish the turn. Do not create a question asking for confirmation or poll. If the person returns later, check the existing tab first.",
       "A chat reply, a different browser tab or a change of control is not proof of visibility. Recheck the same tab before reading or acting. Do not retry in a loop, launch another browser or request a handoff to fix visibility.",
       "Ask for approval before any external change. Never request, read or report secrets, cookies or authentication codes.",
       "For sign-in, tokens or two-factor authentication, hand control to the user in the browser. Wait for them to finish.",
@@ -192,7 +208,7 @@ export function proposeAssistance(
   return createProposal(store, actor, spaceId, {
     effect,
     ask: `Open a supervised browser on ${machine.name}?`,
-    summary: `${task}\n\nAfter approval, open the shared browser here and keep that tab visible. Handle sign-in and private details yourself.`,
+    summary: task + assistanceFooter,
     confirm: "Start supervised assistance",
   });
 }

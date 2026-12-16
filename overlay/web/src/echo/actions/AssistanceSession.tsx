@@ -6,25 +6,38 @@ import {
   type ScopedThreadRef,
 } from "@echo/contracts";
 import { managedThreadKey, type EchoClientState } from "@echo/client/sync";
-import { AuthPreviewOperateScope } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
-import { MonitorIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { resolveThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
+import {
+  AuthOrchestrationReadScope,
+  AuthPreviewOperateScope,
+  type PreviewListResult,
+} from "@t3tools/contracts";
+import { useMatches, useNavigate } from "@tanstack/react-router";
+import { MonitorIcon, RefreshCwIcon } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import {
   Button,
+  appAtomRegistry,
   dockFloatingPreviewInPanel,
+  isAppModalPage,
+  previewEnvironment,
   readThreadPreviewState,
   scopeThreadRef,
   setActivePreviewTab,
+  type ThreadPreviewState,
   toastManager,
+  useAtomValue,
+  useEnvironment,
   useEnvironmentScope,
-  usePreviewAvailable,
+  useEnvironmentSupportsServerBrowser,
   usePreviewSession,
+  useQuietThreadShell,
   useRightPanelStore,
   useThreadPreviewState,
 } from "../t3";
+import { AssistanceViewer } from "./AssistanceViewer";
 import {
   approvedAssistance,
   assistanceWorker,
@@ -96,7 +109,8 @@ export function AssistanceNotice({
     );
   return (
     <p className="my-2 text-sm text-muted-foreground">
-      No shared browser is linked yet. The link appears here when the helper starts.
+      Waiting for the helper to start. Return to this approval under Actions → By you to open the
+      shared browser.
     </p>
   );
 }
@@ -108,7 +122,13 @@ export function HelperBrowser({ threadRef }: { threadRef: ScopedThreadRef }) {
   const worker = state.managedThreads.get(
     managedThreadKey(threadRef.environmentId, threadRef.threadId),
   );
-  if (!worker?.assistanceActionId || !worker.managed || worker.purpose !== "helper") return null;
+  if (
+    !worker?.assistanceActionId ||
+    !worker.managed ||
+    !worker.launchedByEcho ||
+    worker.purpose !== "helper"
+  )
+    return null;
   return (
     <div className="shrink-0 px-3">
       <WorkerBrowser worker={worker} embedded />
@@ -123,10 +143,19 @@ function WorkerBrowser({
   worker: ManagedThread;
   embedded?: boolean;
 }) {
-  const allowed = useEnvironmentScope(worker.environmentId, AuthPreviewOperateScope);
-  const available = usePreviewAvailable(worker.environmentId);
+  const canRead = useEnvironmentScope(worker.environmentId, AuthOrchestrationReadScope);
+  const canOperate = useEnvironmentScope(worker.environmentId, AuthPreviewOperateScope);
+  const available = useEnvironmentSupportsServerBrowser(worker.environmentId);
+  const machine = useEnvironment(worker.environmentId);
+  if (machine && machine.connection.phase !== "connected") {
+    return (
+      <p role="status" className="my-2 text-sm text-muted-foreground">
+        Waiting for the helper’s machine to reconnect before checking its tabs.
+      </p>
+    );
+  }
   return (
-    <BrowserAccess allowed={allowed} available={available}>
+    <BrowserAccess allowed={canRead && canOperate} available={available}>
       <SharedBrowser worker={worker} embedded={embedded} />
     </BrowserAccess>
   );
@@ -150,10 +179,22 @@ export function BrowserAccess({
   return children;
 }
 
+type PreviewIndex = Pick<PreviewListResult, "serverEpoch" | "revision">;
+type PreviewMirror = PreviewState & Pick<ThreadPreviewState, "serverRevision">;
+
+// The list RPC follows the live connection. The native mirror can still have
+// the previous process's tabs, or already be ahead of this list via events.
+function reconciledEpoch(state: PreviewMirror, index: PreviewIndex | null) {
+  return index && state.serverEpoch === index.serverEpoch && state.serverRevision >= index.revision
+    ? index.serverEpoch
+    : null;
+}
+
 // Only existing-tab operations belong here. Opening a new tab would silently
 // detach the user from the browser the helper is waiting for.
 export interface SharedBrowserNavigation {
-  read: (ref: ScopedThreadRef) => PreviewState;
+  read: (ref: ScopedThreadRef) => { state: PreviewMirror; index: PreviewIndex } | null;
+  refresh: () => void;
   activate: (ref: ScopedThreadRef, tabId: string) => void;
   openBrowser: (ref: ScopedThreadRef, tabId: string) => void;
   dock: (ref: ScopedThreadRef) => void;
@@ -167,16 +208,51 @@ export interface SharedBrowserNavigation {
 
 function SharedBrowser({ worker, embedded }: { worker: ManagedThread; embedded: boolean }) {
   const navigate = useNavigate();
+  const background = useMatches({
+    select: (matches) => matches.some((match) => isAppModalPage(match.pathname)),
+  });
   const ref = scopeThreadRef(worker.environmentId, worker.threadId);
+  const shell = useQuietThreadShell(ref);
+  const status = shell && resolveThreadListStatus(shell);
+  const turnEnded =
+    !!shell?.latestRun?.completedAt && status !== "working" && status !== "preparing";
   usePreviewSession(ref);
   const state = useThreadPreviewState(ref);
+  // Subscribe to the same list as the native session sync. A failed list otherwise
+  // looks indistinguishable from an indefinitely pending or previously cached one.
+  const list = previewEnvironment.list({
+    environmentId: ref.environmentId,
+    input: { threadId: ref.threadId },
+  });
+  const lookup = useAtomValue(list);
+  if (background) return null;
   return (
     <SharedBrowserView
+      key={JSON.stringify([
+        worker.environmentId,
+        worker.threadId,
+        worker.spaceId,
+        worker.assistanceActionId,
+      ])}
       worker={worker}
       embedded={embedded}
+      turnEnded={turnEnded}
       state={state}
+      index={lookup._tag === "Success" ? lookup.value : null}
+      lookup={
+        lookup.waiting || lookup._tag === "Initial"
+          ? "loading"
+          : lookup._tag === "Failure"
+            ? "failed"
+            : "ready"
+      }
       navigation={{
-        read: readThreadPreviewState,
+        read: (target) => {
+          const current = appAtomRegistry.get(list);
+          if (current.waiting || current._tag !== "Success") return null;
+          return { state: readThreadPreviewState(target), index: current.value };
+        },
+        refresh: () => appAtomRegistry.refresh(list),
         activate: setActivePreviewTab,
         openBrowser: (target, tabId) => useRightPanelStore.getState().openBrowser(target, tabId),
         dock: dockFloatingPreviewInPanel,
@@ -187,39 +263,99 @@ function SharedBrowser({ worker, embedded }: { worker: ManagedThread; embedded: 
   );
 }
 
+type TabLookup = "loading" | "ready" | "failed";
+
+// Show the same short ID the helper can quote. The suffix identifies the
+// server process and is identical across all its tabs.
+function tabLabel(tabId: string, position: number) {
+  return /^(tab_[a-z0-9]+)(?:_|$)/.exec(tabId)?.[1] ?? `tab ${position + 1}`;
+}
+
+function tabGuidance(lookup: TabLookup, hasTabs: boolean, turnEnded: boolean, embedded: boolean) {
+  if (lookup === "failed")
+    return "Couldn’t check the helper’s tabs. Retry when the machine is connected.";
+  if (lookup === "loading") return "Checking for the helper’s shared tab…";
+  if (hasTabs) {
+    return turnEnded
+      ? "The last helper turn ended. Open the shared browser, then choose Open in helper thread to continue."
+      : "Keep the shared browser visible. You don’t need to take control to connect.";
+  }
+  if (embedded) return "No shared tab is available. A new tab won’t reconnect the helper.";
+  return turnEnded
+    ? "No shared tab is available. The last helper turn ended. Check its reply before starting another session."
+    : "No shared tab is available. Open the helper thread to check its progress. There’s no control to hand back.";
+}
+
 export function SharedBrowserView({
   worker,
   embedded,
   state,
+  index,
   navigation,
+  lookup: listStatus = "ready",
+  turnEnded = false,
 }: {
   worker: ManagedThread;
   embedded: boolean;
-  state: PreviewState;
+  state: PreviewMirror;
+  index: PreviewIndex | null;
   navigation: SharedBrowserNavigation;
+  lookup?: TabLookup;
+  turnEnded?: boolean;
 }) {
   const { environmentId, threadId } = worker;
   const ref = scopeThreadRef(environmentId, threadId);
-  const tabs = sharedTabs(state, ref, state.serverEpoch);
-  if (embedded && tabs.length === 0) return null;
+  const epoch = reconciledEpoch(state, index);
+  const lookup = listStatus === "ready" && state.listLoaded && !epoch ? "failed" : listStatus;
+  const tabs = lookup === "failed" ? [] : sharedTabs(state, ref, epoch);
+  type Tab = (typeof tabs)[number];
+  const [selected, setSelected] = useState<{
+    epoch: string | null;
+    tabId: string;
+    automationOwner: Tab["automationOwner"];
+    attempt: number;
+  }>();
+  const active =
+    selected && selected.epoch === epoch
+      ? tabs.find(
+          (tab) => tab.tabId === selected.tabId && tab.automationOwner === selected.automationOwner,
+        )
+      : undefined;
+  // A later reveal or reconnect must not silently restore supervision.
+  if (selected && !active) setSelected(undefined);
 
-  function open(tab?: (typeof tabs)[number]) {
+  function open(tab?: Tab, inThread = false) {
     if (tab) {
       const { tabId, automationOwner } = tab;
+      const current = navigation.read(ref);
       // The list can change between render and click. Never open a replacement
       // blank tab or infer that navigating attached a viewer.
       if (
-        !sharedTabs(navigation.read(ref), ref, state.serverEpoch).some(
-          (current) => current.tabId === tabId && current.automationOwner === automationOwner,
+        !current ||
+        reconciledEpoch(current.state, current.index) !== epoch ||
+        !sharedTabs(current.state, ref, epoch).some(
+          (candidate) => candidate.tabId === tabId && candidate.automationOwner === automationOwner,
         )
       ) {
+        setSelected(undefined);
         navigation.warn("This shared tab is no longer available.");
+        navigation.refresh();
+        return;
+      }
+      if (!inThread) {
+        setSelected({
+          epoch,
+          tabId,
+          automationOwner,
+          attempt: (selected?.attempt ?? 0) + 1,
+        });
         return;
       }
       navigation.activate(ref, tabId);
       navigation.openBrowser(ref, tabId);
       navigation.dock(ref);
     }
+    setSelected(undefined);
     navigation.navigate({
       to: "/$environmentId/$threadId",
       state: threadRouteState(worker.spaceId),
@@ -228,16 +364,23 @@ export function SharedBrowserView({
   }
   return (
     <section aria-label="Supervised browser" className="my-3 flex flex-wrap items-center gap-2">
-      {tabs.map((tab) => (
-        <Button key={tab.tabId} variant="outline" size="sm" onClick={() => open(tab)}>
+      {tabs.map((tab, position) => (
+        <Button
+          key={tab.tabId}
+          variant="outline"
+          size="sm"
+          className="max-w-full"
+          disabled={lookup === "loading"}
+          aria-haspopup="dialog"
+          onClick={() => open(tab)}
+        >
           <MonitorIcon className="size-3.5" />
           {tabs.length === 1 ? (
             "Open shared browser"
           ) : (
             <span className="truncate">
-              Open{" "}
-              {tab.navStatus._tag === "Idle" ? "shared tab" : tab.navStatus.title || "shared tab"} ·{" "}
-              {tab.tabId.slice(-6)}
+              Open {tabLabel(tab.tabId, position)} ·{" "}
+              {tab.navStatus._tag === "Idle" ? "Blank tab" : tab.navStatus.title || "Shared tab"}
             </span>
           )}
         </Button>
@@ -247,13 +390,36 @@ export function SharedBrowserView({
           Open helper thread
         </Button>
       )}
-      <p className="basis-full text-xs text-muted-foreground">
-        {tabs.length
-          ? "Keep this tab visible. The helper can continue once the shared browser is on screen."
-          : state.listLoaded
-            ? "No shared tab is available. Check the helper thread for its latest update."
-            : "Checking for the helper’s shared tab…"}
+      {!tabs.length && (
+        <Button
+          size="sm"
+          variant="ghost-muted"
+          disabled={lookup === "loading"}
+          onClick={navigation.refresh}
+        >
+          <RefreshCwIcon className="size-3.5" />
+          {lookup === "failed" ? "Retry" : "Check again"}
+        </Button>
+      )}
+      <p role="status" className="basis-full text-xs text-muted-foreground">
+        {tabGuidance(
+          lookup === "ready" && !state.listLoaded ? "loading" : lookup,
+          tabs.length > 0,
+          turnEnded,
+          embedded,
+        )}
       </p>
+      {active && selected && (
+        <AssistanceViewer
+          target={ref}
+          tab={active}
+          turnEnded={turnEnded}
+          attempt={selected.attempt}
+          reconnect={() => open(active)}
+          close={() => setSelected(undefined)}
+          openInThread={() => open(active, true)}
+        />
+      )}
     </section>
   );
 }

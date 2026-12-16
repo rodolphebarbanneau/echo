@@ -1,7 +1,9 @@
 import type { EchoClientState } from "@echo/client/sync";
 import {
   isReportDecision,
+  reportDecisionContext,
   type Action,
+  type OrchestratorWork,
   type ReportItemSelection,
   type WorkerResult,
 } from "@echo/contracts";
@@ -9,15 +11,37 @@ import { currentOwner } from "../orchestrator/work";
 
 type Item = WorkerResult["items"][number];
 
-export function reportStopNotice(action: Action) {
+export type ReportCommit = {
+  readonly reportVersion: string | undefined;
+  readonly answerOnly: boolean;
+};
+
+// A freshly loaded report version can postdate the Action on screen if the
+// change feed lags. Check both snapshots, even on an answer-only retry.
+export function reportCommitFields(action: Action, commit?: ReportCommit) {
+  if (!commit) return {};
+  return {
+    expectedDecision: reportDecisionContext(action),
+    ...(commit.reportVersion ? { reportVersion: commit.reportVersion } : {}),
+  };
+}
+
+export function reportStopNotice(action: Action, commit?: ReportCommit) {
   const count = action.resolution?.stopItems?.reduce(
     (total, entry) => total + entry.itemIds.length,
     0,
   );
-  if (!count) return null;
+  if (!count) {
+    if (!commit?.answerOnly) return null;
+    return {
+      title: "Answer saved · No follow-ups stopped",
+      description: "Manage pending items in Actions → By you.",
+      type: "success" as const,
+    };
+  }
   return {
     title: `Decision saved · ${count} ${count === 1 ? "item" : "items"} stopped`,
-    description: "Open this decision in Action history to restart an item.",
+    description: "Open this decision in Actions → By you to restart an item.",
     type: "success" as const,
   };
 }
@@ -60,6 +84,7 @@ export function decisionReports(
     const items = report.items.filter((item) => {
       if (item.kind !== "task" && item.kind !== "blocker") return false;
       const linked =
+        (action.status === "resolved" && item.linkedToDecision === true) ||
         (item.disposition?.kind === "blocked" && item.disposition.reference === action.id) ||
         item.userDecisions?.some((decision) => decision.actionId === action.id);
       if (includePending)
@@ -71,6 +96,33 @@ export function decisionReports(
 }
 
 export type DecisionReport = ReturnType<typeof decisionReports>[number];
+
+/** An incomplete projection (for example a pending ownership update) must
+ * never be treated as an empty list that authorizes automatic submission. */
+export function reportsForChoice(
+  state: EchoClientState,
+  action: Action,
+  work: Pick<OrchestratorWork, "results" | "reportItemCount">,
+) {
+  const reports = decisionReports(state, action, work.results);
+  const expected =
+    work.reportItemCount ??
+    work.results.reduce(
+      (count, report) =>
+        count +
+        report.items.filter(
+          (item) =>
+            (item.kind === "task" || item.kind === "blocker") &&
+            item.disposition?.kind === "blocked" &&
+            item.disposition.reference === action.id &&
+            item.canStop !== false,
+        ).length,
+      0,
+    );
+  return reports.reduce((count, report) => count + report.items.length, 0) === expected
+    ? reports
+    : null;
+}
 
 export function reportItemKey(report: DecisionReport, item: Item) {
   return JSON.stringify([report.id, report.revision, item.id]);

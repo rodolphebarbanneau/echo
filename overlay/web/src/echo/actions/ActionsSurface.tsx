@@ -4,7 +4,7 @@ import { ActionImpact } from "./ActionImpact";
 import { AssistanceSession } from "./AssistanceSession";
 import { approvedAssistance } from "./sharedBrowser";
 import { useReportDecision } from "./ActionReportItems";
-import { reportStopNotice } from "./reportItems";
+import { reportCommitFields, reportStopNotice, type ReportCommit } from "./reportItems";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
 import {
@@ -17,7 +17,7 @@ import {
   type SpaceId,
   type ScopedThreadRef,
 } from "@echo/contracts";
-import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useLocation, useMatches, useNavigate } from "@tanstack/react-router";
 import {
   AlarmClockIcon,
   ArrowLeftIcon,
@@ -52,6 +52,8 @@ import {
   ScrollArea,
   Spinner,
   cn,
+  isAppModalPage,
+  scopedThreadKey,
   toastManager,
   useRightPanelStore,
   useT3ThreadShells,
@@ -549,12 +551,14 @@ export function ActionsSurface({
  */
 export function ActionDetailSurface({
   actionId,
+  background = false,
   threadRef,
   onBack,
   onOpenGoal,
   onDiscussInChat,
 }: {
   readonly actionId: ActionId;
+  readonly background?: boolean;
   readonly threadRef?: ScopedThreadRef;
   readonly onBack?: (() => void) | undefined;
   readonly onOpenGoal?: (spaceId: SpaceId, goalId: GoalId) => void;
@@ -575,6 +579,16 @@ export function ActionDetailSurface({
   const t3Threads = useT3ThreadShells();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
+  // A native panel can stay mounted while closing or behind a settings page.
+  const modalOpen = useMatches({
+    select: (matches) => matches.some((match) => isAppModalPage(match.pathname)),
+  });
+  const panelActive = useRightPanelStore((s) => {
+    if (!threadRef) return true;
+    const panel = s.byThreadKey[scopedThreadKey(threadRef)];
+    return !!panel?.isOpen && panel.activeSurfaceId === "echo-actions";
+  });
+  const hidden = background || modalOpen || !panelActive;
 
   const action = state.actions.get(actionId) ?? null;
   const { canAsk, canSavePermission, automation, replyHeld } = useActionPermissions(action);
@@ -584,14 +598,22 @@ export function ActionDetailSurface({
   const handleResolveOption = async (
     optionId: string,
     stopItems?: readonly ReportItemSelection[],
-  ) => {
-    if (!action || busy || !acceptsActionReply(action, { optionId })) return;
-    if (submitting.current) return;
+    commit?: ReportCommit,
+  ): Promise<boolean> => {
+    if (
+      !action ||
+      busy ||
+      hidden ||
+      !acceptsActionReply(action, { optionId }) ||
+      submitting.current
+    )
+      return false;
     submitting.current = true;
     setBusy(true);
     try {
       const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: action.id,
+        ...reportCommitFields(action, commit),
         resolution: {
           optionId,
           ...(stopItems?.length ? { stopItems } : {}),
@@ -601,28 +623,35 @@ export function ActionDetailSurface({
         },
       });
       sideChat.clearAttached();
-      if (approvedAssistance(saved)) return;
+      if (approvedAssistance(saved)) return true;
       toastManager.add(
-        reportStopNotice(saved) ??
+        reportStopNotice(saved, commit) ??
           (saved.deliveryId
             ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
             : { title: "Action resolved", description: action.ask, type: "success" }),
       );
+      return true;
     } catch (err) {
       toastManager.add({
         title: "Couldn't resolve Action",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
+      return false;
     } finally {
       submitting.current = false;
       setBusy(false);
     }
   };
 
-  const reports = useReportDecision(action, busy || replyHeld, (_, payload) =>
-    handleResolveOption(payload.optionId, payload.stopItems),
-  );
+  const reports = useReportDecision({
+    action,
+    background: hidden,
+    disabled: busy || replyHeld,
+    submit: (_, payload, commit) =>
+      handleResolveOption(payload.optionId, payload.stopItems, commit),
+  });
+  const controlsDisabled = busy || hidden || reports.disabled;
 
   if (!action) {
     return (
@@ -656,7 +685,7 @@ export function ActionDetailSurface({
   const statusPill = actionStatusPill(action);
 
   const handleSnooze = async (preset: SnoozePreset) => {
-    if (busy) return;
+    if (controlsDisabled) return;
     const wasSnoozed = action.status === "snoozed";
     if (submitting.current) return;
     submitting.current = true;
@@ -683,7 +712,7 @@ export function ActionDetailSurface({
   };
 
   const handleWake = async () => {
-    if (busy) return;
+    if (controlsDisabled) return;
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
@@ -703,7 +732,7 @@ export function ActionDetailSurface({
   };
 
   const handleDismiss = async () => {
-    if (busy) return;
+    if (controlsDisabled) return;
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
@@ -754,6 +783,7 @@ export function ActionDetailSurface({
             <Button
               variant="ghost-muted"
               size="xs"
+              disabled={controlsDisabled}
               onClick={() => onDiscussInChat(formatDiscussActionPrompt(action))}
             >
               <MessageSquarePlusIcon className="size-3.5" />
@@ -878,8 +908,8 @@ export function ActionDetailSurface({
                   action={action}
                   canSavePermission={canSavePermission}
                   automation={automation}
-                  disabled={busy}
-                  onChoose={(id) => void handleResolveOption(id)}
+                  disabled={controlsDisabled}
+                  onChoose={(id) => reports.onChoose(action, id)}
                   onOpenThread={() => {
                     if (action.environmentId && action.threadId) {
                       void navigate({
@@ -907,7 +937,12 @@ export function ActionDetailSurface({
                     <div className="rounded-md bg-muted px-2.5 py-2 text-xs">
                       <div className="flex items-center justify-between gap-2 font-medium">
                         Attached to your answer
-                        <Button size="xs" variant="ghost-muted" onClick={sideChat.clearAttached}>
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          disabled={controlsDisabled}
+                          onClick={sideChat.clearAttached}
+                        >
                           Remove
                         </Button>
                       </div>
@@ -923,10 +958,7 @@ export function ActionDetailSurface({
                         key={opt.id}
                         type="button"
                         disabled={
-                          busy ||
-                          replyHeld ||
-                          reports.loading ||
-                          optionOnHold(action, opt, automation)
+                          controlsDisabled || replyHeld || optionOnHold(action, opt, automation)
                         }
                         onClick={() => reports.onChoose(action, opt.id)}
                         className={cn(
@@ -963,19 +995,19 @@ export function ActionDetailSurface({
 
               <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2">
                 <SnoozeMenu
-                  disabled={busy}
+                  disabled={controlsDisabled}
                   dueAt={linkedGoal?.dueAt ?? null}
                   action={action}
                   side="bottom"
                   align="start"
                   showShortcut={false}
-                  triggerRender={<Button variant="outline" size="xs" disabled={busy} />}
+                  triggerRender={<Button variant="outline" size="xs" disabled={controlsDisabled} />}
                   onSelectPreset={(preset) => void handleSnooze(preset)}
                 />
                 <Button
                   variant="ghost-muted"
                   size="xs"
-                  disabled={busy}
+                  disabled={controlsDisabled}
                   onClick={() => void handleDismiss()}
                 >
                   <XIcon className="size-3" />
@@ -995,19 +1027,19 @@ export function ActionDetailSurface({
                 Wakes automatically if the thread changes, or wake it now to answer.
               </p>
               <div className="flex flex-wrap items-center gap-1.5">
-                <Button size="xs" disabled={busy} onClick={() => void handleWake()}>
+                <Button size="xs" disabled={controlsDisabled} onClick={() => void handleWake()}>
                   {busy ? <Spinner size="xs" /> : <AlarmClockIcon className="size-3" />}
                   <span>Wake now</span>
                 </Button>
                 <SnoozeMenu
-                  disabled={busy}
+                  disabled={controlsDisabled}
                   dueAt={linkedGoal?.dueAt ?? null}
                   action={action}
                   side="bottom"
                   align="start"
                   showShortcut={false}
                   triggerLabel="Change time"
-                  triggerRender={<Button variant="outline" size="xs" disabled={busy} />}
+                  triggerRender={<Button variant="outline" size="xs" disabled={controlsDisabled} />}
                   onSelectPreset={(preset) => void handleSnooze(preset)}
                 />
               </div>
@@ -1065,7 +1097,7 @@ export function ActionDetailSurface({
               ) : null}
 
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                <ActionRecovery action={action} disabled={busy} />
+                <ActionRecovery action={action} disabled={controlsDisabled} />
               </div>
             </div>
           ) : (
@@ -1073,7 +1105,7 @@ export function ActionDetailSurface({
               <p className="font-medium text-foreground">
                 {action.status === "dismissed" ? "Action dismissed" : "Action expired"}
               </p>
-              <ActionRecovery action={action} disabled={busy} />
+              <ActionRecovery action={action} disabled={controlsDisabled} />
             </div>
           )}
 
@@ -1089,13 +1121,15 @@ export function ActionDetailSurface({
 
           {/* Persisted Ask-first Q&A + Thread Side-Chat link */}
           {decision !== "manual" && (
-            <AskFirst
-              sideChat={sideChat}
-              readOnly={!canAsk}
-              canAttach={
-                isOpen && !decision && action.options.length > 0 && action.steps.length === 0
-              }
-            />
+            <fieldset className="contents" disabled={controlsDisabled}>
+              <AskFirst
+                sideChat={sideChat}
+                readOnly={!canAsk}
+                canAttach={
+                  isOpen && !decision && action.options.length > 0 && action.steps.length === 0
+                }
+              />
+            </fieldset>
           )}
         </div>
       </ScrollArea>
@@ -1109,6 +1143,18 @@ export function ActionDetailSurface({
  * drill-down into `ActionDetailSurface` and `"Discuss in orchestrator"`.
  */
 export function ThreadActionsSurface({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const { activeHostEnvironmentId } = useEcho();
+  // Native panels can reuse the same slot across threads. Never carry a pending
+  // decision or a selected Action into another worker's panel.
+  return (
+    <ThreadActionPanel
+      key={JSON.stringify([activeHostEnvironmentId, scopedThreadKey(threadRef)])}
+      threadRef={threadRef}
+    />
+  );
+}
+
+function ThreadActionPanel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const key = useVisitKey(threadRef, null);
   const [selectedActionId, setSelectedActionId] = useState<ActionId | null>(
     () => detailVisits.get(key) ?? null,

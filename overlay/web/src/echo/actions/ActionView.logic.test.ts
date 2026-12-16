@@ -12,7 +12,14 @@ import type {
   ThreadId,
   WorkerResult,
 } from "@echo/contracts";
-import { canRestartItem, decisionReports, reportItemKey, selectedItems } from "./reportItems";
+import {
+  canRestartItem,
+  decisionReports,
+  reportCommitFields,
+  reportItemKey,
+  reportStopNotice,
+  selectedItems,
+} from "./reportItems";
 import { itemAction, itemProgress } from "../orchestrator/work";
 import { assistanceWorker, sharedTabs } from "./sharedBrowser";
 import {
@@ -226,6 +233,18 @@ describe("human decisions on worker reports", () => {
   };
   const state = emptyEchoState();
 
+  it("checks the displayed decision even if the follow-up lookup failed", () => {
+    expect(reportCommitFields(review)).toEqual({});
+    expect(reportCommitFields(review, { reportVersion: undefined, answerOnly: true })).toEqual({
+      expectedDecision: {
+        ask: review.ask,
+        summary: review.summary,
+        options: review.options,
+        recommendation: review.recommendation,
+      },
+    });
+  });
+
   it("links outstanding approvals without letting them stop report items", () => {
     const item = { ...blocker, canStop: false };
     for (const status of ["open", "snoozed"] as const) {
@@ -266,6 +285,47 @@ describe("human decisions on worker reports", () => {
     expect(decisionReports(state, { ...review, source: "t3_request" }, [report])).toEqual([]);
     expect(decisionReports(state, { ...review, kind: "approval" }, [report])).toEqual([]);
     expect(decisionReports(state, { ...resolved, resolvedBy: "echo" }, [report])).toEqual([]);
+  });
+
+  it("distinguishes an explicit answer-only decision from an ordinary reply and an exact stop count", () => {
+    expect(reportStopNotice(resolved)).toBeNull();
+    expect(reportStopNotice(resolved, { reportVersion: "empty", answerOnly: false })).toBeNull();
+    expect(reportStopNotice(resolved, { reportVersion: undefined, answerOnly: true })?.title).toBe(
+      "Answer saved · No follow-ups stopped",
+    );
+    expect(
+      reportStopNotice({
+        ...resolved,
+        resolution: {
+          optionId: "choice",
+          stopItems: [
+            { resultId: "first", revision: 1, itemIds: ["a", "b"] },
+            { resultId: "second", revision: 2, itemIds: ["c"] },
+          ],
+        },
+      })?.title,
+    ).toBe("Decision saved · 3 items stopped");
+  });
+
+  it("keeps the original pending items with their saved decision without granting new stop rights", () => {
+    const saved = { ...task, linkedToDecision: true };
+    const otherDecision = {
+      ...blocker,
+      disposition: { ...blocker.disposition, reference: "another" },
+      linkedToDecision: true,
+    };
+    const sibling = { ...task, id: "sibling" };
+    const current = { ...report, revision: 1, items: [saved, otherDecision, sibling] };
+    const history = decisionReports(state, resolved, [current]);
+    expect(history[0]?.items).toEqual([saved, otherDecision]);
+    expect(decisionReports(state, resolved, [current], true)[0]?.items).toEqual([sibling]);
+    expect(decisionReports(state, review, [current])).toEqual([]);
+    expect(selectedItems(resolved, history, new Set([reportItemKey(current, saved)]))).toEqual([
+      { resultId: "archived", revision: 1, itemIds: ["task"] },
+    ]);
+    expect(
+      selectedItems(resolved, history, new Set([reportItemKey(current, otherDecision)])),
+    ).toBeNull();
   });
 
   it("selects only the requested archived task and rejects stale or partial selections", () => {
@@ -758,6 +818,13 @@ describe("ActionView.logic", () => {
     expect(canBeginAction(pending, pending, false)).toBe(true);
     expect(canBeginAction(pending, pending, true)).toBe(false);
     expect(canBeginAction({ ...pending, rank: 0 }, pending, false)).toBe(true);
+    expect(canBeginAction({ ...pending, options: [...pending.options] }, pending, false)).toBe(
+      true,
+    );
+    expect(canBeginAction({ ...pending, summary: "Changed context" }, pending, false)).toBe(false);
+    expect(
+      canBeginAction({ ...pending, options: [{ id: "other", label: "Changed" }] }, pending, false),
+    ).toBe(false);
     expect(canBeginAction(makeAction("different"), pending, false)).toBe(false);
     expect(canBeginAction({ ...pending, payloadDigest: "changed" }, pending, false)).toBe(false);
     for (const status of ["resolved", "expired", "snoozed", "dismissed"] as const) {

@@ -41,20 +41,28 @@ export type PreviewState = Pick<
   "listLoaded" | "serverEpoch" | "sessions" | "closingTabIds" | "suppressedTabIds"
 >;
 
+export type BrowserTab = PreviewState["sessions"][string];
+
+export function isHelperTab(tab: BrowserTab, ref: ScopedThreadRef) {
+  // The preview broker keys ownership by the MCP credential's session ID.
+  // The thread projection carries a separate provider runtime session ID.
+  const owner = tab.automationOwner?.split("\u0000");
+  return (
+    tab.threadId === ref.threadId &&
+    tab.runtime === "server" &&
+    owner?.length === 3 &&
+    owner[0] === ref.environmentId &&
+    !!owner[1]?.trim() &&
+    owner[2] === ref.threadId &&
+    tab.reveal !== false
+  );
+}
+
 export function sharedTabs(state: PreviewState, ref: ScopedThreadRef, epoch: string | null) {
   if (!epoch || !state.listLoaded || state.serverEpoch !== epoch) return [];
   return Object.values(state.sessions).filter((tab) => {
-    // The preview broker keys ownership by the MCP credential's session ID.
-    // The thread projection carries a separate provider runtime session ID.
-    const owner = tab.automationOwner?.split("\u0000");
     return (
-      tab.threadId === ref.threadId &&
-      tab.runtime === "server" &&
-      owner?.length === 3 &&
-      owner[0] === ref.environmentId &&
-      !!owner[1]?.trim() &&
-      owner[2] === ref.threadId &&
-      tab.reveal !== false &&
+      isHelperTab(tab, ref) &&
       !state.closingTabIds.has(tab.tabId) &&
       !state.suppressedTabIds.has(tab.tabId)
     );

@@ -8,9 +8,11 @@ import {
   type WorkerResult,
 } from "@echo/contracts";
 import { ListChecksIcon, RotateCcwIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { canBeginAction } from "./ActionView.logic";
 import { useEcho, type EchoContextValue } from "../EchoProvider";
 import { useCanOperateAutomation } from "../orchestrator/AutomationControls";
+import { itemProgress } from "../orchestrator/work";
 import {
   Button,
   Checkbox,
@@ -30,14 +32,17 @@ import {
   canStopItem,
   decisionReports,
   reportItemKey,
+  reportsForChoice,
   selectedItems,
   type DecisionReport,
+  type ReportCommit,
 } from "./reportItems";
 
 type Submit = (
   action: Action,
   payload: { readonly optionId: string; readonly stopItems?: readonly ReportItemSelection[] },
-) => Promise<void>;
+  commit?: ReportCommit,
+) => Promise<boolean>;
 
 type ReportClient = Pick<
   EchoContextValue,
@@ -90,65 +95,201 @@ function useReports(client: ReportClient, action: Action | null, includePending 
   };
 }
 
-/** Shared by the Action page, the side panel and Orbit, including keyboard choices.
- * The ordinary reply path remains unchanged unless this option has linked work. */
-export function useReportDecision(
-  action: Action | null,
-  disabled: boolean,
-  submit: Submit,
-  background = false,
-) {
+interface OptionChoice {
+  readonly key: string;
+  readonly optionId: string;
+  readonly phase: "checking" | "ready" | "saving" | "refreshing" | "submitting";
+  readonly work?: OrchestratorWork;
+  readonly afterFailure?: boolean;
+}
+
+interface DecisionOptions {
+  readonly action: Action | null;
+  readonly disabled: boolean;
+  readonly submit: Submit;
+  readonly background?: boolean;
+  readonly validateRule?: (action: Action) => { readonly ok: boolean };
+}
+
+export function useReportDecision(options: DecisionOptions) {
   const canOperate = useCanOperateAutomation();
   const client = useEcho();
+  return useHostReportDecision(client, canOperate, options);
+}
+
+/** Look up the links when an option is chosen. A worker can add a link without
+ * changing the Action, and the server checks the returned version at commit. */
+export function useHostReportDecision(
+  client: ReportClient,
+  canOperate: boolean,
+  { action, disabled, submit, background = false, validateRule }: DecisionOptions,
+) {
   const eligible = action && !background && isReportDecision(action) ? action : null;
   const pending = eligible?.status === "open" && canOperate ? eligible : null;
-  const linked = useReports(client, pending);
-  const reports = pending ? decisionReports(client.state, pending, linked.results) : [];
-  const [choice, setChoice] = useState<{ key: string; optionId: string }>();
   const key = JSON.stringify([
+    client.activeHostEnvironmentId,
+    canOperate,
     eligible?.id,
     eligible?.spaceId,
     eligible?.createdAt,
     eligible?.status,
-    eligible?.resolvedAt,
+    eligible?.payloadDigest,
     eligible?.resolution?.optionId,
     eligible?.ask,
+    eligible?.summary,
+    eligible?.recommendation?.suggestedRule,
     eligible?.options,
   ]);
-  const option = choice?.key === key && pending?.options.find((o) => o.id === choice.optionId);
+  const [choice, setChoice] = useState<OptionChoice>();
+  if (choice && (choice.key !== key || (disabled && choice.phase === "checking"))) {
+    setChoice(undefined);
+  }
+  const current = choice?.key === key ? choice : undefined;
+  const option = current && pending?.options.find((o) => o.id === current.optionId);
+  const request = useRef<OptionChoice | null>(null);
+  const latest = useRef({ echo: client, disabled, submit, validateRule });
+  useLayoutEffect(() => {
+    latest.current = { echo: client, disabled, submit, validateRule };
+    if (disabled && request.current?.phase === "checking") request.current = null;
+  });
+  useLayoutEffect(() => {
+    return () => {
+      if (request.current?.key === key) request.current = null;
+    };
+  }, [key]);
+
+  function close() {
+    request.current = null;
+    setChoice(undefined);
+  }
+  function show(next: OptionChoice) {
+    request.current = next;
+    setChoice(next);
+  }
+  async function save(
+    target: Action,
+    intent: OptionChoice,
+    selection: readonly ReportItemSelection[],
+    version?: string,
+    implicit = false,
+  ) {
+    if (request.current !== intent || latest.current.disabled) return;
+    if (latest.current.validateRule?.(target).ok === false) return close();
+    const saving: OptionChoice = { ...intent, phase: implicit ? "submitting" : "saving" };
+    show(saving);
+    const saved = await latest.current.submit(
+      target,
+      {
+        optionId: intent.optionId,
+        ...(selection.length ? { stopItems: selection } : {}),
+      },
+      { reportVersion: version, answerOnly: !implicit && selection.length === 0 },
+    );
+    if (request.current !== saving) return;
+    if (saved) close();
+    else await checkLinks(target, intent.optionId, implicit ? "implicit-failed" : "refresh");
+  }
+  async function checkLinks(
+    target: Action,
+    optionId: string,
+    reason: "choose" | "implicit-failed" | "refresh" = "choose",
+  ) {
+    const afterFailure = reason !== "choose";
+    const checking: OptionChoice = {
+      key,
+      optionId,
+      phase: afterFailure ? "refreshing" : "checking",
+      afterFailure,
+    };
+    show(checking);
+    let work: OrchestratorWork | undefined;
+    const { rpc, status, activeHostEnvironmentId } = latest.current.echo;
+    if (status === "connected" && activeHostEnvironmentId) {
+      try {
+        work = await rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, {
+          spaceId: target.spaceId,
+          actionId: target.id,
+        });
+      } catch {
+        // The person can explicitly retry or save an answer without stopping anything.
+      }
+    }
+    if (request.current !== checking) return;
+    const fresh = latest.current;
+    if (!afterFailure && fresh.disabled) return close();
+    const ready: OptionChoice = { ...checking, phase: "ready", ...(work ? { work } : {}) };
+    if (
+      work &&
+      fresh.echo.status === "connected" &&
+      reportsForChoice(fresh.echo.state, target, work)?.length === 0
+    ) {
+      if (reason === "implicit-failed") return close();
+      if (!afterFailure) return save(target, checking, [], work.reportVersion, true);
+    }
+    show(ready);
+  }
+
+  const reports =
+    current?.work && pending && client.status === "connected"
+      ? reportsForChoice(client.state, pending, current.work)
+      : null;
   return {
-    loading: linked.loading,
+    loading: !!current,
+    disabled: !!current || (eligible?.status === "open" && !canOperate),
     onChoose: (target: Action, optionId: string) => {
-      if (disabled || linked.loading) return;
-      if (pending?.id === target.id && reports.length) setChoice({ key, optionId });
-      else void submit(target, { optionId });
+      if (disabled || background || request.current || !canBeginAction(action, target, false))
+        return;
+      if (!eligible) {
+        void submit(target, { optionId });
+        return;
+      }
+      if (!pending || !pending.options.some((item) => item.id === optionId)) return;
+      if (validateRule && !validateRule(pending).ok) return;
+      void checkLinks(pending, optionId);
     },
     controls:
       eligible?.status === "resolved" ? (
         <ReportHistory key={key} client={client} action={eligible} canOperate={canOperate} />
-      ) : pending && option ? (
-        <ReportItemsDialog
-          key={key}
-          action={pending}
-          optionLabel={option.label}
-          reports={reports}
-          disabled={disabled}
-          close={() => setChoice(undefined)}
-          onSubmit={(selection) => {
-            setChoice(undefined);
-            void submit(pending, {
-              optionId: option.id,
-              ...(selection.length ? { stopItems: selection } : {}),
-            }).then(linked.reload);
-          }}
-        />
-      ) : linked.error ? (
+      ) : eligible?.status === "open" && !canOperate ? (
         <p role="status" className="my-2 text-xs text-muted-foreground">
-          Linked items are unavailable. You can still answer.{" "}
-          <Button size="xs" variant="outline" onClick={linked.reload}>
-            Retry
-          </Button>
+          You need permission to operate this workspace to answer this Action.
         </p>
+      ) : pending && option && current ? (
+        current.phase === "submitting" ? null : current.phase === "checking" ? (
+          <p role="status" className="my-2 text-xs text-muted-foreground">
+            Checking follow-ups…{" "}
+            <Button size="xs" variant="outline" onClick={close}>
+              Cancel
+            </Button>
+          </p>
+        ) : (
+          <ReportItemsDialog
+            key={key}
+            action={pending}
+            optionLabel={option.label}
+            reports={reports ?? []}
+            disabled={disabled || current.phase === "saving" || client.status !== "connected"}
+            saving={current.phase === "saving"}
+            loading={current.phase === "refreshing"}
+            retry={
+              reports === null
+                ? () => {
+                    if (
+                      request.current === current &&
+                      current.phase === "ready" &&
+                      !latest.current.disabled
+                    )
+                      void checkLinks(pending, option.id, "refresh");
+                  }
+                : undefined
+            }
+            afterFailure={!!current.afterFailure}
+            close={close}
+            onSubmit={(selection) =>
+              void save(pending, current, selection, current.work?.reportVersion)
+            }
+          />
+        )
       ) : null,
   };
 }
@@ -166,6 +307,7 @@ export function ReportHistory({
   const [other, setOther] = useState(false);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
+  const [submitted, setSubmitted] = useState(0);
   const reports = useReports(client, open ? action : null, other);
   const optionId = action.resolution?.optionId;
   const option = action.options.find((item) => item.id === optionId);
@@ -188,6 +330,7 @@ export function ReportHistory({
         operation,
         ...selection,
       });
+      setSubmitted((count) => count + 1);
       setOther(false);
       toastManager.add({
         title:
@@ -229,10 +372,12 @@ export function ReportHistory({
       </Button>
       {open && (
         <ReportItemsDialog
+          key={submitted}
           action={action}
           optionLabel={option.label}
           reports={decisionReports(client.state, action, reports.results, other)}
           disabled={busy || !canOperate}
+          saving={busy}
           loading={reports.loading}
           retry={reports.error ? reports.reload : undefined}
           toggleOther={canOperate ? toggleOther : undefined}
@@ -256,8 +401,10 @@ export function ReportItemsDialog({
   optionLabel,
   reports,
   disabled,
+  saving = false,
   loading,
   retry,
+  afterFailure = false,
   toggleOther,
   other,
   close,
@@ -268,8 +415,10 @@ export function ReportItemsDialog({
   readonly optionLabel: string;
   readonly reports: readonly DecisionReport[];
   readonly disabled: boolean;
+  readonly saving?: boolean;
   readonly loading?: boolean;
   readonly retry?: (() => void) | undefined;
+  readonly afterFailure?: boolean;
   readonly toggleOther?: (() => void) | undefined;
   readonly other?: boolean;
   readonly close: () => void;
@@ -280,13 +429,23 @@ export function ReportItemsDialog({
   const selection = selectedItems(action, reports, checked);
   const history = action.status === "resolved";
   const locked = disabled || loading || !!retry;
-  const count = checked.size;
+  const available = new Set(
+    reports.flatMap((report) =>
+      report.items
+        .filter((item) => canStopItem(action, item))
+        .map((item) => reportItemKey(report, item)),
+    ),
+  );
+  const retained = new Set([...checked].filter((key) => available.has(key)));
+  const count = retained.size;
+  const outdated = count !== checked.size;
   const stop = count > 0;
+  const allowUnchecked = !history && !!retry && !loading && !disabled && checked.size === 0;
   return (
     <Dialog
       open
       onOpenChange={(next) => {
-        if (!next) close();
+        if (!next && !saving) close();
       }}
     >
       <DialogPopup className="max-w-lg">
@@ -299,8 +458,8 @@ export function ReportItemsDialog({
                 : "Stop any follow-ups?"}
           </DialogTitle>
           <DialogDescription>
-            Echo stops reminders and retries only for items you select. A stop leaves running
-            workers and Goal checks unchanged.
+            Check the reminders and retries you want to stop. Unchecked items can come back. Running
+            workers and Goal checks stay unchanged.
             {history && " Restarting an item returns it to Echo’s queue."}
           </DialogDescription>
         </DialogHeader>
@@ -320,12 +479,35 @@ export function ReportItemsDialog({
                 Select items from one report at a time.
               </p>
             )}
+            {!history && !loading && !retry && available.size > 0 && (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span role="status" className="text-muted-foreground">
+                  {count} of {available.size} selected to stop
+                </span>
+                {available.size > 1 && !outdated && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={locked}
+                    onClick={() => setChecked(count === available.size ? new Set() : available)}
+                  >
+                    {count === available.size ? "Clear selection" : "Select all"}
+                  </Button>
+                )}
+              </div>
+            )}
             {loading ? (
               <p role="status">Loading report items…</p>
             ) : retry ? (
               <p role="status">
-                Couldn't load the reports.{" "}
-                <Button size="xs" variant="outline" onClick={retry}>
+                Couldn't verify all follow-ups.{" "}
+                {allowUnchecked && "Saving the answer alone will leave every follow-up active. "}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={saving || (!history && disabled)}
+                  onClick={retry}
+                >
                   Retry
                 </Button>
               </p>
@@ -372,6 +554,14 @@ export function ReportItemsDialog({
                             {item.text}
                           </span>
                         </label>
+                        {history && !canStop && !item.userDecisions?.length && (
+                          <p className="text-xs text-muted-foreground">
+                            {item.disposition?.kind === "blocked" &&
+                            item.disposition.reference !== action.id
+                              ? "Waiting on another Action"
+                              : itemProgress(item, null)}
+                          </p>
+                        )}
                         {item.userDecisions?.map((decision) => (
                           <p
                             key={JSON.stringify([
@@ -408,21 +598,47 @@ export function ReportItemsDialog({
                 </fieldset>
               ))
             )}
-            {!selection && (
-              <p role="status" className="text-xs text-warning-foreground">
-                Review your selection or reopen the report to see the latest items.
+            {!loading && !retry && outdated ? (
+              <div role="alert" className="text-xs text-warning-foreground">
+                Some selected items changed. Review the current list before saving.{" "}
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={locked}
+                  onClick={() => setChecked(retained)}
+                >
+                  Clear outdated checks
+                </Button>
+              </div>
+            ) : !loading && !retry && !selection ? (
+              <p role="alert" className="text-xs text-warning-foreground">
+                Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By
+                you.
               </p>
+            ) : (
+              afterFailure &&
+              !loading &&
+              !retry && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  Follow-ups refreshed. Review your selection before saving.
+                </p>
+              )
             )}
           </div>
         </DialogPanel>
         <DialogFooter>
-          <DialogClose render={<Button variant="outline">{history ? "Close" : "Cancel"}</Button>} />
+          <DialogClose
+            render={
+              <Button variant="outline" disabled={saving}>
+                {history ? "Close" : "Cancel"}
+              </Button>
+            }
+          />
           {(!history || stop) && (
             <Button
-              disabled={locked || !selection}
+              disabled={disabled || loading || (!!retry && !allowUnchecked) || !selection}
               onClick={() => {
-                if (!selection || locked) return;
-                if (history) setChecked(new Set());
+                if (!selection || disabled || loading || (retry && !allowUnchecked)) return;
                 onSubmit(selection);
               }}
             >

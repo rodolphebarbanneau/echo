@@ -18,6 +18,7 @@ import { ensureWebRoutes, resolveVpBinary } from "../shared/toolchain.ts";
 import { REPO_ROOT, BUILD_DIR } from "../shared/paths.ts";
 
 const ECHO_LINT_PATHS: ReadonlyArray<string> = [
+  "packages/client-runtime/src/preview/echoPaint.ts",
   "apps/web/src/echo",
   "apps/web/src/components/chat/EchoComposerOptions.browser.test.tsx",
   ...Fs.readdirSync(Path.join(REPO_ROOT, "overlay", "web", "src", "routes"))

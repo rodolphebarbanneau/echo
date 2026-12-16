@@ -400,6 +400,47 @@ it.each([undefined, "booking" as ProjectId])(
   },
 );
 
+it.each(["open", "manual", "dismissed", "expired", "other project"] as const)(
+  "keeps late private setup updates scoped to the original proposal (%s)",
+  (scenario) => {
+    const project = "booking" as ProjectId;
+    const { store, spaceId, environmentId, inbox, capture, event } = fixture(project);
+    capture("first", "Blocked by missing credentials.");
+    const original = store.actions.listActions()[0]!;
+    expect(original).toMatchObject({ kind: "approval", threadId: null });
+    const projectId = scenario === "other project" ? ("backup" as ProjectId) : project;
+    if (projectId !== project) store.addSpaceProject("test", spaceId, environmentId, projectId);
+    if (scenario === "manual")
+      store.actions.updateAction("test", {
+        ...original,
+        status: "resolved",
+        resolution: { optionId: "manual" },
+      });
+    if (scenario === "dismissed" || scenario === "expired")
+      store.actions.updateAction("test", { ...original, status: scenario });
+    // A later native projection can change the title, so a hash based on
+    // the helper prompt alone cannot identify the original proposal.
+    const update = {
+      ...event("second", "run_settled", {
+        projectId,
+        status: "completed",
+        latestReply: "Requires sign-in.",
+      }),
+      runId: "first" as RunId,
+    };
+    store.recordFleetEvent(update);
+    inbox.capture(spaceId, update, "Renamed travel planner");
+    const late = inbox
+      .read(spaceId, "first")
+      .items.find((item) => item.text === "Requires sign-in.");
+    const reference = late?.disposition?.reference;
+    expect(reference).toBeTruthy();
+    const fresh = scenario === "expired" || scenario === "other project";
+    expect(reference === original.id).toBe(!fresh);
+    expect(store.actions.listActions()).toHaveLength(fresh ? 2 : 1);
+  },
+);
+
 it("keeps a reused setup snoozed across new blockers in both extraction passes", () => {
   const { store, capture } = fixture();
   capture("first", "Blocked by missing credentials.");

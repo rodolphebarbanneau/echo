@@ -3533,7 +3533,8 @@ describe("Orchestrator handoffs", () => {
         task,
       }) as Promise<{ actionId: string }>;
     await expect(offer("token=private")).rejects.toThrow(/private values/);
-    const first = await offer("Open the settings page.");
+    const task = "Open the settings page.\n\nMachine: staging. Confirm the display.";
+    const first = await offer(task);
     await expect(
       engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.actionsResolve, {
         actionId: first.actionId,
@@ -3542,9 +3543,11 @@ describe("Orchestrator handoffs", () => {
     ).rejects.toMatchObject({ code: "invalid_input" });
     await answer(first.actionId, "manual");
     expect(executedEffects).toHaveLength(0);
-    expect(engine.store.actions.findActionByDedupeKey(`handoff:${first.actionId}`)?.status).toBe(
-      "open",
-    );
+    expect(engine.store.actions.findActionByDedupeKey(`handoff:${first.actionId}`)).toMatchObject({
+      status: "open",
+      summary: task,
+      effect: null,
+    });
     const approved = await offer("Show the dashboard.");
     await answer(approved.actionId, "approve");
     expect(executedEffects).toMatchObject([

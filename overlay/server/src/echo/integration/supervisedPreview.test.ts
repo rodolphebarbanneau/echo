@@ -6,7 +6,7 @@ import * as ServerBrowserPage from "../../preview/ServerBrowserPage.ts";
 import { BrowserControlInterrupted, SessionControl } from "../../preview/SessionControl.ts";
 import {
   bindSupervisedViewer,
-  supervisedFrameAck,
+  supervisedDisplay,
   invalidateViewer,
   previewControlsDenied,
   registerLegacyAssistance,
@@ -26,16 +26,26 @@ const snapshot: PreviewAutomationRequest = {
   input: {},
 };
 
-function visibleViewer() {
-  const viewer = { paused: false, canOperate: true };
+function supervisedFrameAck(output: object) {
+  const display = supervisedDisplay(output);
+  const sequence = display?.sent();
+  return sequence && display ? () => display.receive({ type: "echoPainted", sequence }) : undefined;
+}
+
+function visibleViewer(
+  tab: Parameters<typeof bindSupervisedViewer>[2] & {
+    viewers: Set<{ paused: boolean; canOperate: boolean }>;
+  },
+  viewer = { paused: false, canOperate: true },
+) {
   const output = {};
-  bindSupervisedViewer(output, viewer);
+  tab.viewers.add(viewer);
+  bindSupervisedViewer(output, viewer, tab);
   supervisedFrameAck(output)?.();
-  return viewer;
 }
 function makeTab(tabId: string, agent: string | null = agentSessionId) {
-  const viewer = visibleViewer();
-  return {
+  const viewer = { paused: false, canOperate: true };
+  const tab = {
     threadId,
     tabId,
     control: new SessionControl(agent),
@@ -43,6 +53,8 @@ function makeTab(tabId: string, agent: string | null = agentSessionId) {
     viewers: new Set([viewer]),
     viewer,
   };
+  visibleViewer(tab, viewer);
+  return tab;
 }
 
 type TestTab = ReturnType<typeof makeTab>;
@@ -153,6 +165,105 @@ it("reports hidden status without looking up the page or disclosing other sessio
   expect(execute).not.toHaveBeenCalled();
 });
 
+it("distinguishes a missing or ambiguous tab from a disconnected display", async () => {
+  const tabs = tabMap(makeTab("other-user", "another-session"));
+  const dispatch = withSupervision(tabs, vi.fn());
+  const request = { ...snapshot, operation: "status" } as const;
+  await expect(dispatch(request, deadline)).resolves.toMatchObject({
+    tabs: [],
+    visible: false,
+    notVisibleReason: expect.stringContaining("no shared tab"),
+  });
+  for (const id of ["first", "second"]) {
+    const tab = makeTab(id);
+    tabs.set(key(tab), tab);
+  }
+  await expect(dispatch(request, deadline)).resolves.toMatchObject({
+    tabId: null,
+    visible: false,
+    notVisibleReason: expect.stringContaining("Several tabs"),
+  });
+  await expect(
+    dispatch({ ...request, tabIdExplicit: true, tabId: "gone" }, deadline),
+  ).resolves.toMatchObject({
+    tabId: null,
+    visible: false,
+    notVisibleReason: expect.stringContaining("no longer available"),
+  });
+});
+
+it("waits for the exact tab's first interactive frame on an explicit check", async () => {
+  const tab = makeTab("target");
+  tab.viewers.clear();
+  const other = makeTab("other");
+  const execute = vi.fn();
+  const dispatch = withSupervision(tabMap(tab, other), execute);
+  const request = {
+    ...snapshot,
+    operation: "status",
+    tabId: tab.tabId,
+    tabIdExplicit: true,
+  } as const;
+  const settled = vi.fn();
+  vi.useFakeTimers();
+  try {
+    const pending = dispatch(request, performance.now() + 15_000).then(settled);
+    visibleViewer(other);
+    const viewer = { canOperate: false, paused: false };
+    const stream = {};
+    tab.viewers.add(viewer);
+    bindSupervisedViewer(stream, viewer, tab);
+    expect(supervisedFrameAck(stream)).toBeUndefined();
+    viewer.canOperate = true;
+    const stale = supervisedFrameAck(stream);
+    invalidateViewer(viewer);
+    stale?.();
+    const acknowledge = supervisedFrameAck(stream);
+    await expect(dispatch({ ...request, tabIdExplicit: false }, deadline)).resolves.toMatchObject({
+      visible: false,
+      notVisibleReason: expect.stringContaining("Actions → By you"),
+    });
+    expect(settled).not.toHaveBeenCalled();
+    acknowledge?.();
+    await pending;
+    expect(settled).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ visible: true, tabId: tab.tabId }),
+    );
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("bounds the wait and revalidates the original tab and session before reporting visibility", async () => {
+  vi.useFakeTimers();
+  try {
+    const tab = makeTab("target");
+    tab.viewers.clear();
+    const tabs = tabMap(tab);
+    const dispatch = withSupervision(tabs, vi.fn());
+    const request = {
+      ...snapshot,
+      operation: "status",
+      tabId: tab.tabId,
+      tabIdExplicit: true,
+    } as const;
+    const waiting = dispatch(request, performance.now() + 15_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(waiting).resolves.toMatchObject({
+      visible: false,
+      notVisibleReason: expect.stringContaining("No viewer is connected"),
+    });
+    const disconnected = dispatch(request, performance.now() + 1_000);
+    tabs.set(key(tab), makeTab("target", "other-session"));
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(disconnected).resolves.toMatchObject({ visible: false, tabId: null, tabs: [] });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("opens only a blank revealed tab and redacts the adapter's page data until a viewer connects", async () => {
   const tabs = tabMap();
   const tab = makeTab("new");
@@ -202,7 +313,7 @@ it("refuses recording even with an active display", async () => {
 
 it("keeps a continuously visible viewer and strips native page data from navigation status", async () => {
   const tab = makeTab("mine");
-  tab.viewers.add(visibleViewer());
+  visibleViewer(tab);
   const dispatch = withSupervision(tabMap(tab), async (_request, _deadline, check) => {
     tab.viewers.delete(tab.viewer);
     check?.(tab);
@@ -234,7 +345,7 @@ it.each(["replacement tab", "human handoff", "reconnect", "pause and resume"])(
       await tab.control.release("viewer");
     } else if (change === "reconnect") {
       tab.viewers.delete(tab.viewer);
-      tab.viewers.add(visibleViewer());
+      visibleViewer(tab);
     } else if (change === "pause and resume") {
       invalidateViewer(tab.viewer);
       tab.viewer.paused = true;
@@ -268,10 +379,32 @@ it("requires a fresh call after a disconnect even when the new viewer is already
   const dispatch = withSupervision(tabMap(tab), execute);
   const first = dispatch(snapshot, deadline);
   tab.viewers.clear();
-  tab.viewers.add(visibleViewer());
+  visibleViewer(tab);
   response.resolve("Previous viewer's page");
   await expect(first).rejects.toBeInstanceOf(BrowserControlInterrupted);
   await expect(dispatch(snapshot, deadline)).resolves.toBe("fresh page");
+});
+
+it("accepts a newer painted image when the decoder drops older frames and ignores replay", async () => {
+  const tab = makeTab("one");
+  tab.viewers.clear();
+  const viewer = { canOperate: true, paused: false };
+  tab.viewers.add(viewer);
+  const stream = {};
+  bindSupervisedViewer(stream, viewer, tab);
+  const display = supervisedDisplay(stream)!;
+  const dispatch = withSupervision(tabMap(tab), async () => "shown");
+  const first = display.sent();
+  const second = display.sent();
+  expect(display.receive({ type: "ack" })).toBe(false);
+  display.receive({ type: "echoPainted", sequence: 3 });
+  await expect(dispatch(snapshot, deadline)).rejects.toThrow(/active display/);
+  display.receive({ type: "echoPainted", sequence: second });
+  await expect(dispatch(snapshot, deadline)).resolves.toBe("shown");
+  invalidateViewer(viewer);
+  display.sent();
+  for (const sequence of [first, second]) display.receive({ type: "echoPainted", sequence });
+  await expect(dispatch(snapshot, deadline)).rejects.toThrow(/active display/);
 });
 
 it("waits for the first real frame and ignores late acknowledgements across pause", async () => {
@@ -280,7 +413,7 @@ it("waits for the first real frame and ignores late acknowledgements across paus
   tab.viewers.clear();
   tab.viewers.add(viewer);
   const stream = {};
-  bindSupervisedViewer(stream, viewer);
+  bindSupervisedViewer(stream, viewer, tab);
   const dispatch = withSupervision(tabMap(tab), async () => "visible");
   const before = supervisedFrameAck(stream);
   await expect(dispatch(snapshot, deadline)).rejects.toThrow(/active display/);
@@ -297,7 +430,7 @@ it("keeps a static display live, blocks stalled frames and recovers only for new
   try {
     const tab = makeTab("one");
     const stream = {};
-    bindSupervisedViewer(stream, tab.viewer);
+    bindSupervisedViewer(stream, tab.viewer, tab);
     const response = Promise.withResolvers<string>();
     const execute = vi.fn().mockReturnValueOnce(response.promise).mockResolvedValue("fresh");
     const dispatch = withSupervision(tabMap(tab), execute);
@@ -337,7 +470,7 @@ it.each(["click", "hover", "drag"] as const)(
     } as unknown as Page;
     const pointer = vi.fn(async () => {
       tab.viewers.delete(tab.viewer);
-      tab.viewers.add(visibleViewer());
+      visibleViewer(tab);
     });
     const dispatch = withSupervision(tabMap(tab), () =>
       tab.control.agent(agentSessionId, async () => {

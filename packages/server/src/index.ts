@@ -9,7 +9,11 @@ export {
   type OrchestrationMetrics,
 } from "./api/OrchestrationEngine.ts";
 export { ActionFactory } from "./engine/ActionFactory.ts";
-export { isSupervisedBrowserThread, supervisedBrowserThreadId } from "./engine/assistanceThread.ts";
+export {
+  isSupervisedBrowserThread,
+  supervisedBrowserThreadId,
+  SHARED_BROWSER_GUIDANCE,
+} from "./engine/assistanceThread.ts";
 export { evaluateActionGate, type GateDecision, type GateFacts } from "./engine/ActionGate.ts";
 export { Budgets, type BudgetCheckResult } from "./engine/Budgets.ts";
 export { EffectExecutor, type EffectRequestResult } from "./engine/EffectExecutor.ts";

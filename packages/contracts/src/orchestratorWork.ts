@@ -3,11 +3,13 @@ import {
   ActionId,
   EnvironmentId,
   GoalCheckId,
+  NonNegativeInt,
   ProjectId,
   RunId,
   RuntimeMode,
   SpaceId,
   ThreadId,
+  TrimmedNonEmptyString,
 } from "./ids.ts";
 
 export const ReportItemDecision = Schema.Struct({
@@ -24,6 +26,8 @@ const ReportItem = Schema.Struct({
   kind: Schema.Literals(["review", "task", "decision", "blocker"]),
   text: Schema.String,
   canStop: Schema.optionalKey(Schema.Boolean),
+  /** Previously blocked on the saved decision being viewed and still actionable. */
+  linkedToDecision: Schema.optionalKey(Schema.Boolean),
   userDecisions: Schema.optionalKey(Schema.Array(ReportItemDecision)),
   origin: Schema.optionalKey(Schema.String),
   suggestedKind: Schema.optionalKey(Schema.Literals(["task", "decision", "blocker"])),
@@ -126,6 +130,9 @@ export const OrchestratorWork = Schema.Struct({
     }),
   ),
   results: Schema.Array(WorkerResult),
+  /** Present for an open report decision, including one with no linked items. */
+  reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
+  reportItemCount: Schema.optionalKey(NonNegativeInt),
   budget: Schema.NullOr(
     Schema.Struct({
       orchestratorRunsRemainingThisHour: Schema.NullOr(Schema.Int),

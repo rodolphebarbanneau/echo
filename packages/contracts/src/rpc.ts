@@ -10,7 +10,7 @@ import {
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
-import { Action, ActionResolution, ReportItemSelection } from "./action.ts";
+import { Action, ActionResolution, ReportDecisionContext, ReportItemSelection } from "./action.ts";
 import {
   Board,
   BoardLayoutCommit,
@@ -461,6 +461,9 @@ export const EchoRpcs = RpcGroup.make(
       mutationId: ClientMutationId,
       actionId: ActionId,
       resolution: ActionResolution,
+      /** Compare the follow-ups shown in the picker without persisting the read token. */
+      reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
+      expectedDecision: Schema.optionalKey(ReportDecisionContext),
       saveRuleText: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: Action,

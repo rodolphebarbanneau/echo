@@ -17,6 +17,7 @@
 !assets/fonts/InterVariable.woff2
 !overlay/manifest.json
 !overlay/contracts/echoDesktopBridge.ts
+!overlay/client-runtime/echoPaint.ts
 !overlay/lock/pnpm-lock.yaml
 !overlay/patches/*.patch
 !overlay/branding/*.tsx

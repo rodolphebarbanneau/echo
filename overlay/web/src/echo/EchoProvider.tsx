@@ -1,7 +1,8 @@
 import { reconcileActionAttachments } from "./actions/actionDiscussionState";
+import { isHelperTab, type BrowserTab } from "./actions/sharedBrowser";
 import { EchoConnection, createMutationId } from "@echo/client/connection";
-import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
-import type { EchoRpcMethod, EnvironmentId } from "@echo/contracts";
+import { emptyEchoState, managedThreadKey, type EchoClientState } from "@echo/client/sync";
+import type { EchoRpcMethod, EnvironmentId, ScopedThreadRef } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { RefreshCwIcon, ServerIcon, WifiOffIcon } from "lucide-react";
@@ -391,6 +392,21 @@ export function EchoProvider({ children }: { readonly children: ReactNode }) {
 /** Native thread headers can also render outside the main application shell. */
 export function useOptionalEcho() {
   return use(EchoContext);
+}
+
+// A supervised tab starts on about:blank. Display the actual stream there
+// instead of covering it with the native suggestions for a new tab.
+export function usePreviewStartPage(idle: boolean, ref: ScopedThreadRef, tab: BrowserTab | null) {
+  if (!idle || !tab || !isHelperTab(tab, ref)) return idle;
+  const helper = use(EchoContext)?.state.managedThreads.get(
+    managedThreadKey(ref.environmentId, ref.threadId),
+  );
+  return !(
+    helper?.managed &&
+    helper.launchedByEcho &&
+    helper.purpose === "helper" &&
+    helper.assistanceActionId
+  );
 }
 
 export function useEcho(): EchoContextValue {

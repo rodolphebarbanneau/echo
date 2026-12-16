@@ -1,4 +1,8 @@
-import { applyProposal, assistanceProposalExpired } from "../engine/ActionProposals.ts";
+import {
+  applyProposal,
+  assistanceProposalExpired,
+  assistanceTaskSummary,
+} from "../engine/ActionProposals.ts";
 import { clarificationContext } from "../engine/prompts.ts";
 import { isUserDenial } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
@@ -15,6 +19,7 @@ import {
   effectClassOf,
   isManualSetupAction,
   isReportDecision,
+  reportDecisionContext,
   isResolvedRecovery,
   ECHO_RPC_METHODS,
   EchoRpcError,
@@ -385,10 +390,23 @@ export function createActionHandlers({
       if (resolution.optionId !== undefined && !selectedOption) {
         throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
       }
+      const coordinatorChoice = isReportDecision(action);
+      const reportVersion = payload.reportVersion;
+      if (
+        reportVersion !== undefined &&
+        (!coordinatorChoice ||
+          !selectedOption ||
+          typeof reportVersion !== "string" ||
+          !reportVersion.trim())
+      )
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Use a report version with a choice on a linked decision.",
+        });
       if (
         resolution.stopItems &&
         (!selectedOption ||
-          !isReportDecision(action) ||
+          !coordinatorChoice ||
           resolution.stopItems.length > 80 ||
           new Set(resolution.stopItems.map((selection) => selection.resultId)).size !==
             resolution.stopItems.length)
@@ -704,6 +722,10 @@ export function createActionHandlers({
       const { saved, pending, delivery, resume, afterDeliveryDecision } = atomic(() => {
         const current = requireAction(actionId);
         if (
+          (payload.expectedDecision !== undefined &&
+            (!isReportDecision(current) ||
+              canonicalJson(payload.expectedDecision) !==
+                canonicalJson(reportDecisionContext(current)))) ||
           current.status !== action.status ||
           current.payloadDigest !== action.payloadDigest ||
           canonicalJson(current.proposal) !== canonicalJson(action.proposal) ||
@@ -713,6 +735,17 @@ export function createActionHandlers({
           throw new EchoRpcError({
             code: "conflict",
             reason: "The request changed. Refresh before answering.",
+          });
+        // Check the whole set before saving a rule, answer, stop or wake. Per-row
+        // checks below still guard every selected item, including on older clients.
+        const reports =
+          coordinatorChoice && current.spaceId
+            ? wakeDispatcher.inbox.reportDecisionSnapshot(current)
+            : undefined;
+        if (reportVersion !== undefined && reportVersion !== reports?.reportVersion)
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "Linked follow-ups changed. Review them before saving.",
           });
         let waitForWorker =
           effectToRun?.kind === "launch_thread" ||
@@ -840,7 +873,6 @@ export function createActionHandlers({
           selectedOption?.id === "approve_review";
         // A coordinator choice can carry both a new direction and explicit
         // stops. The thread identifies the context, not a worker to restart.
-        const coordinatorChoice = isReportDecision(action);
         const shouldContinue =
           (action.source === "orchestrator" || action.source === "engine") &&
           !action.steps.some((step) => step.kind === "secret") &&
@@ -954,10 +986,15 @@ export function createActionHandlers({
           const stopped = resolution.stopItems?.flatMap(({ itemIds }) => itemIds);
           const stopNote = stopped?.length
             ? ` The user stopped ${stopped.length} report item(s), including [${stopped.slice(0, 5).join(", ")}]. Check the full selection in the decision. Do not retry stopped items.`
-            : "";
-          const reason = action.dedupeKey.startsWith("delivery:")
-            ? `Check the delivery status for Action [${action.sourceRef}]. Inspect the current worker and receipt without resending the operation. Report the observed outcome or a specific blocker. No new execution is authorized.`
-            : `Action [${action.id}] resolved by user.${stopNote}${relatedGoal ? " Continue Goal [" + relatedGoal + "]." : ""} Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
+            : reports?.reportItemCount
+              ? " The user saved the answer only. No linked follow-ups were stopped. This is a completed decision, not a request for another review."
+              : "";
+          const reason =
+            action.dedupeKey.startsWith("handoff:") && selectedOption?.id === "blocked"
+              ? `Action [${action.id}] resolved by user. The user needs help with manual setup for Action [${action.sourceRef}]. Read the task and offer guidance. Setup is incomplete. Do not retry dependent work, start a browser or request private values.`
+              : action.dedupeKey.startsWith("delivery:")
+                ? `Check the delivery status for Action [${action.sourceRef}]. Inspect the current worker and receipt without resending the operation. Report the observed outcome or a specific blocker. No new execution is authorized.`
+                : `Action [${action.id}] resolved by user.${stopNote}${relatedGoal ? " Continue Goal [" + relatedGoal + "]." : ""} Read echo_read_action for the decision and continue accordingly. Choice: ${selectedOption?.id ?? "written answer"}.`;
           continuation = {
             spaceId: action.spaceId,
             reason,
@@ -976,7 +1013,7 @@ export function createActionHandlers({
             kind: "input",
             rank: 20,
             ask: "Is the manual step complete?",
-            summary: action.summary.split("\n\nMachine:")[0] ?? action.ask,
+            summary: assistanceTaskSummary(action.summary),
             options: [
               { id: "ready", label: "Done, continue" },
               { id: "blocked", label: "I need help" },
@@ -1230,8 +1267,8 @@ export function createActionHandlers({
           });
         }
       }
-      return commit(() =>
-        store.actions.updateAction(
+      return commit(() => {
+        const reopened = store.actions.updateAction(
           actor,
           {
             ...requireAction(action.id),
@@ -1243,8 +1280,10 @@ export function createActionHandlers({
             undo: sendUndo && action.undo ? { ...action.undo, undoneAt: nowIso() } : action.undo,
           },
           "action.reopened",
-        ),
-      );
+        );
+        if (isReportDecision(reopened)) wakeDispatcher.inbox.restoreDecisionLinks(action);
+        return reopened;
+      });
     },
 
     [ECHO_RPC_METHODS.actionsAttachSideChat]: clarifyAction,

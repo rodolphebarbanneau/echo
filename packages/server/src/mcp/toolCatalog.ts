@@ -450,7 +450,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, McpJsonSchema> = {
       blockedItems: {
         type: "array",
         description:
-          "For a review or input with choices, link pending tasks or blockers that depend on the answer. Only the user can select items to stop.",
+          "Link dependent tasks or blockers when creating a review or input with choices. Describe the decision in the options. Only the user's separate checkbox selection can stop follow-ups. An answer alone is final. Do not repeat the same review just to ask for a stop.",
         minItems: 1,
         maxItems: 80,
         items: {

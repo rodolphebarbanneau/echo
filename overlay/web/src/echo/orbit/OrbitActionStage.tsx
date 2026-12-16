@@ -3,8 +3,9 @@ import { ActionRecovery } from "../actions/ActionRecovery";
 import { ActionImpact } from "../actions/ActionImpact";
 import { AssistanceSession } from "../actions/AssistanceSession";
 import { approvedAssistance } from "../actions/sharedBrowser";
+import { useActionRule } from "../actions/useActionRule";
 import { useReportDecision } from "../actions/ActionReportItems";
-import { reportStopNotice } from "../actions/reportItems";
+import { reportCommitFields, reportStopNotice, type ReportCommit } from "../actions/reportItems";
 import { useActionQueue } from "../actions/useActionOrigin";
 import { ActionContinuation, DeliverySource } from "../actions/ActionContinuation";
 import { OrbitScopeIcon } from "./OrbitScopeIcon";
@@ -99,20 +100,11 @@ function useOrbitActionSession(
   onAnswered: (question: string) => void,
   canSaveRule: boolean,
 ) {
-  const [saveRule, setSaveRule] = useState(false);
-  const [ruleText, setRuleText] = useState("");
-  const [ruleError, setRuleError] = useState(false);
-
+  const rule = useActionRule(canSaveRule);
   const sideChat = useActionSideChat({
     actionId,
     onAnswered,
   });
-
-  const focusRuleInput = () => {
-    requestAnimationFrame(() => {
-      document.querySelector<HTMLInputElement>("[data-orbit-rule-input]")?.focus();
-    });
-  };
 
   const scrollAskIntoView = () => {
     requestAnimationFrame(() => {
@@ -122,48 +114,7 @@ function useOrbitActionSession(
     });
   };
 
-  const validateRuleSelection = (
-    targetAction: Action,
-  ): { readonly ok: boolean; readonly text: string } => {
-    if (!saveRule || !canSaveRule) {
-      return { ok: true, text: "" };
-    }
-    const resolvedRule =
-      ruleText.trim() || targetAction.recommendation?.suggestedRule?.trim() || "";
-    if (!resolvedRule) {
-      setRuleError(true);
-      focusRuleInput();
-      toastManager.add({
-        title: "Add a rule before answering",
-        description: 'Describe the rule to save, or uncheck "Do this yourself next time".',
-        type: "warning",
-      });
-      return { ok: false, text: "" };
-    }
-    setRuleError(false);
-    return { ok: true, text: resolvedRule };
-  };
-
-  const resetAfterResolve = () => {
-    setSaveRule(false);
-    setRuleText("");
-    setRuleError(false);
-  };
-
-  return {
-    sideChat,
-    attachedNote: sideChat.attachedAnswer,
-    saveRule,
-    onSaveRuleChange: setSaveRule,
-    ruleText,
-    onRuleTextChange: setRuleText,
-    ruleError,
-    onRuleErrorChange: setRuleError,
-    focusRuleInput,
-    scrollAskIntoView,
-    validateRuleSelection,
-    resetAfterResolve,
-  };
+  return { ...rule, sideChat, attachedNote: sideChat.attachedAnswer, scrollAskIntoView };
 }
 
 interface OrbitActionStageProps {
@@ -282,7 +233,7 @@ function OrbitActionStageContent({
   const suggestedRuleText = action?.recommendation?.suggestedRule?.trim() ?? "";
 
   const focusReply = (ask: boolean) => {
-    if (ask && !canAsk) return;
+    if (controlsDisabled || (ask && !canAsk)) return;
     wizard.cancelPick();
     if (ask) cancelPick();
     setAsking(ask);
@@ -293,18 +244,6 @@ function OrbitActionStageContent({
     });
   };
 
-  const canExplain =
-    canAsk &&
-    !busy &&
-    !background &&
-    !actionSession.sideChat.loading &&
-    !actionSession.sideChat.paused;
-  const explain = () => {
-    if (!action || !canExplain) return;
-    focusReply(true);
-    void actionSession.sideChat.submitQuestion(explainActionQuestion(action));
-  };
-
   const resolveAction = async (
     targetAction: Action,
     payload: {
@@ -313,12 +252,13 @@ function OrbitActionStageContent({
       readonly answers?: Record<string, string>;
       readonly note?: string;
     },
-  ) => {
-    if (busy || !acceptsActionReply(targetAction, payload)) return;
+    commit?: ReportCommit,
+  ): Promise<boolean> => {
+    if (busy || !acceptsActionReply(targetAction, payload)) return false;
     const ruleCheck = actionSession.validateRuleSelection(targetAction);
-    if (!ruleCheck.ok) return;
+    if (!ruleCheck.ok) return false;
 
-    if (!queue.begin(targetAction)) return;
+    if (!queue.begin(targetAction)) return false;
     setBusy(true);
     try {
       const resolution = {
@@ -330,28 +270,30 @@ function OrbitActionStageContent({
       const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
         actionId: targetAction.id,
         resolution,
+        ...reportCommitFields(targetAction, commit),
         ...(ruleCheck.text ? { saveRuleText: ruleCheck.text } : {}),
       });
       drafts.clearAnswer(payload);
       actionSession.sideChat.clearAttached();
-      if (!queue.isCurrent()) return;
+      if (!queue.isCurrent()) return true;
 
       actionSession.resetAfterResolve();
 
-      if (approvedAssistance(saved)) return;
+      if (approvedAssistance(saved)) return true;
+      const reportNotice = reportStopNotice(saved, commit);
       if (!canReopenAction(saved)) {
         toastManager.add(
-          reportStopNotice(saved) ??
+          reportNotice ??
             (saved.deliveryId
               ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
               : { title: "Decision recorded", description: targetAction.ask, type: "success" }),
         );
         queue.advance();
-        return;
+        return true;
       }
       const toastId = toastManager.add({
-        title: "Action resolved",
-        description: targetAction.ask,
+        title: reportNotice?.title ?? "Action resolved",
+        description: reportNotice?.description ?? targetAction.ask,
         type: "success",
         actionProps: {
           children: "Undo",
@@ -377,12 +319,14 @@ function OrbitActionStageContent({
       });
 
       queue.advance();
+      return true;
     } catch (err) {
       toastManager.add({
         title: "Couldn't save change",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
+      return false;
     } finally {
       queue.end();
       setBusy(false);
@@ -393,23 +337,44 @@ function OrbitActionStageContent({
     action,
     drafts,
     !isOpenAction || !!decision || busy || background || asking || replyHeld,
-    (target, answers) => resolveAction(target, { answers }),
+    async (target, answers) => {
+      await resolveAction(target, { answers });
+    },
   );
   const showComposer =
     isOpenAction && ((canAsk && asking) || (!decision && (!hasSteps || wizard.editor !== null)));
 
-  const reports = useReportDecision(action, busy || asking || replyHeld, resolveAction, background);
+  const reports = useReportDecision({
+    action,
+    disabled: busy || asking || replyHeld,
+    submit: resolveAction,
+    background,
+    validateRule: actionSession.validateRuleSelection,
+  });
   const { pickingOptionId, cancelPick, optionDisabled, pickOptionWithBeat } = useActionOptionPick({
     action,
     asking,
-    disabled: !showDirectOptions || busy || background || replyHeld || reports.loading,
+    disabled: !showDirectOptions || busy || background || replyHeld || reports.disabled,
     automation,
     delay: 150,
     onChoose: reports.onChoose,
   });
 
+  const controlsDisabled = busy || background || reports.disabled || pickingOptionId !== null;
+
+  const canExplain =
+    canAsk &&
+    !controlsDisabled &&
+    !actionSession.sideChat.loading &&
+    !actionSession.sideChat.paused;
+  const explain = () => {
+    if (!action || !canExplain) return;
+    focusReply(true);
+    void actionSession.sideChat.submitQuestion(explainActionQuestion(action));
+  };
+
   const snoozeAction = async (targetAction: Action, preset: SnoozePreset) => {
-    if (busy || !canSnoozeAction(targetAction)) return;
+    if (controlsDisabled || !canSnoozeAction(targetAction)) return;
     const wasSnoozed = targetAction.status === "snoozed";
     if (!queue.begin(targetAction)) return;
     setBusy(true);
@@ -464,7 +429,7 @@ function OrbitActionStageContent({
   };
 
   const wakeAction = async (targetAction: Action) => {
-    if (busy) return;
+    if (controlsDisabled) return;
     if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
@@ -488,7 +453,7 @@ function OrbitActionStageContent({
   };
 
   const dismissAction = async (targetAction: Action) => {
-    if (busy) return;
+    if (controlsDisabled) return;
     if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
@@ -593,6 +558,7 @@ function OrbitActionStageContent({
     }
 
     if (isEditableOrModalActive(event.target)) return;
+    if (controlsDisabled && key.toLowerCase() !== "o") return;
 
     if (isOpenAction && (key === "r" || key === "R" || key === "/")) {
       event.preventDefault();
@@ -1041,14 +1007,18 @@ function OrbitActionStageContent({
                 actionSession.sideChat.history.length > 0 ||
                 actionSession.sideChat.issue ||
                 actionSession.sideChat.loading) && (
-                <div data-orbit-action-answer="">
+                <fieldset
+                  data-orbit-action-answer=""
+                  className="min-w-0"
+                  disabled={controlsDisabled}
+                >
                   <AskFirst
                     sideChat={actionSession.sideChat}
                     highlighted={asking}
                     readOnly={!canAsk}
                     canAttach={!decision}
                   />
-                </div>
+                </fieldset>
               )}
           </div>
         </div>
@@ -1067,8 +1037,8 @@ function OrbitActionStageContent({
                     action={action}
                     canSavePermission={canSavePermission}
                     automation={automation}
-                    disabled={busy || background || asking}
-                    onChoose={(optionId) => void resolveAction(action, { optionId })}
+                    disabled={controlsDisabled || asking}
+                    onChoose={(optionId) => reports.onChoose(action, optionId)}
                     onOpenThread={() => openThread?.()}
                   />
                 </div>
@@ -1180,11 +1150,10 @@ function OrbitActionStageContent({
                   <label className="flex cursor-pointer items-start gap-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
                     <Checkbox
                       checked={actionSession.saveRule}
-                      disabled={busy}
+                      disabled={controlsDisabled}
                       onCheckedChange={(checked) => {
                         const next = Boolean(checked);
                         actionSession.onSaveRuleChange(next);
-                        actionSession.onRuleErrorChange(false);
                         if (next && !suggestedRuleText) {
                           actionSession.focusRuleInput();
                         }
@@ -1205,6 +1174,7 @@ function OrbitActionStageContent({
                   {actionSession.saveRule ? (
                     <div className="space-y-1">
                       <Input
+                        ref={actionSession.ruleInputRef}
                         data-orbit-rule-input=""
                         size="compact"
                         aria-invalid={actionSession.ruleError}
@@ -1212,13 +1182,8 @@ function OrbitActionStageContent({
                           suggestedRuleText || "Describe the rule for future similar situations…"
                         }
                         value={actionSession.ruleText}
-                        disabled={busy}
-                        onChange={(e) => {
-                          actionSession.onRuleTextChange(e.target.value);
-                          if (actionSession.ruleError && e.target.value.trim()) {
-                            actionSession.onRuleErrorChange(false);
-                          }
-                        }}
+                        disabled={controlsDisabled}
+                        onChange={(e) => actionSession.onRuleTextChange(e.target.value)}
                       />
                       {actionSession.ruleError ? (
                         <p className="text-2xs text-destructive-foreground">
@@ -1248,7 +1213,7 @@ function OrbitActionStageContent({
                 <SnoozeMenu
                   open={snoozeOpen}
                   onOpenChange={handleSnoozeOpenChange}
-                  disabled={busy}
+                  disabled={controlsDisabled}
                   dueAt={orbitGoal?.dueAt ?? null}
                   action={action}
                   side="top"
@@ -1258,7 +1223,7 @@ function OrbitActionStageContent({
                       ref={snoozeTriggerRef}
                       variant="ghost-muted"
                       size="sm"
-                      disabled={busy}
+                      disabled={controlsDisabled}
                       className="w-full justify-start gap-2.5"
                     />
                   }
@@ -1268,7 +1233,7 @@ function OrbitActionStageContent({
                 <Button
                   variant="ghost-muted"
                   size="sm"
-                  disabled={busy}
+                  disabled={controlsDisabled}
                   onClick={() => void dismissAction(action)}
                   className="w-full justify-start gap-2.5"
                 >
@@ -1355,24 +1320,30 @@ function OrbitActionStageContent({
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {action.status === "snoozed" ? (
                     <>
-                      <Button size="sm" disabled={busy} onClick={() => void wakeAction(action)}>
+                      <Button
+                        size="sm"
+                        disabled={controlsDisabled}
+                        onClick={() => void wakeAction(action)}
+                      >
                         <span>Wake now</span>
                       </Button>
                       <SnoozeMenu
                         open={resnoozeOpen}
                         onOpenChange={setResnoozeOpen}
-                        disabled={busy}
+                        disabled={controlsDisabled}
                         dueAt={orbitGoal?.dueAt ?? null}
                         action={action}
                         side="top"
                         align="start"
                         triggerLabel="Change time"
-                        triggerRender={<Button variant="outline" size="sm" disabled={busy} />}
+                        triggerRender={
+                          <Button variant="outline" size="sm" disabled={controlsDisabled} />
+                        }
                         onSelectPreset={(preset) => void snoozeAction(action, preset)}
                       />
                     </>
                   ) : (
-                    <ActionRecovery action={action} disabled={busy} />
+                    <ActionRecovery action={action} disabled={controlsDisabled} />
                   )}
                 </div>
               </div>
@@ -1399,6 +1370,7 @@ function OrbitActionStageContent({
                 <button
                   type="button"
                   className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
+                  disabled={controlsDisabled}
                   onClick={() => focusReply(false)}
                 >
                   <ListChecksIcon aria-hidden="true" className="size-4 shrink-0" />
@@ -1413,6 +1385,7 @@ function OrbitActionStageContent({
                     variant="ghost"
                     aria-label="Remove attached side-chat note"
                     title={actionSession.attachedNote}
+                    disabled={controlsDisabled}
                     onClick={actionSession.sideChat.clearAttached}
                   >
                     <PaperclipIcon className="size-4 text-primary" />
@@ -1421,7 +1394,7 @@ function OrbitActionStageContent({
                 <ActionModeToggle
                   asking={false}
                   onToggle={() => focusReply(true)}
-                  disabled={busy}
+                  disabled={controlsDisabled}
                 />
               </div>
             ) : (
@@ -1435,8 +1408,11 @@ function OrbitActionStageContent({
                     onToggle={canAsk ? () => focusReply(!asking) : undefined}
                     sideChat={actionSession.sideChat}
                     attachedNote={actionSession.attachedNote}
-                    busy={busy || pickingOptionId !== null || background || (!asking && replyHeld)}
-                    onAnswer={(note) => resolveAction(action, { note })}
+                    busy={busy || reports.loading || pickingOptionId !== null}
+                    disabled={background || reports.disabled || (!asking && replyHeld)}
+                    onAnswer={async (note) => {
+                      await resolveAction(action, { note });
+                    }}
                     orbit
                   />
                 </ComposerSurface.Host>

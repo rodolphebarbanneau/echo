@@ -737,6 +737,7 @@ export function OrchestratorView({
             <ActionDetailSurface
               key={activeSurface.actionId}
               actionId={activeSurface.actionId}
+              background={background || !rightPanelOpen}
               onOpenGoal={openGoal}
               onDiscussInChat={handleDiscussInChat}
             />

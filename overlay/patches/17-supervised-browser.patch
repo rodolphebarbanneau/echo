@@ -1,8 +1,8 @@
 diff --git a/apps/server/src/preview/ServerBrowser.ts b/apps/server/src/preview/ServerBrowser.ts
-index 033aca8..dfea34c 100644
+index 033aca8..c3e4c5a 100644
 --- a/apps/server/src/preview/ServerBrowser.ts
 +++ b/apps/server/src/preview/ServerBrowser.ts
-@@ -96,6 +96,7 @@
+@@ -96,6 +96,7 @@ import * as ServerBrowserPage from "./ServerBrowserPage.ts";
  import * as PreviewBrowser from "./PreviewBrowser.ts";
  import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
  import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
@@ -10,7 +10,7 @@ index 033aca8..dfea34c 100644
  import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
  import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
 
-@@ -1322,7 +1323,7 @@
+@@ -1322,7 +1323,7 @@ const make = Effect.gen(function* () {
    };
 
    const desktopRenders = (snapshot: PreviewSessionSnapshot) =>
@@ -19,7 +19,7 @@ index 033aca8..dfea34c 100644
        ? runPromise(
            Effect.gen(function* () {
              const key = { threadId: snapshot.threadId, tabId: snapshot.tabId };
-@@ -1925,6 +1926,7 @@
+@@ -1925,6 +1926,7 @@ const make = Effect.gen(function* () {
          message: `Upload paths must be absolute: ${relative}`,
        });
      if (await ServerBrowserPage.setInputFiles(tab.page, input)) return undefined;
@@ -27,7 +27,7 @@ index 033aca8..dfea34c 100644
      const open = tab.fileChooser;
      if (!open)
        throw new ServerBrowserPage.ServerBrowserOperationError({
-@@ -2527,6 +2529,7 @@
+@@ -2527,6 +2529,7 @@ const make = Effect.gen(function* () {
      const startedAt = performance.now();
      const remaining = () => Math.max(1, timeout - (performance.now() - startedAt));
      await leaveBusyPage(tab, tab.cdp, timeout / 2);
@@ -35,7 +35,7 @@ index 033aca8..dfea34c 100644
      const navigation = settleOnAuth(tab, () =>
        tab.page.goto(url, { timeout: remaining(), waitUntil: "commit" }),
      );
-@@ -2960,6 +2963,7 @@
+@@ -2960,6 +2963,7 @@ const make = Effect.gen(function* () {
    const runOperation = async (
      request: PreviewAutomationRequest,
      deadlineMs: number,
@@ -43,7 +43,7 @@ index 033aca8..dfea34c 100644
    ): Promise<unknown> => {
      const input = request.input;
      switch (request.operation) {
-@@ -3143,6 +3147,7 @@
+@@ -3143,6 +3147,7 @@ const make = Effect.gen(function* () {
        }
      }
      const tab = await requireTab(request);
@@ -51,7 +51,7 @@ index 033aca8..dfea34c 100644
      // Closing must unblock an action waiting on a dialog, without queueing behind it.
      if (request.operation === "close") {
        if (tab.control.agentId === null)
-@@ -3201,6 +3206,7 @@
+@@ -3201,6 +3206,7 @@ const make = Effect.gen(function* () {
          tab.agentOperating = !READ_OPERATIONS.has(request.operation);
          updateFileChooserInterception(tab);
          try {
@@ -59,7 +59,7 @@ index 033aca8..dfea34c 100644
            return await executeTabOperation(tab, request, deadlineMs);
          } finally {
            tab.agentOperating = false;
-@@ -3382,10 +3388,11 @@
+@@ -3382,10 +3388,11 @@ const make = Effect.gen(function* () {
      }
    };
 
@@ -72,15 +72,37 @@ index 033aca8..dfea34c 100644
            markUsed(request),
          ),
        catch: ServerBrowserPage.toOperationError,
-@@ -3943,6 +3950,7 @@
+@@ -3834,7 +3841,7 @@ const make = Effect.gen(function* () {
+         void pushStill(true);
+       }, SCREENCAST_SETTLE_MS);
+     };
+-    const pushStill = async (crispRecovery: boolean) => {
++    const pushStill = async (crispRecovery: boolean, retry = 0): Promise<void> => {
+       const requestedGeneration = liveFrameGeneration;
+       const requestedStreamGeneration = streamGeneration;
+       let captureGeneration = requestedGeneration;
+@@ -3855,6 +3862,12 @@ const make = Effect.gen(function* () {
+           ...(tab.dialog === null ? { maxWidth, maxHeight } : {}),
+         });
+       }).catch(() => null);
++      if (!data && !crispRecovery && retry < 2 && supervised(tab.threadId) && !viewerClosed && !streamPaused) {
++        await runPromise(Effect.sleep(250 * (retry + 1)));
++        if (streamGeneration === requestedStreamGeneration && liveFrameGeneration === requestedGeneration && !viewerClosed && !streamPaused)
++          await pushStill(false, retry + 1);
++        return;
++      }
+       if (viewerClosed || streamPaused || streamGeneration !== requestedStreamGeneration || !data) {
+         return;
+       }
+@@ -3943,6 +3956,7 @@ const make = Effect.gen(function* () {
      };
      yield* Effect.acquireRelease(
        Effect.sync(() => {
-+        if (supervised(tab.threadId)) bindSupervisedViewer(output, viewer);
++        if (supervised(tab.threadId)) bindSupervisedViewer(output, viewer, tab);
          tab.viewers.add(viewer);
          tab.viewerAttached?.resolve();
          tab.viewerAttached = null;
-@@ -3950,6 +3958,7 @@
+@@ -3950,6 +3964,7 @@ const make = Effect.gen(function* () {
        }),
        () =>
          Effect.promise(async () => {
@@ -88,7 +110,7 @@ index 033aca8..dfea34c 100644
            await tab.control.disconnect(viewer.id, async () => {
              await releaseViewerInput(viewer, session);
              viewer.requestedSize = null;
-@@ -4033,6 +4042,7 @@
+@@ -4033,6 +4048,7 @@ const make = Effect.gen(function* () {
          Effect.promise(async () => {
            if (viewerClosed || streamPaused === paused) return;
            streamPaused = paused;
@@ -97,7 +119,7 @@ index 033aca8..dfea34c 100644
            streamGeneration += 1;
            const currentStreamGeneration = streamGeneration;
 diff --git a/apps/server/src/mcp/PreviewAutomationBroker.ts b/apps/server/src/mcp/PreviewAutomationBroker.ts
-index 36cc633..f40d1f0 100644
+index 36cc633..ce9d51e 100644
 --- a/apps/server/src/mcp/PreviewAutomationBroker.ts
 +++ b/apps/server/src/mcp/PreviewAutomationBroker.ts
 @@ -1,3 +1,4 @@
@@ -105,7 +127,16 @@ index 36cc633..f40d1f0 100644
  import {
    PREVIEW_AUTOMATION_V1_OPERATIONS,
    PreviewAutomationClientDisconnectedError,
-@@ -541,7 +542,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
+@@ -288,6 +289,8 @@ const classifyResponseError = (
+     }
+     case "PreviewAutomationControlInterruptedError": {
+       const reason = decodeControlReason(error.detail);
++      if (context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID && supervised(context.threadId) && error.detail === "interrupted")
++        return new PreviewAutomationExecutionError({ ...context, ...remoteDiagnostics, reason: truncateReason(error.message) });
+       return new PreviewAutomationControlInterruptedError({
+         ...context,
+         ...remoteDiagnostics,
+@@ -541,7 +544,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
        const assignmentKey = hostAssignmentKey(input.scope);
        const assigned = assignments.get(assignmentKey);
        const assignedConnection = assigned ? current.clients.get(assigned.clientId) : undefined;
@@ -114,7 +145,7 @@ index 36cc633..f40d1f0 100644
        // Pin interactions to one desktop runtime so cookie/DOM state cannot jump between hosts.
        const ownsTargetTab = (host: ClientConnection, visibleOnly = false) =>
          host.liveTabs.some(
-@@ -559,6 +560,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
+@@ -559,6 +562,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
                  .filter(
                    (host) =>
                      host.environmentId === input.scope.environmentId &&
@@ -141,48 +172,53 @@ index 4b77523..4df81a9 100644
  });
  export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
 diff --git a/apps/server/src/preview/ServerBrowserStream.ts b/apps/server/src/preview/ServerBrowserStream.ts
-index 1b67898..123b555 100644
+index 1b67898..e66a2f2 100644
 --- a/apps/server/src/preview/ServerBrowserStream.ts
 +++ b/apps/server/src/preview/ServerBrowserStream.ts
 @@ -1,3 +1,4 @@
-+import { supervisedFrameAck } from "../echo/integration/supervisedPreview.ts";
++import { supervisedDisplay } from "../echo/integration/supervisedPreview.ts";
  import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
  import {
    AuthOrchestrationReadScope,
-@@ -181,7 +182,7 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
-       let streamPaused = paused;
-       let pending: Frame | null = null;
-       // Chromium's ack for each unacked frame, or null once it has been released.
--      const held: Array<Effect.Effect<void> | null> = [];
-+      const held: Array<{ release: Effect.Effect<void> | null; displayed?: (() => void) | undefined }> = [];
-       const disconnectSlowViewer = Effect.sync(() => transport.destroy()).pipe(
-         Effect.andThen(Effect.interrupt),
-       );
-@@ -209,7 +210,7 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
-         // On a fast link Chromium is released at once: waiting for the viewer would cap
+@@ -199,6 +200,8 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
+       const write = (data: Uint8Array | string) => writeAll([data]);
+       // Clients older servers never told this keep reconnecting to change the cap.
+       yield* write(FRAME_CAP_SUPPORTED);
++      const display = supervisedDisplay(viewer.output);
++      if (display) yield* write(encodeJson({ type: "echoDisplay" }));
+       // Frames are frequent and share the session span.
+       const sendFrame = Effect.fnUntraced(function* (frame: Frame, now: number) {
+         // Viewers ack every binary message and cannot decode an empty one, so it paints
+@@ -210,6 +213,7 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
          // capture at the frames Chromium leaves unacked per round trip.
          const release = window.fast();
--        held.push(release ? null : frame.ack);
-+        held.push({ release: release ? null : frame.ack, displayed: supervisedFrameAck(viewer.output) });
+         held.push(release ? null : frame.ack);
++        display?.sent();
          // One write, so no other frame can come between the empty message and its image.
          yield* writeAll(probing ? [LATENCY_PROBE, frame.data] : [frame.data]);
          if (release) yield* Effect.forkScoped(frame.ack);
-@@ -281,7 +282,9 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
-             ? viewer.input(message).pipe(Effect.forkScoped, Effect.asVoid)
-             : Effect.void;
-         const now = yield* Clock.currentTimeMillis;
--        const ack = window.acked(now) === "frame" ? held.shift() : null;
-+        const received = window.acked(now) === "frame" ? held.shift() : null;
-+        received?.displayed?.();
-+        const ack = received?.release;
-         const next = !streamPaused && window.canSend(now) ? pending : null;
-         if (next !== null) pending = null;
-         // Forked: Chromium acks are paced and must not hold up input.
+@@ -257,6 +261,7 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
+       // Incoming messages share the session span; frame acknowledgements are frequent.
+       const receive = Effect.fnUntraced(function* (chunk: Uint8Array | string) {
+         const message = parseMessage(chunk);
++        if (display?.receive(message)) return;
+         if (isPause(message) || isResume(message)) {
+           const nextPaused = isPause(message);
+           streamPaused = nextPaused;
+@@ -264,7 +269,7 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
+           if (nextPaused) pending = null;
+           return yield* Effect.andThen(
+             dropped ? Effect.forkScoped(dropped.ack) : Effect.void,
+-            viewer.setPaused(nextPaused).pipe(Effect.forkScoped, Effect.asVoid),
++            display ? viewer.setPaused(nextPaused) : viewer.setPaused(nextPaused).pipe(Effect.forkScoped, Effect.asVoid),
+           );
+         }
+         const frameCap = asFrameCap(message);
 diff --git a/apps/server/src/preview/ServerBrowserPage.ts b/apps/server/src/preview/ServerBrowserPage.ts
 index 0a3c934..747ce82 100644
 --- a/apps/server/src/preview/ServerBrowserPage.ts
 +++ b/apps/server/src/preview/ServerBrowserPage.ts
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
  import type { CDPSession, ConsoleMessage, Frame, Locator, Page } from "playwright-core";
  import * as NodeCrypto from "node:crypto";
  import * as NodeUtil from "node:util";
@@ -190,7 +226,7 @@ index 0a3c934..747ce82 100644
  import { BrowserControlInterrupted } from "./SessionControl.ts";
 
  const isBrowserControlInterrupted = Schema.is(BrowserControlInterrupted);
-@@ -171,6 +172,7 @@
+@@ -171,6 +172,7 @@ const scrollIntoView = async (locator: Locator, timeout: number) => {
    const deadline = Date.now() + timeout;
    for (;;) {
      try {
@@ -198,7 +234,7 @@ index 0a3c934..747ce82 100644
        return await locator.scrollIntoViewIfNeeded({ timeout: Math.max(1, deadline - Date.now()) });
      } catch (cause) {
        if (!(cause instanceof Error && DETACHED.test(cause.message)) || Date.now() >= deadline) {
-@@ -954,6 +956,7 @@
+@@ -954,6 +956,7 @@ const clickTarget = async (
  ) => {
    const point = await targetPoint(page, locator, input, timeout);
    await pointer(point, "click");
@@ -206,7 +242,7 @@ index 0a3c934..747ce82 100644
    const options = { button: input.button ?? "left", clickCount: input.clickCount ?? 1 } as const;
    const clicked =
      locator === null
-@@ -1071,6 +1074,7 @@
+@@ -1071,6 +1074,7 @@ const typeKeys = async (page: Page, text: string, timeoutMs: number, deadline: n
            detail: { timeoutMs, reason },
          });
        }
@@ -214,7 +250,7 @@ index 0a3c934..747ce82 100644
        if (index % 2 === 1) await page.keyboard.insertText(piece);
        else await page.keyboard.type(piece);
        typed += piece.length;
-@@ -1088,10 +1092,12 @@
+@@ -1088,10 +1092,12 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
      // Pickers and sliders take a value such as 2026-01-31 only from fill, and some reject an empty one.
      const timeout = remaining();
      if (await pageAnswer(locator.evaluate(valueOnlyInput, undefined, { timeout }), timeout)) {
@@ -227,7 +263,7 @@ index 0a3c934..747ce82 100644
      await locator.fill("", { timeout: remaining() });
      await typeKeys(page, input.text, timeoutMs, deadline);
      return;
-@@ -1108,7 +1114,9 @@
+@@ -1108,7 +1114,9 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
      });
    }
    if (input.clear) {
@@ -237,7 +273,7 @@ index 0a3c934..747ce82 100644
      await page.keyboard.press("Delete");
    }
    await typeKeys(page, input.text, timeoutMs, deadline);
-@@ -1123,6 +1131,7 @@
+@@ -1123,6 +1131,7 @@ export const hover = async (
    const remaining = () => Math.max(1, deadline - Date.now());
    const locator = targetLocator(page, input);
    await pointer(await targetPoint(page, locator, input, remaining), "move");
@@ -245,7 +281,7 @@ index 0a3c934..747ce82 100644
    if (locator === null) {
      await page.mouse.move(input.x ?? 0, input.y ?? 0);
      return;
-@@ -1163,6 +1172,7 @@
+@@ -1163,6 +1172,7 @@ export const select = async (
      return option && { value: option.value, label: option.label };
    });
    const resolved = choices.filter((choice) => choice !== undefined);
@@ -253,7 +289,7 @@ index 0a3c934..747ce82 100644
    // Playwright takes all strings or all objects, so an option not loaded yet sends resolved ones as values.
    return {
      selected: await locator.selectOption(
-@@ -1184,6 +1194,7 @@
+@@ -1184,6 +1194,7 @@ export const drag = async (
    const source = targetLocator(page, { locator: input.source })!;
    const target = targetLocator(page, { locator: input.target })!;
    await pointer(await targetPoint(page, source, {}, remaining), "move");
@@ -261,7 +297,7 @@ index 0a3c934..747ce82 100644
    // Observe drag rejection immediately; an unhandled rejection during cursor movement exits the server.
    // Chromium delivers a single move before dragstart; steps give the page mousemoves during the drag.
    const dragFailure = source.dragTo(target, { timeout: remaining(), steps: 5 }).then(
-@@ -1234,6 +1245,7 @@
+@@ -1234,6 +1245,7 @@ export const stopUnresponsiveScript = async (cdp: CDPSession, budgetMs = Infinit
      timer = setTimeout(() => resolve(false), Math.min(budgetMs, UNRESPONSIVE_SCRIPT_PROBE_MS));
    });
    const responsive = await Promise.race([answered, expired]).finally(() => clearTimeout(timer));
@@ -269,7 +305,7 @@ index 0a3c934..747ce82 100644
    // Not awaited: a renderer blocked on something other than script may never acknowledge it.
    if (!responsive) void cdp.send("Runtime.terminateExecution").catch(constVoid);
  };
-@@ -1273,6 +1285,7 @@
+@@ -1273,6 +1285,7 @@ export const evaluate = async (
        failure?.exception?.className === "SyntaxError" &&
        failure.scriptId !== undefined &&
        failure.stackTrace === undefined;
@@ -277,3 +313,108 @@ index 0a3c934..747ce82 100644
      return unparsed && !timedOut && input.expression.includes("await")
        ? cdp.send("Runtime.evaluate", { ...params, replMode: true })
        : classic;
+diff --git a/apps/server/src/preview/Manager.ts b/apps/server/src/preview/Manager.ts
+index b65c8f2..12e7219 100644
+--- a/apps/server/src/preview/Manager.ts
++++ b/apps/server/src/preview/Manager.ts
+@@ -18,6 +18,7 @@ import {
+   newPreviewTabId,
+   normalizePreviewUrl,
+ } from "@t3tools/shared/preview";
++import { supervised } from "../echo/integration/supervisedPreview.ts";
+ import * as Context from "effect/Context";
+ import * as SecureRandom from "effect/crypto/SecureRandom";
+ import * as DateTime from "effect/DateTime";
+@@ -206,6 +207,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
+         viewport: input.viewport ?? FILL_PREVIEW_VIEWPORT,
+         ...(input.profileId === undefined ? {} : { profileId: input.profileId }),
+         ...(runtime === undefined ? {} : { runtime }),
++        ...(runtime === "server" && supervised(input.threadId) ? { headless: true } : {}),
+         ...(input.colorScheme === undefined ? {} : { colorScheme: input.colorScheme }),
+         ...(input.zoomFactor === undefined ? {} : { zoomFactor: input.zoomFactor }),
+         ...(runtime === "server" && input.automationOwner !== undefined
+diff --git a/packages/client-runtime/src/preview/serverBrowserStream.ts b/packages/client-runtime/src/preview/serverBrowserStream.ts
+index 7063b35..34f7a6a 100644
+--- a/packages/client-runtime/src/preview/serverBrowserStream.ts
++++ b/packages/client-runtime/src/preview/serverBrowserStream.ts
+@@ -1,4 +1,5 @@
+ // oxlint-disable effecttsgo/global-timers, effecttsgo/global-fetch -- This browser and WebView transport runs without an Effect runtime.
++import { confirmEchoPaint, trackEchoPaint } from "./echoPaint.ts";
+ import { type DeviceHubAccess, withDeviceHubQuery } from "../device/hubAccess.ts";
+ import {
+   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
+@@ -264,6 +265,9 @@ export function createPreviewStreamClient(
+   events: PreviewStreamEvents,
+ ): PreviewStreamClient {
+   let paused = target.paused === true;
++  let pauseGeneration = 0;
++  let pauseRequested = paused;
++  let covered = false;
+   let maxWidth = Math.max(1, Math.round(target.maxWidth));
+   let maxHeight = Math.max(1, Math.round(target.maxHeight));
+   let frameCapSupported = false;
+@@ -309,6 +313,7 @@ export function createPreviewStreamClient(
+     ws.binaryType = "arraybuffer";
+     socket = ws;
+     let opened = false;
++    let trackPaint: ReturnType<typeof trackEchoPaint> | undefined;
+     let hostSetup: PreviewStreamHostSetup | null = null;
+     let unavailable: string | null = null;
+     ws.addEventListener("open", () => {
+@@ -324,6 +329,7 @@ export function createPreviewStreamClient(
+         ws.send(ACK_MESSAGE);
+         // An empty message is the server timing the link by its ack.
+         if (event.data.byteLength === 0) return;
++        trackPaint?.(event.data);
+         if (paused) pausedFrame = event.data;
+         else events.onFrame(event.data);
+         return;
+@@ -360,7 +366,12 @@ export function createPreviewStreamClient(
+         selectedIndex,
+         message: reason,
+       } = message as Record<string, unknown>;
+-      if (type === "frameCapSupported") {
++      if (type === "echoDisplay") {
++        trackPaint ??= trackEchoPaint(ws, () => socket === ws && !paused ? pauseGeneration : null, (next) => {
++          covered = next;
++          client.setPaused(pauseRequested);
++        });
++      } else if (type === "frameCapSupported") {
+         frameCapSupported = true;
+       } else if (type === "hostSetup") {
+         hostSetup = decodeHostSetup(event.data);
+@@ -487,7 +498,7 @@ export function createPreviewStreamClient(
+
+   connect();
+
+-  return {
++  const client: PreviewStreamClient = {
+     send: (input) => {
+       if (socket?.readyState !== WebSocket.OPEN) return false;
+       if (!control?.canOperate) return false;
+@@ -498,6 +509,9 @@ export function createPreviewStreamClient(
+     setPaused: (nextPaused) => {
++      pauseRequested = nextPaused;
++      nextPaused ||= covered;
+       if (stopped || paused === nextPaused) return;
+       paused = nextPaused;
++      pauseGeneration += 1;
+       if (socket?.readyState === WebSocket.OPEN) {
+         socket.send(nextPaused ? PAUSE_MESSAGE : RESUME_MESSAGE);
+       }
+@@ -527,6 +541,7 @@ export function createPreviewStreamClient(
+       ws?.close();
+     },
+   };
++  return client;
+ }
+
+ export interface PreviewFramePainter {
+@@ -557,6 +572,7 @@ export function createPreviewFramePainter(
+         }
+         context.drawImage(bitmap, 0, 0);
+         bitmap.close();
++        confirmEchoPaint(jpeg, context);
+         onPainted?.();
+       })
+       .catch(() => undefined)

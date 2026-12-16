@@ -8,6 +8,7 @@
     { "from": "packages/client", "to": "packages/echo-client" },
     { "from": "packages/widget-sdk", "to": "packages/echo-widget-sdk" },
     { "from": "overlay/contracts/echoDesktopBridge.ts", "to": "packages/contracts/src/echoDesktopBridge.ts" },
+    { "from": "overlay/client-runtime/echoPaint.ts", "to": "packages/client-runtime/src/preview/echoPaint.ts" },
     { "from": "overlay/branding/branding.ts", "to": "apps/web/src/branding.ts" },
     { "from": "overlay/web/src/threadNotifications.ts", "to": "apps/web/src/threadNotifications.ts" },
     { "from": "overlay/server/src/echo", "to": "apps/server/src/echo" },

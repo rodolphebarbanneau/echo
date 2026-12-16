@@ -189,6 +189,18 @@ export const Action = Schema.Struct({
 });
 export type Action = typeof Action.Type;
 
+/** The choice as shown to the person. An option ID can survive an edit. */
+export const ReportDecisionContext = Schema.Struct({
+  ask: Action.fields.ask,
+  summary: Action.fields.summary,
+  options: Action.fields.options,
+  recommendation: Action.fields.recommendation,
+});
+
+export function reportDecisionContext({ ask, summary, options, recommendation }: Action) {
+  return { ask, summary, options, recommendation };
+}
+
 export const ASSISTANCE_TTL_MS = 15 * 60_000;
 
 /** Supervised consent runs from creation, including time spent snoozed or offline. */

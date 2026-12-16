@@ -1,3 +1,4 @@
+import "../../index.css";
 import type {
   Action,
   ActionId,
@@ -9,6 +10,7 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 import { expect, it } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 import { emptyEchoState } from "@echo/client/sync";
 import { render } from "../../../test/render";
 import {
@@ -80,9 +82,11 @@ const tab = {
   canGoForward: false,
   updatedAt: "2026-03-04T10:01:00Z",
 } as const;
-const preview: PreviewState = {
+const index = { serverEpoch: "current", revision: 3 };
+const preview: PreviewState & { serverRevision: number } = {
   listLoaded: true,
   serverEpoch: "current",
+  serverRevision: 4,
   sessions: { [tab.tabId]: tab },
   closingTabIds: new Set<string>(),
   suppressedTabIds: new Set<string>(),
@@ -95,12 +99,13 @@ const route = {
 
 function browser() {
   const events: unknown[] = [];
-  const source = { current: preview };
+  const source = { current: preview, index };
   const navigation: SharedBrowserNavigation = {
     read(target) {
       events.push(["read", target]);
-      return source.current;
+      return { state: source.current, index: source.index };
     },
+    refresh: () => events.push(["refresh"]),
     activate: (target, id) => events.push(["activate", target, id]),
     openBrowser: (target, id) => events.push(["open", target, id]),
     dock: (target) => events.push(["dock", target]),
@@ -110,7 +115,7 @@ function browser() {
   return {
     events,
     source,
-    props: { worker: helper, embedded: false, state: preview, navigation },
+    props: { worker: helper, embedded: false, state: preview, index, navigation },
   };
 }
 
@@ -130,7 +135,7 @@ it("withdraws a tab when its broker assignment no longer matches the helper", as
 });
 
 it.each(["approval", "embedded helper"])(
-  "opens the exact existing tab from the %s",
+  "displays the exact blank tab in the %s without leaving, then opens it in the helper thread",
   async (entry) => {
     const { events, props } = browser();
     const other = {
@@ -151,7 +156,20 @@ it.each(["approval", "embedded helper"])(
     else await expect.element(link).toBeVisible();
     expect(events).toEqual([]);
     await screen.getByRole("button", { name: "Open shared browser" }).click();
+    const dialog = page.getByRole("dialog", { name: "Shared browser" });
+    await expect.element(dialog.getByText("Blank tab")).toBeVisible();
+    await expect.element(dialog.getByText(/Waiting for the helper’s browser/)).toBeVisible();
+    await expect
+      .poll(() =>
+        document
+          .querySelector("[data-server-browser-surface]")
+          ?.getAttribute("data-server-browser-surface"),
+      )
+      .toBe(tab.tabId);
+    expect(events).toEqual([["read", ref]]);
+    await dialog.getByRole("button", { name: "Open in helper thread" }).click();
     expect(events).toEqual([
+      ["read", ref],
       ["read", ref],
       ["activate", ref, tab.tabId],
       ["open", ref, tab.tabId],
@@ -167,6 +185,174 @@ it("opens the helper thread alone without touching the browser", async () => {
   await screen.getByRole("button", { name: "Open helper thread" }).click();
   expect(events).toEqual([["navigate", route]]);
 });
+
+it("releases the viewer when covered and drops a replaced tab without reattaching", async () => {
+  const { props, events } = browser();
+  await using screen = await render(<SharedBrowserView {...props} />);
+  await screen.getByRole("button", { name: "Open shared browser" }).click();
+  const dialog = page.getByRole("dialog", { name: "Shared browser" });
+  const surface = () => document.querySelector("[data-server-browser-surface]");
+  await expect.poll(surface).not.toBeNull();
+  const first = surface();
+  await dialog.getByRole("button", { name: "Reconnect" }).click();
+  await expect.poll(() => surface() !== null && surface() !== first).toBe(true);
+  const popup = dialog.element();
+  popup.setAttribute("inert", "");
+  await expect.poll(surface).toBeNull();
+  popup.removeAttribute("inert");
+  await expect.poll(surface).not.toBeNull();
+  await screen.rerender(
+    <SharedBrowserView {...props} state={{ ...preview, serverEpoch: "new" }} />,
+  );
+  await expect.element(dialog).not.toBeInTheDocument();
+  await screen.rerender(<SharedBrowserView {...props} />);
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(events).toEqual([
+    ["read", ref],
+    ["read", ref],
+  ]);
+});
+
+it("rechecks the original ownership on reconnect, including after the last turn ends", async () => {
+  const { props, source, events } = browser();
+  await using screen = await render(<SharedBrowserView {...props} turnEnded />);
+  await expect.element(screen.getByText(/The last helper turn ended/)).toBeVisible();
+  await screen.getByRole("button", { name: "Open shared browser" }).click();
+  const dialog = page.getByRole("dialog", { name: "Shared browser" });
+  source.current = { ...preview, sessions: {} };
+  await dialog.getByRole("button", { name: "Reconnect" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(events).toEqual([
+    ["read", ref],
+    ["read", ref],
+    ["warning", "This shared tab is no longer available."],
+    ["refresh"],
+  ]);
+  await screen.rerender(<SharedBrowserView {...props} state={source.current} turnEnded />);
+  await expect.element(screen.getByText(/Check its reply/)).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Open helper thread" })).toBeVisible();
+});
+
+it("keeps the helper’s short IDs distinct across reordering of blank tabs from the same server", async () => {
+  const { props, source } = browser();
+  const serverEpoch = "8f8956e5-3d05-4800-9b07-5aa00b199038";
+  const first = { ...tab, tabId: `tab_3_${serverEpoch}` };
+  const second = { ...tab, tabId: `tab_1a_${serverEpoch}` };
+  source.index = { ...index, serverEpoch };
+  source.current = {
+    ...preview,
+    serverEpoch,
+    sessions: { [first.tabId]: first, [second.tabId]: second },
+  };
+  await using screen = await render(
+    <SharedBrowserView {...props} state={source.current} index={source.index} />,
+  );
+  const selected = screen.getByRole("button", { name: "Open tab_3 · Blank tab" });
+  await expect.element(selected).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Open tab_1a · Blank tab" }))
+    .toBeVisible();
+  source.current = {
+    ...source.current,
+    sessions: { [second.tabId]: second, [first.tabId]: first },
+  };
+  await screen.rerender(
+    <SharedBrowserView {...props} state={source.current} index={source.index} />,
+  );
+  await selected.click();
+  await expect
+    .poll(() =>
+      document
+        .querySelector("[data-server-browser-surface]")
+        ?.getAttribute("data-server-browser-surface"),
+    )
+    .toBe(first.tabId);
+});
+
+it("never guesses between eligible tabs, and keeps credentials and search parameters out of the viewer header", async () => {
+  const { props, source } = browser();
+  const another = {
+    ...tab,
+    tabId: "another-shared",
+    automationOwner: [environmentId, "another-session", threadId].join("\u0000"),
+    navStatus: {
+      _tag: "Success",
+      title: "Another",
+      url: "https://name:secret@example.com/path?token=hidden",
+    },
+  } as const;
+  source.current = { ...preview, sessions: { ...preview.sessions, [another.tabId]: another } };
+  await using screen = await render(<SharedBrowserView {...props} state={source.current} />);
+  await expect
+    .element(screen.getByRole("button", { name: "Open shared browser" }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Open tab 1 · Blank tab" }))
+    .toBeVisible();
+  await screen.getByRole("button", { name: "Open tab 2 · Another" }).click();
+  const dialog = page.getByRole("dialog", { name: "Shared browser" });
+  await expect.element(dialog.getByText("https://example.com")).toBeVisible();
+  expect(dialog.element().textContent).not.toMatch(/secret|token=hidden/);
+  await expect
+    .poll(() =>
+      document
+        .querySelector("[data-server-browser-surface]")
+        ?.getAttribute("data-server-browser-surface"),
+    )
+    .toBe(another.tabId);
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(document.querySelector("[data-server-browser-surface]")).toBeNull();
+});
+
+it.each([false, true])(
+  "offers a real refresh on a failed or empty list while withholding cached tabs (embedded %s)",
+  async (embedded) => {
+    const { props: initial, events } = browser();
+    const props = { ...initial, embedded };
+    await using screen = await render(<SharedBrowserView {...props} lookup="failed" />);
+    await expect
+      .element(screen.getByRole("button", { name: "Open shared browser" }))
+      .not.toBeInTheDocument();
+    await screen.getByRole("button", { name: "Retry" }).click();
+    await screen.rerender(<SharedBrowserView {...props} state={{ ...preview, sessions: {} }} />);
+    await expect.element(screen.getByText(/No shared tab is available/)).toBeVisible();
+    await screen.getByRole("button", { name: "Check again" }).click();
+    await screen.rerender(<SharedBrowserView {...props} lookup="loading" />);
+    await expect
+      .element(screen.getByRole("button", { name: "Open shared browser" }))
+      .toBeDisabled();
+    expect(events).toEqual([["refresh"], ["refresh"]]);
+  },
+);
+
+it.each([
+  { serverEpoch: "replacement", revision: 1 },
+  { serverEpoch: "current", revision: 5 },
+])(
+  "withholds the previous mirror when the live list changes before a click ($serverEpoch, $revision)",
+  async (fresh) => {
+    const { props, events, source } = browser();
+    await using screen = await render(<SharedBrowserView {...props} />);
+    const open = screen.getByRole("button", { name: "Open shared browser" });
+    source.index = fresh;
+    await open.click();
+    expect(events).toEqual([
+      ["read", ref],
+      ["warning", "This shared tab is no longer available."],
+      ["refresh"],
+    ]);
+    await screen.rerender(<SharedBrowserView {...props} index={fresh} />);
+    await expect.element(open).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    source.current = { ...preview, serverEpoch: fresh.serverEpoch, serverRevision: fresh.revision };
+    await screen.rerender(<SharedBrowserView {...props} index={fresh} state={source.current} />);
+    await expect.element(open).toBeVisible();
+    await expect
+      .element(page.getByRole("dialog", { name: "Shared browser" }))
+      .not.toBeInTheDocument();
+  },
+);
 
 it.each([
   ["reconnected server", { serverEpoch: "replacement" }],
@@ -192,6 +378,7 @@ it.each([
     expect(events).toEqual([
       ["read", ref],
       ["warning", "This shared tab is no longer available."],
+      ["refresh"],
     ]);
   },
 );
@@ -219,6 +406,7 @@ it.each(["denied permission", "missing viewer"])(
 it("keeps an expired request out of the helper session", async () => {
   const expired: Action = { ...action, status: "expired", resolution: null };
   expect(assistanceWorker(expired, [helper])).toBeNull();
+  expect(assistanceWorker(action, [{ ...helper, launchedByEcho: false }])).toBeNull();
   await using screen = await render(<AssistanceNotice state={state} action={expired} />);
   await expect.element(screen.getByText(/approval expired/)).toBeVisible();
   await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
@@ -240,9 +428,9 @@ it("identifies the exact failed approval even if the worker has no receipt yet",
   await using screen = await render(
     <AssistanceNotice state={state} action={{ ...approved, deliveryId: "another" }} />,
   );
-  await expect.element(screen.getByText(/link appears here/)).toBeVisible();
+  await expect.element(screen.getByText(/Actions → By you/)).toBeVisible();
   await screen.rerender(<AssistanceNotice state={state} action={approved} />);
   await expect.element(screen.getByText(/expired before/)).toBeVisible();
-  await expect.element(screen.getByText(/link appears here/)).not.toBeInTheDocument();
+  await expect.element(screen.getByText(/Actions → By you/)).not.toBeInTheDocument();
   actions.clear();
 });
