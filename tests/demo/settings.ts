@@ -413,7 +413,11 @@ async function verifyModelPickers(page: Page, spaceId: string | null) {
         : pin
           ? { instanceId: "codex", model: "echo-offline" }
           : null;
-      const menu = page.locator("[data-model-picker-content]");
+      // Base UI keeps the previous popup mounted during its exit transition.
+      // Only the open picker should contain the one ready provider.
+      const menu = page.locator(
+        '[data-slot="popover-popup"][data-open] [data-model-picker-content]',
+      );
       if (pin) {
         await picker.click();
         await menu.locator('[data-model-picker-provider="codex"]').waitFor();
@@ -443,6 +447,7 @@ async function verifyModelPickers(page: Page, spaceId: string | null) {
       }
       const { ok, error } = await response.json();
       assert(ok, JSON.stringify(error));
+      if (pin) await menu.waitFor({ state: "detached" });
       await verify(pin);
       expected[target] = { ...expected[target], [key]: value };
       assert.deepEqual(
