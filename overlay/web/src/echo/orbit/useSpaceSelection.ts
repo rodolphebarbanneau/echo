@@ -1,3 +1,4 @@
+import { useGoalDraft } from "../goals/useGoalDraft";
 import type { ActionId, GoalCheckId, GoalId } from "@echo/contracts";
 import { useRef, useState } from "react";
 import type { OrbitCheckModel } from "./orbitTypes";
@@ -17,7 +18,6 @@ interface GoalScopedUiState {
     readonly x: number;
     readonly y: number;
   } | null;
-  readonly editingGoalTitleId: GoalId | null;
   readonly newCheckText: string;
 }
 
@@ -27,7 +27,6 @@ function createEmptyGoalScopedUiState(scopeKey: string): GoalScopedUiState {
     hoveredCheckId: null,
     ringHoverTip: null,
     hoveredTickTip: null,
-    editingGoalTitleId: null,
     newCheckText: "",
   };
 }
@@ -41,7 +40,7 @@ export function useSpaceSelection({ level, goal, space }: SpaceBodyProps) {
   const [goalScopedUi, setGoalScopedUi] = useState<GoalScopedUiState>(() =>
     createEmptyGoalScopedUiState(goalScopeKey),
   );
-  const [goalTitleDraft, setGoalTitleDraft] = useState("");
+  const goalTitle = useGoalDraft(goal?.id, "title");
   const [createGoalOpen, setCreateGoalOpen] = useState(false);
   const [snoozedFoldOpen, setSnoozedFoldOpen] = useState(() => space.openActions.length === 0);
   const [recentFoldOpen, setRecentFoldOpen] = useState(
@@ -83,8 +82,6 @@ export function useSpaceSelection({ level, goal, space }: SpaceBodyProps) {
     updateGoalScopedUi((prev) => ({
       hoveredTickTip: typeof value === "function" ? value(prev.hoveredTickTip) : value,
     }));
-  const setEditingGoalTitleId = (value: GoalId | null) =>
-    updateGoalScopedUi(() => ({ editingGoalTitleId: value }));
   const setNewCheckText = (value: string) => updateGoalScopedUi(() => ({ newCheckText: value }));
   const rowRefs = useRef<Map<string, HTMLElement>>(new Map());
 
@@ -108,11 +105,9 @@ export function useSpaceSelection({ level, goal, space }: SpaceBodyProps) {
     setHoveredCheckId,
     setRingHoverTip,
     setHoveredTickTip,
-    setEditingGoalTitleId,
     setNewCheckText,
     clearSubmittedCheck,
-    goalTitleDraft,
-    setGoalTitleDraft,
+    goalTitle,
     createGoalOpen,
     setCreateGoalOpen,
     snoozedFoldOpen,

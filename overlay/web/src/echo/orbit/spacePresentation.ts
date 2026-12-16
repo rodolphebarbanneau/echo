@@ -35,9 +35,9 @@ export type SpaceBodyProps = Omit<SpaceViewProps, "level" | "space"> & {
 };
 export function formatCheckProofLabel(check: OrbitCheckModel): string {
   if (check.check.proofKind === "verifier" || check.proofBy === "verifier") {
-    return "Verified";
+    return "Met · Verifier evidence";
   }
-  return "You said so";
+  return check.check.proofKind === "attestation" ? "Met · Reviewer attestation" : "Met";
 }
 
 export function threadDotToneClass(

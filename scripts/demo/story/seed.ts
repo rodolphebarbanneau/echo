@@ -106,8 +106,17 @@ export async function seedStory(
     summary:
       "Leak audits gave different results from run to run because finalizers run whenever the collector decides. Explicit disposal on scene teardown makes the 500-frame audit repeatable.",
     options: [
-      { id: "explicit", label: "Use explicit disposal", recommended: true },
-      { id: "weakref", label: "Keep WeakRef finalizers" },
+      {
+        id: "explicit",
+        label: "Use explicit disposal",
+        hint: "Release buffers on scene teardown and repeat the audit.",
+        recommended: true,
+      },
+      {
+        id: "weakref",
+        label: "Keep WeakRef finalizers",
+        hint: "Leave cleanup timing to the collector for 2.4.",
+      },
     ],
     recommendation: {
       optionId: "explicit",
@@ -127,8 +136,17 @@ export async function seedStory(
     summary:
       "Adds weighted target groups with connection draining, so a release can take a share of traffic and give it back without dropping sessions.",
     options: [
-      { id: "approve", label: "Approve the plan", recommended: true },
-      { id: "one_region", label: "Apply one region first" },
+      {
+        id: "approve",
+        label: "Approve the plan",
+        hint: "Use weighted target groups across the planned regions.",
+        recommended: true,
+      },
+      {
+        id: "one_region",
+        label: "Apply one region first",
+        hint: "Check regional traffic before expanding the rollout.",
+      },
     ],
   });
   await rpc("echo.actions.resolve", {
@@ -141,8 +159,17 @@ export async function seedStory(
     ask: "Backport rate-limit headers to the v1 gateway?",
     summary: "The v1 gateway retires next month and serves 0.6% of requests.",
     options: [
-      { id: "backport", label: "Backport the headers" },
-      { id: "skip", label: "Skip v1", recommended: true },
+      {
+        id: "backport",
+        label: "Backport the headers",
+        hint: "Older clients can read rate limits before the gateway retires.",
+      },
+      {
+        id: "skip",
+        label: "Skip v1",
+        hint: "Keep the new headers on the current gateway only.",
+        recommended: true,
+      },
     ],
   });
   await rpc("echo.actions.dismiss", {

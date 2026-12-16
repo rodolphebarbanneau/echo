@@ -1,4 +1,5 @@
 import { PlusIcon, SlidersHorizontalIcon } from "lucide-react";
+import { useEffect, useRef } from "react";
 import {
   Button,
   Dialog,
@@ -41,7 +42,7 @@ export function AddCheckForm({ editor, isPending }: CheckFormProps) {
           value={newCheckText}
           onChange={(e) => setAdding({ ...adding, text: e.target.value })}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && canSubmitNewCheck && !isPending("check:create")) {
+            if (e.key === "Enter" && canSubmitNewCheck && !isPending(editor.addKey)) {
               e.preventDefault();
               void handleAddCheck();
             }
@@ -58,7 +59,7 @@ export function AddCheckForm({ editor, isPending }: CheckFormProps) {
         </Button>
         <Button
           size="compact"
-          disabled={!canSubmitNewCheck || isPending("check:create")}
+          disabled={!canSubmitNewCheck || isPending(editor.addKey)}
           onClick={() => void handleAddCheck()}
         >
           <PlusIcon className="size-3.5" />
@@ -85,6 +86,7 @@ export function AddCheckForm({ editor, isPending }: CheckFormProps) {
   );
 }
 export function CheckDialogs({ editor, isPending }: CheckFormProps) {
+  const proofInput = useRef<HTMLTextAreaElement>(null);
   const {
     editing,
     setEditing,
@@ -93,12 +95,19 @@ export function CheckDialogs({ editor, isPending }: CheckFormProps) {
     editVerifierDraftResult,
     canSaveEditCheck,
     markMetTarget,
-    setMarkMetTarget,
+    closeProofNote,
+    proofFailed,
+    proofConflict,
     setMarkMetNote,
     handleConfirmMarkMetWithNote,
     markMetNote,
   } = editor;
   const { check: editingCheck, text: editCheckText, fields: editFields } = editing;
+  const savingProof = markMetTarget !== null && isPending(`check:${markMetTarget.id}`);
+  useEffect(() => {
+    if (proofFailed && !savingProof) proofInput.current?.focus();
+  }, [proofFailed, savingProof]);
+
   return (
     <>
       {/* Edit Check Dialog */}
@@ -168,11 +177,9 @@ export function CheckDialogs({ editor, isPending }: CheckFormProps) {
       {/* Mark Met with Proof Note Dialog */}
       <Dialog
         open={markMetTarget !== null}
+        disablePointerDismissal={savingProof || markMetNote.length > 0}
         onOpenChange={(open) => {
-          if (!open) {
-            setMarkMetTarget(null);
-            setMarkMetNote("");
-          }
+          if (!open && !savingProof) closeProofNote();
         }}
       >
         <DialogPopup className="max-w-md">
@@ -186,6 +193,7 @@ export function CheckDialogs({ editor, isPending }: CheckFormProps) {
               className="space-y-4"
               onSubmit={(e) => {
                 e.preventDefault();
+                proofInput.current?.focus();
                 void handleConfirmMarkMetWithNote();
               }}
             >
@@ -193,6 +201,8 @@ export function CheckDialogs({ editor, isPending }: CheckFormProps) {
                 <Label htmlFor="echo-mark-met-note">Proof note (optional)</Label>
                 <Textarea
                   id="echo-mark-met-note"
+                  ref={proofInput}
+                  readOnly={savingProof}
                   autoFocus
                   rows={3}
                   placeholder={
@@ -203,23 +213,28 @@ export function CheckDialogs({ editor, isPending }: CheckFormProps) {
                   value={markMetNote}
                   onChange={(e) => setMarkMetNote(e.target.value)}
                 />
+                {(proofConflict || proofFailed) && (
+                  <p role="alert" className="text-xs text-warning-foreground">
+                    {proofConflict ?? "Couldn’t confirm the save. Your draft is still here."}
+                  </p>
+                )}
               </div>
             </form>
           </DialogPanel>
           <DialogFooter>
             <DialogClose
               render={
-                <Button type="button" variant="outline">
-                  Cancel
+                <Button type="button" variant="outline" disabled={savingProof}>
+                  {proofFailed || proofConflict ? "Discard draft" : "Cancel"}
                 </Button>
               }
             />
             <Button
               type="submit"
               form="echo-mark-met-form"
-              disabled={markMetTarget !== null && isPending(`check:${markMetTarget.id}`)}
+              disabled={savingProof || !!proofConflict}
             >
-              Mark met
+              {savingProof ? "Saving…" : proofFailed ? "Retry" : "Mark met"}
             </Button>
           </DialogFooter>
         </DialogPopup>

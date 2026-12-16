@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { scopedThreadIdentityKey } from "@echo/contracts";
 import type { EnvironmentId, FleetEnvironment, ProjectId, RunId, ThreadId } from "@echo/contracts";
 import { ChangeFeed } from "../api/ChangeFeed.ts";
 import { ActionFactory } from "../engine/ActionFactory.ts";
@@ -599,6 +600,171 @@ describe("FleetMirror polling", () => {
       expect(replayed).toEqual([stored[0]!.id]);
     } finally {
       vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("refreshes restored and subjectless multi-step input Actions in place on native updates", async () => {
+    const { db, store, environment, pollShellDelta, mirror } = fixture();
+    const { environmentId } = environment;
+    const projectId = "project" as ProjectId;
+    const threadId = "guide-thread" as ThreadId;
+    const steps = [
+      {
+        id: "examples",
+        kind: "choice" as const,
+        heading: "Question",
+        question: "Include guide examples?",
+        choices: [
+          { label: "Yes", value: "Yes" },
+          { label: "No", value: "No" },
+        ],
+      },
+      {
+        id: "preview",
+        kind: "choice" as const,
+        heading: "Question",
+        question: "Share a preview?",
+        choices: [
+          { label: "Yes", value: "Yes" },
+          { label: "No", value: "No" },
+        ],
+      },
+    ];
+    try {
+      const space = store.createSpace({ actor: "user", name: "Docs", color: "#123" });
+      store.addSpaceProject("user", space.id, environmentId, projectId);
+      const legacy = store.actions.upsertAction("user", {
+        spaceId: space.id,
+        checkId: null,
+        environmentId,
+        threadId,
+        source: "t3_request",
+        sourceRef: "req_guide",
+        dedupeKey: `t3_request:${scopedThreadIdentityKey(environmentId, threadId)}:req_guide`,
+        kind: "input",
+        rank: 1,
+        ask: "Question",
+        summary: "",
+        options: [],
+        steps,
+        recommendation: null,
+        evidence: [],
+        effect: null,
+        status: "open",
+        snoozedUntil: null,
+        resolvedBy: null,
+        resolution: null,
+        undo: null,
+        resolvedAt: null,
+      });
+      // Persisted read already normalizes legacy placeholder asks immediately.
+      expect(store.actions.getAction(legacy.id)?.ask).toBe("Include guide examples? + 1 more");
+
+      const events: Array<{ type: string; title: string; threadTitle?: string }> = [];
+      mirror.onEvent((event) => {
+        if (event.type === "needs_input") {
+          const payload = event.payload as { title?: string; threadTitle?: string };
+          events.push({
+            type: event.type,
+            title: payload.title ?? "",
+            ...(payload.threadTitle ? { threadTitle: payload.threadTitle } : {}),
+          });
+          // Simulate ActionFactory updating the open Action when the native update arrives.
+          store.actions.upsertAction("system:action_factory", {
+            spaceId: space.id,
+            checkId: null,
+            environmentId,
+            threadId,
+            source: "t3_request",
+            sourceRef: "req_guide",
+            dedupeKey: `t3_request:${scopedThreadIdentityKey(environmentId, threadId)}:req_guide`,
+            kind: "input",
+            rank: 1,
+            ask: payload.title ?? "Question",
+            summary: "",
+            options: [],
+            steps,
+            recommendation: null,
+            evidence: [],
+            effect: null,
+            status: "open",
+            snoozedUntil: null,
+            resolvedBy: null,
+            resolution: null,
+            undo: null,
+            resolvedAt: null,
+          });
+        }
+      });
+
+      const pollWith = (cursor: number, threadTitle: string, requestTitle: string) => ({
+        environmentId,
+        cursor,
+        threads: [
+          {
+            environmentId,
+            threadId,
+            projectId,
+            title: threadTitle,
+            status: "waiting" as const,
+            latestRunId: null,
+            branch: null,
+            updatedAt: "2026-06-01T10:00:00.000Z",
+            pendingRequestsComplete: true,
+            pendingRequests: [
+              {
+                requestId: "req_guide",
+                kind: "input" as const,
+                source: "t3_request" as const,
+                title: requestTitle,
+                detail: "",
+                steps,
+              },
+            ],
+          },
+        ],
+      });
+
+      // Poll 1: thread is initially untitled -> no spurious duplicate refresh needed after legacy normalization.
+      pollShellDelta.mockResolvedValueOnce(
+        pollWith(1, "Untitled thread", "Include guide examples? + 1 more"),
+      );
+      await mirror.pollEnvironment(environmentId);
+
+      // The title can change repeatedly without creating new pending requests.
+      const countAfterUpgrade = events.length;
+      pollShellDelta.mockResolvedValueOnce(
+        pollWith(2, "Guide review", "Guide review · Include guide examples? + 1 more"),
+      );
+      await mirror.pollEnvironment(environmentId);
+
+      const refreshed = store.actions.getAction(legacy.id);
+      expect(refreshed?.id).toBe(legacy.id);
+      expect(refreshed?.ask).toBe("Guide review · Include guide examples? + 1 more");
+
+      // Poll 3: identical state does not re-emit.
+      pollShellDelta.mockResolvedValueOnce(
+        pollWith(3, "Guide review", "Guide review · Include guide examples? + 1 more"),
+      );
+      await mirror.pollEnvironment(environmentId);
+      expect(events).toHaveLength(countAfterUpgrade);
+      store.actions.updateAction("test", {
+        ...refreshed!,
+        status: "snoozed",
+        snoozedUntil: "2099-01-01T00:00:00Z",
+      });
+      for (const [cursor, subject] of [
+        [4, "Final draft"],
+        [5, "Guide review"],
+      ] as const) {
+        const title = subject + " · Include guide examples? + 1 more";
+        pollShellDelta.mockResolvedValueOnce(pollWith(cursor, subject, title));
+        await mirror.pollEnvironment(environmentId);
+        expect(store.actions.getAction(legacy.id)).toMatchObject({ ask: title, status: "snoozed" });
+        expect(events).toHaveLength(countAfterUpgrade);
+      }
+    } finally {
       db.close();
     }
   });

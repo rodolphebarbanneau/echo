@@ -14,6 +14,18 @@ export {
   supervisedBrowserThreadId,
   SHARED_BROWSER_GUIDANCE,
 } from "./engine/assistanceThread.ts";
+export {
+  describeAssistanceStatus,
+  isAssistanceViewDiagnostic,
+  shortAssistanceTabLabel,
+  unavailableAssistanceStatus,
+  type AssistanceBrowserStatus,
+  type AssistanceControl,
+  type AssistanceStatusChoice,
+  type AssistanceStatusGuidance,
+  type AssistanceStatusReport,
+  type AssistanceViewState,
+} from "./engine/assistanceDiagnostics.ts";
 export { evaluateActionGate, type GateDecision, type GateFacts } from "./engine/ActionGate.ts";
 export { Budgets, type BudgetCheckResult } from "./engine/Budgets.ts";
 export { EffectExecutor, type EffectRequestResult } from "./engine/EffectExecutor.ts";

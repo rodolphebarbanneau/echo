@@ -1,4 +1,4 @@
-import type { ActionId, ActionStep, SpaceId } from "@echo/contracts";
+import { acceptsStepAnswer, type ActionId, type ActionStep, type SpaceId } from "@echo/contracts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { itemKey } from "./WorkerReport.ts";
 
@@ -6,7 +6,7 @@ import { itemKey } from "./WorkerReport.ts";
 // wording alone can identify a step only if it occurs once in this form.
 export function replayedChoice(steps: readonly ActionStep[], itemId: string) {
   const matches = steps.filter((step) => itemKey("decision", step.question) === itemId);
-  return matches.length === 1 && matches[0]?.kind === "choice" ? matches[0] : undefined;
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 // A decision must have reached the intended worker before it unlocks related work.
@@ -39,9 +39,26 @@ export function decisionState(
     answers &&
     itemId &&
     !Object.hasOwn(answers, itemId) &&
-    action.dedupeKey.startsWith("report-question:group:")
+    action.dedupeKey.startsWith("report-question:")
       ? replayedChoice(action.steps, itemId)?.id
       : itemId;
+  if (
+    itemId &&
+    action.steps.length &&
+    action.source === "engine" &&
+    action.dedupeKey.startsWith("report-question:")
+  ) {
+    // Never use a sibling's answer or a partial form to release a dependent task.
+    if (
+      !answers ||
+      !answerId ||
+      !action.steps.some((step) => step.id === answerId) ||
+      action.steps.some(
+        (step) => !Object.hasOwn(answers, step.id) || !acceptsStepAnswer(step, answers[step.id]!),
+      )
+    )
+      return "review";
+  }
   const relevantAnswers =
     answers && answerId && Object.hasOwn(answers, answerId)
       ? [answers[answerId]]
@@ -50,7 +67,12 @@ export function decisionState(
   // explicit item selection can stop a task linked to one of these reviews.
   if (
     !coordinatorQuestion &&
-    [option, label, action.resolution?.note, ...relevantAnswers].some(
+    [
+      option,
+      label,
+      ...(itemId && answers ? [] : [action.resolution?.note]),
+      ...relevantAnswers,
+    ].some(
       (value) =>
         value &&
         /^(?:no|reject|decline|dismiss|blocked|cancel|stop|non|refuser|annuler|arrêter|nein)(?:[.! ]*)$/iu.test(

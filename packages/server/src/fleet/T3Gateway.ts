@@ -13,6 +13,7 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 import * as Schema from "effect/Schema";
+import type { AssistanceBrowserStatus } from "../engine/assistanceDiagnostics.ts";
 
 export interface NativeThreadIdentity {
   readonly environmentId: EnvironmentId;
@@ -299,6 +300,13 @@ export interface T3Gateway {
     runId?: RunId,
     offset?: number,
   ) => Promise<GatewayThreadDigest>;
+
+  /** Scoped, leak-free viewer status for an exact supervised assistance helper. */
+  readonly readSupervisedBrowserStatus?: (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ) => Promise<AssistanceBrowserStatus>;
 
   /** Optional for older test and embedded adapters. Results are ordered oldest first. */
   readonly readWorkerRuns?: (

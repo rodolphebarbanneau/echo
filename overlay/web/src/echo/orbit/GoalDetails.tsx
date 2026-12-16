@@ -1,8 +1,8 @@
-import { ECHO_RPC_METHODS } from "@echo/contracts";
+import { useEcho } from "../EchoProvider";
+import { GoalCompletion } from "../goals/GoalCompletion";
 import {
   AlertTriangleIcon,
   ArrowLeftIcon,
-  CheckCircle2Icon,
   CheckIcon,
   CircleIcon,
   FlagIcon,
@@ -13,10 +13,10 @@ import {
   RefreshCwIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+
 import { actionKindLabel } from "../actions/ActionView.logic";
 import { formatShortDate, isPastDue, relativeTime } from "../components/EchoBrand";
-import { activityLabel, formatLoopScheduleLabel } from "../goals/GoalView.logic";
+import { activityLabel, describeGoalLoop } from "../goals/GoalView.logic";
 import {
   Button,
   Empty,
@@ -30,11 +30,7 @@ import {
 } from "../t3";
 import { ORBIT_TONE_COLORS, ORBIT_TONE_INK_VARS } from "./orbitColors";
 import type { OrbitRingTone } from "./orbitTypes";
-import {
-  type SpaceBodyProps,
-  formatCheckProofLabel,
-  type SpacePresentation,
-} from "./spacePresentation";
+import { type SpaceBodyProps, type SpacePresentation } from "./spacePresentation";
 import type { SpaceSelection } from "./useSpaceSelection";
 import { resolveEffectiveCheckMet, type SpaceMutations } from "./useSpaceMutations";
 import { OrbitScrollPane } from "./OrbitScrollPane";
@@ -124,10 +120,7 @@ export function GoalDetails({
     view;
   const { u, spaceId, openActionLookup } = model;
   const {
-    editingGoalTitleId,
-    goalTitleDraft,
-    setGoalTitleDraft,
-    setEditingGoalTitleId,
+    goalTitle,
     newCheckText,
     setNewCheckText,
     hoveredCheckId,
@@ -137,25 +130,15 @@ export function GoalDetails({
     setHoveredActionId,
   } = selection;
   const {
-    mutate,
     isPending,
-    runGoalMutation,
-    handleRunLoopNow,
+    requestRun,
+    toggleGoalPause,
     handleSaveGoalTitle,
     handleCreateCheck,
     handleToggleCheckMet,
     optimisticCheckMet,
   } = mutations;
-  const goalTitleInputRef = useRef<HTMLInputElement | null>(null);
-  // Focus inline goal title input when entering rename mode
-  useEffect(() => {
-    if (!editingGoalTitleId) return;
-    const input = goalTitleInputRef.current;
-    if (!input) return;
-    input.focus();
-    input.select();
-  }, [editingGoalTitleId]);
-
+  const { state } = useEcho();
   if (!goal || !spaceId)
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 py-8">
@@ -175,6 +158,7 @@ export function GoalDetails({
         </Empty>
       </div>
     );
+  const loop = describeGoalLoop(goal.goal, !!state.automationPause);
   const addCheckForm = (
     <form
       className={
@@ -240,28 +224,53 @@ export function GoalDetails({
       {/* Goal Title (click to edit), Crisp Single Metadata Line & Controls */}
       <header className="shrink-0 space-y-2.5 border-b border-border/70 pb-4">
         <div>
-          {editingGoalTitleId === goal.id ? (
-            <Input
-              ref={goalTitleInputRef}
-              size="compact"
-              type="text"
-              value={goalTitleDraft}
-              aria-label="Goal title"
-              disabled={isPending(`goal:title:${goal.id}`)}
-              onChange={(e) => setGoalTitleDraft(e.target.value)}
-              onBlur={() => void handleSaveGoalTitle(goal)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void handleSaveGoalTitle(goal);
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setEditingGoalTitleId(null);
-                }
+          {goalTitle.draft ? (
+            <form
+              className="flex flex-wrap gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSaveGoalTitle(goal);
               }}
-              className="[&_input]:font-semibold"
-            />
+            >
+              <Input
+                ref={goalTitle.inputRef}
+                autoFocus
+                size="compact"
+                type="text"
+                value={goalTitle.draft.value}
+                aria-label="Goal title"
+                onChange={(event) => goalTitle.edit(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (!isPending("goal:title:" + goal.id)) goalTitle.finish();
+                  }
+                }}
+                className="min-w-0 flex-1 [&_input]:font-semibold"
+              />
+              <Button
+                size="xs"
+                type="submit"
+                disabled={!goalTitle.draft.value.trim() || isPending("goal:title:" + goal.id)}
+              >
+                {goalTitle.draft.error ? "Retry" : "Save"}
+              </Button>
+              <Button
+                size="xs"
+                type="button"
+                variant="ghost"
+                disabled={isPending("goal:title:" + goal.id)}
+                onClick={() => goalTitle.finish()}
+              >
+                Cancel
+              </Button>
+              {goalTitle.draft.error && (
+                <p role="alert" className="w-full text-xs text-destructive-foreground">
+                  {goalTitle.draft.error} Saved title · {goal.title}
+                </p>
+              )}
+            </form>
           ) : (
             <h2
               className="font-semibold tracking-[-0.022em] text-balance text-foreground"
@@ -276,10 +285,7 @@ export function GoalDetails({
                 render={
                   <button
                     type="button"
-                    onClick={() => {
-                      setGoalTitleDraft(goal.title);
-                      setEditingGoalTitleId(goal.id);
-                    }}
+                    onClick={() => goalTitle.edit(goal.title)}
                     className="w-full cursor-text rounded-md text-left transition-colors hover:bg-[var(--ob-hover)]"
                   />
                 }
@@ -342,33 +348,20 @@ export function GoalDetails({
             </>
           ) : null}
 
-          {goal.status === "active" && (
-            <>
-              <span aria-hidden="true" className="opacity-45">
-                ·
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <RefreshCwIcon className="size-3" />
-                <span>
-                  {goal.loopEnabled
-                    ? goal.loopSchedule
-                      ? `Loop ${formatLoopScheduleLabel(goal.loopSchedule)}`
-                      : "Loop on"
-                    : "Loop off"}
-                </span>
-              </span>
-            </>
-          )}
+          <span className="inline-flex min-w-0 items-center gap-1">
+            <RefreshCwIcon className="size-3 shrink-0" />
+            <span className="wrap-anywhere">{loop.summary}</span>
+          </span>
         </div>
 
         {/* Goal Action Controls */}
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-          {goal.status === "active" && goal.loopEnabled ? (
+          {loop.active ? (
             <Button
               variant="outline"
               size="xs"
               disabled={isPending(`loop:${goal.id}`)}
-              onClick={() => void handleRunLoopNow(goal)}
+              onClick={() => void requestRun(goal.id)}
             >
               {isPending(`loop:${goal.id}`) ? (
                 <Spinner size="sm" />
@@ -384,17 +377,7 @@ export function GoalDetails({
               variant="ghost-muted"
               size="xs"
               disabled={isPending(`goal:status:${goal.id}`)}
-              onClick={() =>
-                void runGoalMutation(
-                  `goal:status:${goal.id}`,
-                  goal.status === "paused" ? "Goal resumed" : "Goal paused",
-                  () =>
-                    mutate(ECHO_RPC_METHODS.goalsUpdate, {
-                      goalId: goal.id,
-                      status: goal.status === "paused" ? "active" : "paused",
-                    }),
-                )
-              }
+              onClick={() => void toggleGoalPause(goal.goal)}
             >
               {goal.status === "paused" ? (
                 <PlayIcon className="size-3" />
@@ -405,37 +388,12 @@ export function GoalDetails({
             </Button>
           ) : null}
 
-          {goal.status === "achieved" ? (
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={isPending(`goal:achieve:${goal.id}`)}
-              onClick={() =>
-                void runGoalMutation(`goal:achieve:${goal.id}`, "Goal reopened", () =>
-                  mutate(ECHO_RPC_METHODS.goalsReopen, { goalId: goal.id }),
-                )
-              }
-            >
-              <RotateCcwIcon className="size-3" />
-              <span>Reopen</span>
-            </Button>
-          ) : goal.goal.closeMode !== "standing" ? (
-            <Button
-              variant={
-                goal.totalCount > 0 && goal.metCount === goal.totalCount ? "default" : "outline"
-              }
-              size="xs"
-              disabled={isPending(`goal:achieve:${goal.id}`)}
-              onClick={() =>
-                void runGoalMutation(`goal:achieve:${goal.id}`, "Goal marked as achieved", () =>
-                  mutate(ECHO_RPC_METHODS.goalsAchieve, { goalId: goal.id }),
-                )
-              }
-            >
-              <CheckCircle2Icon className="size-3" />
-              <span>Mark achieved</span>
-            </Button>
-          ) : null}
+          <GoalCompletion compact key={goal.id} goal={goal.goal} />
+          {goal.status === "paused" && (
+            <p className="w-full text-xs text-muted-foreground">
+              No new scheduling for this Goal. Running threads may continue.
+            </p>
+          )}
         </div>
       </header>
 
@@ -535,74 +493,38 @@ export function GoalDetails({
                             lineHeight: 1.35,
                           }}
                         >
-                          {effectiveMet ? (
-                            <>
-                              <span
-                                className="font-medium"
-                                style={{ color: ORBIT_TONE_INK_VARS["ok"] }}
-                              >
-                                {formatCheckProofLabel(check)}
-                              </span>
-                              {check.proofText ? (
-                                <>
-                                  <span aria-hidden="true" className="opacity-45">
-                                    ·
-                                  </span>
-                                  <span className="truncate">{check.proofText}</span>
-                                </>
-                              ) : null}
-                              {check.check.proofAt ? (
-                                <>
-                                  <span aria-hidden="true" className="opacity-45">
-                                    ·
-                                  </span>
-                                  <span className="tabular-nums">
-                                    {relativeTime(check.check.proofAt)}
-                                  </span>
-                                </>
-                              ) : null}
-                            </>
-                          ) : linkedAction ? (
-                            <>
-                              <span
-                                className="font-medium"
-                                style={{ color: ORBIT_TONE_INK_VARS[linkedAction.tone] }}
-                              >
-                                {actionKindLabel(linkedAction.action)}
-                              </span>
-                              <span aria-hidden="true" className="opacity-45">
-                                ·
-                              </span>
-                              <span className="truncate text-foreground/85">
-                                {linkedAction.ask}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span
-                                style={
-                                  effectiveTone === "you"
-                                    ? { color: ORBIT_TONE_INK_VARS["you"] }
-                                    : effectiveTone === "bad"
-                                      ? { color: ORBIT_TONE_INK_VARS["bad"] }
-                                      : effectiveTone === "run"
-                                        ? { color: "var(--ob-fg)" }
-                                        : undefined
-                                }
-                              >
-                                {activityLabel(check.activity)}
-                              </span>
-                              {check.check.expectedProof ? (
-                                <>
-                                  <span aria-hidden="true" className="opacity-45">
-                                    ·
-                                  </span>
-                                  <span className="truncate">
-                                    Proof: {check.check.expectedProof}
-                                  </span>
-                                </>
-                              ) : null}
-                            </>
+                          <span className="text-foreground">
+                            {effectiveMet ? "Met" : "Unmet"} ·{" "}
+                            {check.check.decider === "human" ? "You decide" : "Echo verifies"}
+                          </span>
+                          {check.check.heldOpen && <span>Held open</span>}
+                          {!effectiveMet &&
+                            check.activity !== "open" &&
+                            check.activity !== "met" && (
+                              <span>{activityLabel(check.activity)}</span>
+                            )}
+                          {linkedAction && (
+                            <span className="w-full wrap-anywhere">
+                              {actionKindLabel(linkedAction.action)} · {linkedAction.ask}
+                            </span>
+                          )}
+                          {check.check.expectedProof && (
+                            <span className="w-full wrap-anywhere text-foreground">
+                              Expected evidence · {check.check.expectedProof}
+                            </span>
+                          )}
+                          {check.proofText && (
+                            <span className="w-full wrap-anywhere whitespace-pre-wrap text-foreground">
+                              {check.check.proofKind === "attestation"
+                                ? "Reviewer attestation"
+                                : "Verifier evidence"}
+                              {check.check.proofAt ? " · " + relativeTime(check.check.proofAt) : ""}
+                              <br />
+                              {check.proofText}
+                            </span>
+                          )}
+                          {!effectiveMet && !linkedAction && check.check.decider === "human" && (
+                            <span className="w-full">Mark as met records your decision.</span>
                           )}
                         </div>
                       </div>

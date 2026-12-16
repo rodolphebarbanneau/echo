@@ -12,7 +12,7 @@ import {
   isPullRequestWatchTask,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { parseUrl } from "@t3tools/shared/url";
-import { acceptsStepAnswer, workerThreadTitle } from "@echo/contracts";
+import { acceptsStepAnswer, formatProviderInputTitle, workerThreadTitle } from "@echo/contracts";
 import type { ActionStep, EffectPayload, EnvironmentId, RunId, ThreadId } from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
@@ -104,6 +104,7 @@ function privatePrompt(item: Row): boolean {
   return (
     item.userOnly === true ||
     item.sensitive === true ||
+    item.isSecret === true ||
     item.secret === true ||
     [item.title, item.prompt, item.command, item.reason, item.detail, item.appName].some(
       privateField,
@@ -323,11 +324,12 @@ export function extractPendingRequestDetail(
         detail: "",
       };
     }
+    const safeSubject = name && !privateField(name) ? name : null;
     return {
       requestId,
       source,
       kind: "input",
-      title: steps[0]!.heading,
+      title: formatProviderInputTitle(steps, { subject: safeSubject }) ?? steps[0]!.heading,
       detail: steps.map((step) => `[${step.heading}] ${step.question}`).join("\n"),
       steps,
     };

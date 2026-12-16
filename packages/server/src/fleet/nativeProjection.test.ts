@@ -641,6 +641,7 @@ describe("Native worker projection", () => {
       responseCapability: { supportsFeedback: true },
     };
     for (const extra of [
+      { isSecret: true, header: "Value", question: "Which value?", initialAnswer: "414993" },
       { question: "What is your OTP?" },
       { header: "Which API key should I use?" },
       { options: [{ ...option, label: "Which API key should I use?" }] },
@@ -681,7 +682,9 @@ describe("Native worker projection", () => {
           detail: "",
         },
       ]);
-      expect(JSON.stringify(result)).not.toMatch(/sibling|region|West|OTP|API key|not-for-echo/i);
+      expect(JSON.stringify(result)).not.toMatch(
+        /sibling|region|West|OTP|API key|not-for-echo|414993/i,
+      );
     }
     await expect(
       resolveRequestResponse(
@@ -740,5 +743,107 @@ describe("Native worker projection", () => {
     expect(
       extractPendingRequestDetail("Worker", false, summary, undefined, "What is your OTP?"),
     ).toMatchObject({ userOnly: true, nativeOnly: true, detail: "" });
+  });
+
+  it("derives distinct multi-step input titles from questions and thread subjects while keeping private steps hidden", () => {
+    const guide = extractPendingRequestDetail(
+      "Guide review",
+      false,
+      { id: "req_guide", kind: "user_input" },
+      {
+        turnItems: [
+          {
+            type: "user_input_request",
+            requestId: "req_guide",
+            questions: [
+              {
+                id: "examples",
+                header: "Question",
+                question: "Include guide examples?",
+                options: [
+                  { label: "Yes", description: "Include runnable examples" },
+                  { label: "No", description: "Keep it brief" },
+                ],
+              },
+              {
+                id: "preview",
+                header: "Question",
+                question: "Share a preview?",
+                options: [
+                  { label: "Yes", description: "Share draft link" },
+                  { label: "No", description: "Wait until published" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    );
+    expect(guide.title).toBe("Guide review · Include guide examples? + 1 more");
+    expect(guide.steps?.map((s) => s.id)).toEqual(["examples", "preview"]);
+
+    const untitled = extractPendingRequestDetail(
+      "Untitled thread",
+      false,
+      { id: "req_untitled", kind: "user_input" },
+      {
+        turnItems: [
+          {
+            type: "user_input_request",
+            requestId: "req_untitled",
+            questions: [
+              { id: "q1", header: "Frage 1", question: "Keep glossary sorted?", options: [] },
+              { id: "q2", header: "Frage 2", question: "Add cross links?", options: [] },
+            ],
+          },
+        ],
+      },
+    );
+    expect(untitled.title).toBe("Keep glossary sorted? + 1 more");
+
+    const customHeading = extractPendingRequestDetail(
+      "Rollout",
+      false,
+      { id: "req_custom", kind: "user_input" },
+      {
+        turnItems: [
+          {
+            type: "user_input_request",
+            requestId: "req_custom",
+            questions: [
+              { id: "target", header: "Target", question: "Which cluster?", options: [] },
+              { id: "window", header: "Window", question: "Which window?", options: [] },
+            ],
+          },
+        ],
+      },
+    );
+    expect(customHeading.title).toBe("Rollout · Target + 1 more");
+
+    const singleLong = extractPendingRequestDetail(
+      "Guide review",
+      false,
+      { id: "req_long", kind: "user_input" },
+      {
+        turnItems: [
+          {
+            type: "user_input_request",
+            requestId: "req_long",
+            questions: [
+              {
+                id: "long",
+                header: "Question",
+                question:
+                  "Please confirm which release checklist items should stay in the public alpha summary after reviewing the workspace permissions, sidebar counters, notification privacy rules, and French wording across both desktop and browser builds before sign-off?",
+                options: [],
+              },
+            ],
+          },
+        ],
+      },
+    );
+    expect(singleLong.title.length).toBeLessThanOrEqual(121);
+    expect(singleLong.title.endsWith("…")).toBe(true);
+    expect(singleLong.steps?.[0]?.question).toContain("before sign-off?");
   });
 });

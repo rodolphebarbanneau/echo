@@ -181,6 +181,8 @@ export function itemProgress(item: Item, action: Action | null) {
   if (action?.status === "resolved") return "Answered";
   if (action?.status === "dismissed") return "Dismissed";
   switch (item.disposition?.kind) {
+    case "waiting":
+      return "Waiting for a shared run";
     case "verification":
       return "Proof recorded";
     case "action":

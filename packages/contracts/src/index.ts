@@ -9,6 +9,7 @@ export * from "./space.ts";
 export * from "./goal.ts";
 export * from "./effect.ts";
 export * from "./action.ts";
+export * from "./actionIdentity.ts";
 export * from "./privateSetup.ts";
 export * from "./fleet.ts";
 export * from "./fileAccess.ts";

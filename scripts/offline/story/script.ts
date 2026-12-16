@@ -26,8 +26,14 @@ export interface StoryReport {
   readonly evidence: ReadonlyArray<{ readonly key: string; readonly description: string }>;
   readonly decisions: ReadonlyArray<{
     readonly key: string;
+    readonly subject?: string;
     readonly question: string;
-    readonly options: ReadonlyArray<{ readonly key: string; readonly label: string }>;
+    readonly context?: string;
+    readonly options: ReadonlyArray<{
+      readonly key: string;
+      readonly label: string;
+      readonly consequence?: string;
+    }>;
     readonly allowCustom: boolean;
     readonly evidenceKeys: ReadonlyArray<string>;
   }>;
@@ -103,10 +109,21 @@ export const WORKERS = {
       decisions: [
         {
           key: "threshold",
+          subject: "Kestrel rollback threshold",
           question: "Which error rate should stop the simulated Kestrel stage?",
+          context:
+            "The offline staging drill passed rollback in 41 seconds at 0.02% errors, and Kestrel needs a stop threshold before finishing the rollout plan.",
           options: [
-            { key: "strict", label: "0.05% errors" },
-            { key: "normal", label: "0.10% errors" },
+            {
+              key: "strict",
+              label: "0.05% errors",
+              consequence: "Halt the simulated stage earlier on small error spikes.",
+            },
+            {
+              key: "normal",
+              label: "0.10% errors",
+              consequence: "Allow slightly higher noise before triggering rollback.",
+            },
           ],
           allowCustom: false,
           evidenceKeys: ["drill"],
@@ -142,10 +159,21 @@ export const WORKERS = {
       decisions: [
         {
           key: "gpu",
+          subject: "10% rehearsal GPU frame time",
           question: "Extend the simulated 10% stage to investigate slow GPU frames?",
+          context:
+            "Integrated GPU p95 reached 17.8 ms against the 16.7 ms budget while production traffic remains unchanged. Kestrel needs your call before widening or stopping the rehearsal.",
           options: [
-            { key: "extend", label: "Keep testing at 10%" },
-            { key: "stop", label: "Stop the rehearsal" },
+            {
+              key: "extend",
+              label: "Keep testing at 10%",
+              consequence: "Run a longer simulated GPU check before considering wider traffic.",
+            },
+            {
+              key: "stop",
+              label: "Stop the rehearsal",
+              consequence: "End the rehearsal now while integrated GPU p95 is investigated.",
+            },
           ],
           allowCustom: false,
           evidenceKeys: ["frames"],

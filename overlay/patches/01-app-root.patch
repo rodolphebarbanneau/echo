@@ -14,7 +14,7 @@ diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
 
    // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
 diff --git a/apps/web/src/components/ThreadNotificationCoordinator.tsx b/apps/web/src/components/ThreadNotificationCoordinator.tsx
-index 4b208fd..580c4b1 100644
+index 4b208fd..db412c4 100644
 --- a/apps/web/src/components/ThreadNotificationCoordinator.tsx
 +++ b/apps/web/src/components/ThreadNotificationCoordinator.tsx
 @@ -54,6 +54,7 @@ import {
@@ -25,7 +25,7 @@ index 4b208fd..580c4b1 100644
 
  interface NotificationState extends ThreadNotificationObservation {
    readonly raw: OrchestrationV2ThreadShell;
-@@ -79,50 +80,29 @@ export function startThreadNotifications(
+@@ -79,50 +80,36 @@ export function startThreadNotifications(
    registry: AtomRegistry.AtomRegistry,
    router: AnyRouter,
  ): () => void {
@@ -80,6 +80,13 @@ index 4b208fd..580c4b1 100644
 +    getProjects: () => registry.get(environmentProjects.projectsAtom),
 +    getHiddenThreadKeys: () => registry.get(environmentThreadShells.hiddenThreadKeysAtom),
 +    inProjectScope: (env, id) => scopedProjectKeys?.has(`${env}:${id}`) ?? true,
++    isNativeThreadFocused: (environmentId, threadId) => {
++      const ref = { environmentId, threadId };
++      const active = activeThread();
++      return isThreadPopoutFocused(ref) || (document.visibilityState === "visible" &&
++        document.hasFocus() && active.environmentId === environmentId &&
++        active.threadId === threadId && !isThreadPoppedOut(ref));
++    },
 +    getWatchedThread: (env, id) => watched.get(env)?.previous.get(id) ?? null,
 +    isSnoozed: (state, now) => isSnoozedForNotification(state.thread, state.completedAt, now),
 +    onWorkspaceSwitch: () => closeHiddenPending(),
@@ -91,7 +98,7 @@ index 4b208fd..580c4b1 100644
      const remaining = (openToasts.get(key) ?? []).filter((id) => id !== toastId);
      if (remaining.length === 0) openToasts.delete(key);
      else openToasts.set(key, remaining);
-@@ -158,22 +138,15 @@ export function startThreadNotifications(
+@@ -158,22 +145,15 @@ export function startThreadNotifications(
        return (
          hidden.has(key) ||
          (live !== null && !live.has(key)) ||
@@ -117,7 +124,7 @@ index 4b208fd..580c4b1 100644
    };
 
    const present = (
-@@ -186,9 +159,11 @@ export function startThreadNotifications(
+@@ -186,9 +166,11 @@ export function startThreadNotifications(
        !inProjectScope(environmentId, thread) ||
        registry
          .get(environmentThreadShells.hiddenThreadKeysAtom)
@@ -126,28 +133,50 @@ index 4b208fd..580c4b1 100644
 +      !echo.shouldPresentNative(environmentId, state, kind)
      )
        return;
-+    const isCurrent = echo.recordNativePresented(environmentId, state, kind, null, false);
++    const preview = echo.nativeAttentionPreview(kind);
      const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
      const active = activeThread();
      const title =
-@@ -205,7 +180,7 @@ export function startThreadNotifications(
+@@ -204,8 +186,9 @@ export function startThreadNotifications(
+                 ? m(msg("Guest request"))
                  : m(msg("Input needed"));
      if (hasNotificationSound(mode)) {
++      const isCurrent = echo.recordNativePresented(environmentId, state, kind, null, false);
        void playNotificationSound(kind, () =>
 -        hasNotificationSound(getClientSettings().notificationMode),
 +        isCurrent() && hasNotificationSound(getClientSettings().notificationMode),
        );
      }
      const threadRef = { environmentId, threadId: thread.id };
-@@ -245,6 +220,7 @@ export function startThreadNotifications(
-           children: m(msg("Open thread")),
+@@ -220,12 +203,13 @@ export function startThreadNotifications(
+         active.threadId !== thread.id ||
+         isThreadPoppedOut(threadRef))
+     ) {
++      const isCurrent = echo.recordNativePresented(environmentId, state, kind, null, false);
+       const toastKey = threadKey({ environmentId, threadId: thread.id });
+       const toastId: ToastId = toastManager.add({
+         onRemove: (): void => forgetToast(toastKey, toastId),
+         type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
+-        title,
+-        description: thread.title,
++        title: preview?.title ?? title,
++        description: preview?.body ?? thread.title,
+         data: {
+           hideCopyButton: true,
+           leadingIcon:
+@@ -242,9 +226,10 @@ export function startThreadNotifications(
+             ),
+         },
+         actionProps: {
+-          children: m(msg("Open thread")),
++          children: preview?.open ?? m(msg("Open thread")),
            onClick: () => {
              toastManager.close(toastId);
-+            if (!isCurrent()) return;
++            if (!isCurrent() || echo.openMirroredAction(environmentId, state, kind, false)) return;
              if (revealThreadPopout(threadRef)) return;
              void router.navigate({
                to: "/$environmentId/$threadId",
-@@ -253,31 +229,32 @@ export function startThreadNotifications(
+@@ -253,31 +238,32 @@ export function startThreadNotifications(
            },
          },
        });
@@ -170,25 +199,27 @@ index 4b208fd..580c4b1 100644
      const windows = isWindowsPlatform(navigator.platform);
 -    const tag = threadNotificationTag(environmentId, thread.id);
      try {
-       const notification = new Notification(title, {
-         body: thread.title,
+-      const notification = new Notification(title, {
+-        body: thread.title,
 -        // Windows closes a toast that reuses a tag as soon as it shows, so its click never fires;
 -        // trackNotification closes the thread's previous one instead.
 -        tag: windows ? `${tag}-${(notificationSequence += 1)}` : tag,
++      const notification = new Notification(preview?.title ?? title, {
++        body: preview?.body ?? thread.title,
 +        tag: threadNotificationTag(environmentId, thread.id, windows ? ++notificationSequence : undefined),
          silent: true,
          // Windows drops clicks after a toast moves into Notification Center.
          requireInteraction: kind === "completion" && windows,
        });
 -      trackNotification(environmentId, thread, notification);
-+      echo.recordNativePresented(environmentId, state, kind, notification, true);
++      const isCurrent = echo.recordNativePresented(environmentId, state, kind, notification, true);
        notification.addEventListener("click", () => {
          notification.close();
-+        if (!isCurrent()) return;
++        if (!isCurrent() || echo.openMirroredAction(environmentId, state, kind, true)) return;
          if (revealThreadPopout(threadRef)) return;
          window.focus();
          void window.desktopBridge?.revealWindow().catch(() => undefined);
-@@ -288,6 +265,7 @@ export function startThreadNotifications(
+@@ -288,6 +274,7 @@ export function startThreadNotifications(
        });
      } catch {
        // Some browsers expose Notification but reject desktop presentation.
@@ -196,7 +227,7 @@ index 4b208fd..580c4b1 100644
      }
    };
 
-@@ -358,7 +336,6 @@ export function startThreadNotifications(
+@@ -358,7 +345,6 @@ export function startThreadNotifications(
        };
        next.set(thread.id, state);
        changed.push([prior, state]);
@@ -204,7 +235,7 @@ index 4b208fd..580c4b1 100644
      }
      entry.reconnecting = false;
      entry.previous = next;
-@@ -366,12 +343,13 @@ export function startThreadNotifications(
+@@ -366,12 +352,13 @@ export function startThreadNotifications(
      const now = Date.now();
      for (const [prior, state] of changed) {
        entry.gate.observe(state.thread.id, prior, state, {
@@ -219,7 +250,7 @@ index 4b208fd..580c4b1 100644
    };
 
    const watchEnvironment = (environmentId: EnvironmentId): WatchedEnvironment => {
-@@ -440,13 +418,7 @@ export function startThreadNotifications(
+@@ -440,13 +427,7 @@ export function startThreadNotifications(
    const pruneRemovedEnvironments = () => {
      const activeIds = new Set(registry.get(environmentSummaries.environmentIdsAtom));
      closeToasts((key) => !activeIds.has(parseThreadKey(key).environmentId));
@@ -234,7 +265,7 @@ index 4b208fd..580c4b1 100644
    };
 
    // Listeners that only exist for some notification modes, rebuilt when the mode changes.
-@@ -471,9 +443,11 @@ export function startThreadNotifications(
+@@ -471,9 +452,11 @@ export function startThreadNotifications(
      if (hasNotificationSound(nextMode)) {
        // Electron's default autoplay policy needs no gesture, unlike browsers.
        if (window.desktopBridge) unlockNotificationAudio();
@@ -246,7 +277,7 @@ index 4b208fd..580c4b1 100644
          document.removeEventListener("pointerdown", unlockNotificationAudio);
          document.removeEventListener("keydown", unlockNotificationAudio);
        });
-@@ -511,6 +485,7 @@ export function startThreadNotifications(
+@@ -511,6 +494,7 @@ export function startThreadNotifications(
      syncProjectScope();
      applyMode();
      syncEnvironments();
@@ -254,7 +285,7 @@ index 4b208fd..580c4b1 100644
    };
    const unsubscribeSettings = subscribeClientSettings(onSettings);
    const unsubscribeEnvironmentIds = registry.subscribe(
-@@ -538,6 +513,7 @@ export function startThreadNotifications(
+@@ -538,6 +522,7 @@ export function startThreadNotifications(
      for (const entry of watched.values()) entry.unsubscribe();
      watched.clear();
      stopModeListeners();

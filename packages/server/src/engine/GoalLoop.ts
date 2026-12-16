@@ -2,6 +2,7 @@
 import * as DateTime from "effect/DateTime";
 import type { SpaceId, Goal, GoalId, WakeRecord } from "@echo/contracts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
+import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 
@@ -64,6 +65,25 @@ function minuteWindowKey(date: Date): string {
   const h = String(date.getHours()).padStart(2, "0");
   const min = String(date.getMinutes()).padStart(2, "0");
   return `${y}-${m}-${d}T${h}:${min}`;
+}
+
+/** Keeps one stable Goal ID ahead of a sanitized title so quotes, brackets,
+ * semicolons or long titles cannot redirect attribution or truncate Goal IDs. */
+function formatGoalWakeTarget(goal: Pick<Goal, "id" | "title">, idleCount?: number): string {
+  const sanitized = cutUtf16Safe(
+    goal.title
+      .replace(/[\r\n\t]+/gu, " ")
+      .replaceAll('"', "'")
+      .replaceAll("[", "(")
+      .replaceAll("]", ")")
+      .replaceAll(";", ",")
+      .replace(/\s+/gu, " ")
+      .trim(),
+    45,
+  ).trim();
+  const titlePart = sanitized ? ` "${sanitized}"` : "";
+  const idlePart = idleCount === undefined ? "" : ` (${idleCount} idle)`;
+  return `Goal [${goal.id}]${titlePart}${idlePart}`;
 }
 
 /**
@@ -205,7 +225,8 @@ export class GoalLoop {
   runGoalNow(goalId: GoalId): { readonly triggered: boolean } {
     const goal = this.store.goals.getGoal(goalId);
     if (
-      !goal ||
+      this.store.automationPause ||
+      !goal?.loopEnabled ||
       goal.status !== "active" ||
       this.store.getSpace(goal.spaceId)?.status !== "active"
     ) {
@@ -213,7 +234,7 @@ export class GoalLoop {
     }
     this.dispatcher.enqueueWake({
       spaceId: goal.spaceId,
-      reason: `goal_loop_manual: Goal [${goal.id}] run requested for goal "${goal.title}"`,
+      reason: `goal_loop_manual: ${formatGoalWakeTarget(goal)}`,
       eventIds: [],
       immediate: true,
     });
@@ -377,7 +398,7 @@ export class GoalLoop {
 
       if (idleChecks.length > 0) {
         const requests = bySpace.get(goal.spaceId) ?? [];
-        requests.push(`Goal [${goal.id}] "${goal.title.slice(0, 45)}" (${idleChecks.length} idle)`);
+        requests.push(formatGoalWakeTarget(goal, idleChecks.length));
         bySpace.set(goal.spaceId, requests);
       }
     }

@@ -1,5 +1,12 @@
 import { epochMillis, isoAt, nowIso } from "../time.ts";
-import { ASSISTANCE_TTL_MS, assistanceExpiresAt, assistanceWindowClosed } from "@echo/contracts";
+import {
+  ASSISTANCE_TTL_MS,
+  assistanceExpiresAt,
+  assistanceWindowClosed,
+  formatProviderInputTitle,
+  isPublicActionStep,
+  needsDerivedProviderInputAsk,
+} from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -142,9 +149,32 @@ export class ActionStore {
         input.evidence.length === 0 &&
         input.steps.length === 1 &&
         (input.steps[0]?.kind === "native" || input.steps[0]?.kind === "secret");
+      const rawExistingAsk = String(existingRow.ask);
+      const subjectlessAsk = formatProviderInputTitle(existing.steps);
+      const canUpgradeSubject =
+        existing.steps.length > 1 &&
+        subjectlessAsk !== null &&
+        rawExistingAsk === subjectlessAsk &&
+        input.ask.endsWith(` · ${subjectlessAsk}`);
+      const refreshInputTitle =
+        (input.source === "t3_request" || input.source === "t3_workflow") &&
+        input.kind === "input" &&
+        existing.kind === "input" &&
+        input.source === existing.source &&
+        input.sourceRef === existing.sourceRef &&
+        input.environmentId === existing.environmentId &&
+        input.threadId === existing.threadId &&
+        input.effect === null &&
+        existing.effect === null &&
+        input.steps.length > 0 &&
+        input.steps.every(isPublicActionStep) &&
+        canonicalJson(existing.steps) === canonicalJson(input.steps) &&
+        rawExistingAsk !== input.ask &&
+        (needsDerivedProviderInputAsk({ ...existing, ask: rawExistingAsk }) || canUpgradeSubject);
       const enrich =
         actor === "system:action_factory" &&
         (restrict ||
+          refreshInputTitle ||
           (existing.steps[0]?.heading === "Loading worker request" && existing.effect === null)) &&
         input.spaceId === existing.spaceId &&
         input.steps[0]?.heading !== "Loading worker request" &&

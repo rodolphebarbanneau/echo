@@ -2,6 +2,49 @@ import { describe, expect, it } from "vite-plus/test";
 import { parseWorkerReport } from "./WorkerReport.ts";
 
 describe("Worker reports", () => {
+  it("retains work and dependencies in historical v1 reports with repetitive copy", () => {
+    const legacy = {
+      version: 1,
+      outcome: "partial",
+      summary: "Which format?",
+      changes: [{ text: "Prepared a draft", evidenceKeys: [] }],
+      evidence: [],
+      verification: [],
+      decisions: [
+        {
+          key: "format",
+          question: "Which format?",
+          options: [{ key: "pdf", label: "PDF" }],
+          recommendation: { optionKey: "pdf", rationale: "PDF" },
+          allowCustom: true,
+          evidenceKeys: [],
+        },
+      ],
+      blockers: [{ key: "review", text: "Awaiting review", evidenceKeys: [] }],
+      nextSteps: [
+        {
+          key: "export",
+          text: "Export the draft",
+          evidenceKeys: [],
+          dependsOn: ["format", "review"],
+        },
+      ],
+    };
+    for (const result of [
+      parseWorkerReport("", "completed", false, legacy),
+      parseWorkerReport("```echo-report\n" + JSON.stringify(legacy) + "\n```", "completed"),
+    ]) {
+      expect(result.report).toMatchObject({
+        structured: true,
+        inconsistent: false,
+        changes: ["Prepared a draft"],
+      });
+      const [decision, blocker, task] = result.items;
+      expect(decision?.kind).toBe("decision");
+      expect(blocker?.kind).toBe("blocker");
+      expect(task).toMatchObject({ kind: "task", dependsOn: [decision?.id, blocker?.id] });
+    }
+  });
   it("extracts multiple questions, open tasks and blockers while skipping quotes and code", () => {
     const result = parseWorkerReport(
       [

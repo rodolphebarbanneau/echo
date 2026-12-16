@@ -596,6 +596,62 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
         WHERE status != 'skipped';
     `,
   },
+  {
+    version: 22,
+    name: "022_worker_recovery_receipt",
+    sql: `
+      CREATE TABLE worker_recovery_receipt (
+        action_id TEXT PRIMARY KEY REFERENCES action(id) ON DELETE CASCADE,
+        version TEXT NOT NULL,
+        reports_json TEXT NOT NULL
+      );
+      -- Keep only pointers to excluded reports. Renewed access must never
+      -- apply a decision that did not cover them.
+      CREATE TABLE worker_recovery_hold (
+        action_id TEXT NOT NULL REFERENCES action(id) ON DELETE CASCADE,
+        result_id TEXT NOT NULL REFERENCES worker_result(id) ON DELETE CASCADE,
+        PRIMARY KEY (action_id, result_id)
+      ) WITHOUT ROWID;
+      -- Current membership is authoritative. Even closed previews can expose
+      -- titles, excerpts and obsolete counts after a transfer or revocation.
+      CREATE TEMP TABLE recovery_previews AS
+        SELECT id, ask, summary, evidence_json FROM action
+        WHERE source='engine' AND dedupe_key GLOB 'worker-recovery:*';
+      WITH replacement(title, detail) AS (VALUES (
+        'Review unfinished worker reports?',
+        'The Orchestrator left work unassigned after reviewing worker reports.'
+      ))
+      UPDATE action SET ask=title, summary=detail, evidence_json='[]',
+        environment_id=NULL, thread_id=NULL, check_id=NULL, source_ref=NULL
+        FROM replacement WHERE id IN (SELECT id FROM recovery_previews)
+          AND (ask<>title OR summary<>detail OR evidence_json<>'[]' OR environment_id IS NOT NULL
+            OR thread_id IS NOT NULL OR check_id IS NOT NULL OR source_ref IS NOT NULL);
+      UPDATE schema_meta SET value=CAST(value AS INTEGER)+1
+        WHERE key='revision' AND changes()>0;
+
+      -- Retain the mutation keys so replay cannot execute a saved decision twice.
+      UPDATE client_mutation SET response_json='null'
+        WHERE method GLOB 'echo.actions.*' AND json_valid(response_json)
+          AND json_extract(response_json,'$.id') IN (SELECT id FROM recovery_previews);
+
+      -- Custom widgets can retain just the excerpt or title, without an Action ID.
+      CREATE TEMP TABLE recovery_snapshot_terms (value TEXT PRIMARY KEY) WITHOUT ROWID;
+      INSERT OR IGNORE INTO recovery_snapshot_terms
+        SELECT id FROM recovery_previews UNION ALL
+        SELECT ask FROM recovery_previews WHERE ask<>'' UNION ALL
+        SELECT summary FROM recovery_previews WHERE summary<>'' UNION ALL
+        SELECT atom FROM recovery_previews, json_tree(CASE WHEN json_valid(evidence_json) THEN evidence_json END)
+          WHERE key IN ('title','markdown') AND type='text' AND atom<>'';
+      DELETE FROM widget_snapshot WHERE EXISTS (SELECT 1 FROM recovery_previews) AND (
+        EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(data_json) THEN data_json END)
+          WHERE atom IN (SELECT value FROM recovery_snapshot_terms)) OR
+        EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(tree_json) THEN tree_json END)
+          WHERE atom IN (SELECT value FROM recovery_snapshot_terms))
+      );
+      DROP TABLE recovery_snapshot_terms;
+      DROP TABLE recovery_previews;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

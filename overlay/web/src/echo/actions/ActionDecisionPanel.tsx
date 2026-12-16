@@ -1,4 +1,4 @@
-import type { Action } from "@echo/contracts";
+import { isWorkerRecovery, type Action } from "@echo/contracts";
 import { ExternalLinkIcon, ListChecksIcon, LockKeyholeIcon, ShieldCheckIcon } from "lucide-react";
 import { useId, useState } from "react";
 import {
@@ -19,6 +19,7 @@ import {
   actionDecision,
   isThreadDecision,
 } from "./ActionView.logic";
+import { useRecoveryLanguage } from "./recoverySubjects";
 
 function decisionSummary(action: Action): string {
   const proposal = action.proposal;
@@ -60,6 +61,8 @@ export function ActionDecisionPanel({
   readonly onOpenThread: () => void;
 }) {
   const decision = actionDecision(action);
+  const fr = useRecoveryLanguage() === "fr" && decision === "recovery" && isWorkerRecovery(action);
+  const heading = fr ? "Votre décision" : "Your decision";
   const id = useId();
   const [confirming, setConfirming] = useState<string | null>(null);
   if (!decision) return null;
@@ -105,6 +108,19 @@ export function ActionDecisionPanel({
     persistentOption,
   ]);
   function optionHint(id: string) {
+    if (decision === "recovery") {
+      if (fr)
+        return id === "retry"
+          ? "L’orchestrateur examinera ces rapports pour planifier la suite. Ce choix ne relance aucune commande."
+          : "Les tâches quittent la file d’examen. Aucune n’est marquée comme terminée.";
+      if (action.dedupeKey.startsWith("route-recovery:"))
+        return id === "retry"
+          ? "Ask Root to review the saved response again. This does not repeat the Space’s work."
+          : "Close the request without another review by Root.";
+      return id === "retry"
+        ? "Return these reports to the Orchestrator to plan the next steps. This choice repeats no commands."
+        : "Leave the work out of the review queue. Nothing is marked complete.";
+    }
     if (decision === "delivery") {
       return id === "inspect_delivery"
         ? "Check whether the worker received your answer without sending it again."
@@ -139,12 +155,17 @@ export function ActionDecisionPanel({
   }
 
   return (
-    <div role="group" aria-label="Your decision" className="grid gap-2">
+    <div role="group" aria-label={heading} className="grid gap-2">
       <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        <ShieldCheckIcon className="size-4" aria-hidden="true" /> Your decision
+        <ShieldCheckIcon className="size-4" aria-hidden="true" /> {heading}
       </div>
       {action.options.map((option, index) => {
         if (!acceptsActionReply(action, { optionId: option.id })) return null;
+        const label = fr
+          ? option.id === "retry"
+            ? "Demander un nouvel examen"
+            : "Clore sans nouvel examen"
+          : option.label;
         const permanent = decision === "permission" && option.id === "acceptAlways";
         const changesRules =
           option.id === "approve" &&
@@ -159,7 +180,7 @@ export function ActionDecisionPanel({
           <button
             type="button"
             key={option.id}
-            aria-label={option.label}
+            aria-label={label}
             aria-describedby={showHint ? `${description} ${description}-hint` : description}
             disabled={disabled || denied || optionOnHold(action, option, automation)}
             onClick={() => {
@@ -180,7 +201,7 @@ export function ActionDecisionPanel({
                 destructive && option.id === "approve" && "text-destructive-foreground",
               )}
             >
-              {option.label}
+              {label}
             </span>
             <span
               id={description}

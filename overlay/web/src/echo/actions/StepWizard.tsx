@@ -1,8 +1,21 @@
+import {
+  ChoiceDetails,
+  WorkerQuestionFacts,
+  workerStepTitle,
+  type QuestionFacts,
+} from "./WorkerQuestionFacts";
 import { choiceValue, isStepDone, stepTitle } from "./actionSteps";
 import type { useStepWizard } from "./useStepWizard";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
-import type { ActionStep, EnvironmentId, ThreadId } from "@echo/contracts";
+import {
+  collapseActionWhitespace,
+  containsSensitiveCredential,
+  isPlaceholderStepHeading,
+  type ActionStep,
+  type EnvironmentId,
+  type ThreadId,
+} from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
@@ -32,7 +45,9 @@ function stepPreviewText(
   if (step.kind === "secret") {
     return secretConfirmed.has(step.id) ? "Confirmed in thread" : "Enter directly in thread";
   }
+  if (step.kind === "native") return "Open worker thread";
   const value = answers[step.id] ?? "";
+  if (containsSensitiveCredential(value)) return "Private answer";
   if (step.kind === "choice" && Object.hasOwn(answers, step.id)) {
     return step.choices?.find((choice) => choiceValue(choice) === value)?.label ?? value;
   }
@@ -40,8 +55,6 @@ function stepPreviewText(
     switch (step.kind) {
       case "choice":
         return step.allowCustomAnswer === false ? "Choose an option" : "Choose or type an answer";
-      case "native":
-        return "Open worker thread";
       case "confirm":
         return "Confirm or decline";
       case "value":
@@ -95,11 +108,13 @@ export function StepWizard({
   environmentId,
   threadId,
   variant = "default",
+  facts,
 }: {
   readonly wizard: ReturnType<typeof useStepWizard>;
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
   readonly variant?: "default" | "orbit";
+  readonly facts?: QuestionFacts | undefined;
 }) {
   const {
     steps,
@@ -110,6 +125,7 @@ export function StepWizard({
     isLast,
     allStepsComplete,
     disabled,
+    navigationDisabled,
     editor,
     secretConfirmed,
     setSecretConfirmed,
@@ -209,7 +225,27 @@ export function StepWizard({
   ]);
 
   if (!current) return null;
-  const showHelp = Boolean(current.help && current.help !== current.question);
+  const context = facts?.byStep.get(current.id);
+  const descriptionId = context ? wizard.questionId + "-evidence" : undefined;
+  const detail = current.workerContext ? (
+    <WorkerQuestionFacts
+      stepId={current.id}
+      facts={facts}
+      {...(descriptionId ? { id: descriptionId } : {})}
+    />
+  ) : null;
+  const handoff = current.kind === "secret" || current.kind === "native";
+  const question = handoff
+    ? "Complete this step in the worker thread."
+    : containsSensitiveCredential(current.question)
+      ? "Review this question in the worker thread."
+      : current.question;
+  const showHelp = Boolean(
+    !handoff &&
+    current.help &&
+    current.help !== current.question &&
+    !containsSensitiveCredential(current.help),
+  );
 
   if (variant === "orbit") {
     const submitLabel = allStepsComplete
@@ -238,9 +274,9 @@ export function StepWizard({
                     role="tab"
                     aria-selected={isNow}
                     aria-current={isNow ? "step" : undefined}
-                    aria-label={`Step ${idx + 1}: ${stepTitle(step)}`}
-                    title={`${idx + 1}. ${stepTitle(step)}`}
-                    disabled={disabled}
+                    aria-label={`Step ${idx + 1}: ${workerStepTitle(step, facts, stepTitle(step))}`}
+                    title={`${idx + 1}. ${workerStepTitle(step, facts, stepTitle(step))}`}
+                    disabled={navigationDisabled}
                     onClick={() => goToStep(idx)}
                     className={cn(
                       "h-1.5 cursor-pointer rounded-full transition-colors duration-200 disabled:pointer-events-none disabled:opacity-50",
@@ -264,7 +300,12 @@ export function StepWizard({
               <span>
                 Step {stepIndex + 1} / {steps.length}
               </span>
-              {current.heading && stepTitle(current) !== current.question ? (
+              {!handoff &&
+              current.heading &&
+              !containsSensitiveCredential(current.heading) &&
+              !isPlaceholderStepHeading(current.heading) &&
+              collapseActionWhitespace(current.heading) !==
+                collapseActionWhitespace(current.question) ? (
                 <>
                   <span aria-hidden="true" className="mx-1.5 opacity-45">
                     ·
@@ -294,7 +335,7 @@ export function StepWizard({
                   }
             }
           >
-            {current.question}
+            {question}
           </h3>
           {showHelp ? (
             <p
@@ -307,8 +348,14 @@ export function StepWizard({
         </div>
 
         {/* Step body */}
+        {detail}
         {current.kind === "choice" && current.choices ? (
-          <div className="flex flex-col gap-2" role="radiogroup" aria-label={current.question}>
+          <div
+            className="flex flex-col gap-2"
+            role="radiogroup"
+            aria-label={question}
+            aria-describedby={descriptionId}
+          >
             {current.choices.map((choice, idx) => {
               const isSelected = currentAnswer === choiceValue(choice);
               const isPicking = pickingChoice === choiceValue(choice);
@@ -366,18 +413,19 @@ export function StepWizard({
                       </span>
                     ) : null}
 
-                    {choice.hint && choice.hint !== choice.label ? (
-                      <span className="block text-xs leading-relaxed text-muted-foreground">
-                        {choice.hint}
-                      </span>
-                    ) : null}
+                    <ChoiceDetails choice={choice} context={context} />
                   </span>
                 </button>
               );
             })}
           </div>
         ) : current.kind === "confirm" ? (
-          <div className="flex flex-col gap-2" role="radiogroup" aria-label={current.question}>
+          <div
+            className="flex flex-col gap-2"
+            role="radiogroup"
+            aria-label={question}
+            aria-describedby={descriptionId}
+          >
             {(
               [
                 {
@@ -439,7 +487,7 @@ export function StepWizard({
           <div className="space-y-2.5">
             <Alert variant="warning" controlAlignment="first-line">
               <KeyRoundIcon className="size-4" />
-              <AlertTitle>{current.secretLabel ?? "Secret required in thread"}</AlertTitle>
+              <AlertTitle>Secret required in thread</AlertTitle>
               <AlertDescription className="space-y-2.5">
                 <p>
                   Echo never reads or stores secrets. Enter this value directly in the worker
@@ -468,7 +516,7 @@ export function StepWizard({
                 <Button
                   variant="ghost-muted"
                   size="sm"
-                  disabled={Boolean(disabled)}
+                  disabled={navigationDisabled}
                   onClick={() => goToStep(stepIndex - 1)}
                 >
                   <ArrowLeftIcon className="size-3.5" />
@@ -547,7 +595,7 @@ export function StepWizard({
                 <li key={step.id}>
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={navigationDisabled}
                     aria-current={isNow ? "step" : undefined}
                     onClick={() => goToStep(idx)}
                     className={cn(
@@ -584,7 +632,7 @@ export function StepWizard({
                             isNow || done ? "text-foreground" : "text-muted-foreground",
                           )}
                         >
-                          {stepTitle(step)}
+                          {workerStepTitle(step, facts, stepTitle(step))}
                         </span>
                         <span
                           className={cn(
@@ -624,7 +672,7 @@ export function StepWizard({
               wizard.questionIsTitle && "sr-only",
             )}
           >
-            {current.question}
+            {question}
           </h3>
           {showHelp ? (
             <p className="text-xs leading-relaxed text-pretty text-muted-foreground">
@@ -633,8 +681,14 @@ export function StepWizard({
           ) : null}
         </div>
 
+        {detail}
         {current.kind === "choice" && current.choices ? (
-          <div className="space-y-1.5 pt-0.5" role="radiogroup" aria-label={current.question}>
+          <div
+            className="space-y-1.5 pt-0.5"
+            role="radiogroup"
+            aria-label={question}
+            aria-describedby={descriptionId}
+          >
             {current.choices.map((choice, idx) => {
               const isSelected = currentAnswer === choiceValue(choice);
               const isPicking = pickingChoice === choiceValue(choice);
@@ -680,11 +734,7 @@ export function StepWizard({
                         </span>
                       ) : null}
                     </span>
-                    {choice.hint && choice.hint !== choice.label ? (
-                      <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-                        {choice.hint}
-                      </span>
-                    ) : null}
+                    <ChoiceDetails choice={choice} context={context} />
                   </span>
 
                   {idx < 9 ? (
@@ -697,7 +747,12 @@ export function StepWizard({
             })}
           </div>
         ) : current.kind === "confirm" ? (
-          <div className="space-y-1.5 pt-0.5" role="radiogroup" aria-label={current.question}>
+          <div
+            className="space-y-1.5 pt-0.5"
+            role="radiogroup"
+            aria-label={question}
+            aria-describedby={descriptionId}
+          >
             {(
               [
                 {
@@ -762,7 +817,7 @@ export function StepWizard({
           <div className="space-y-3 pt-0.5">
             <Alert variant="warning" controlAlignment="first-line">
               <KeyRoundIcon className="size-4" />
-              <AlertTitle>{current.secretLabel ?? "Secret required in thread"}</AlertTitle>
+              <AlertTitle>Secret required in thread</AlertTitle>
               <AlertDescription className="space-y-2.5">
                 <p>
                   Echo never reads, collects, or stores secrets. Enter this value directly in the
@@ -791,7 +846,7 @@ export function StepWizard({
             <Button
               variant="outline"
               size="sm"
-              disabled={stepIndex === 0 || disabled}
+              disabled={stepIndex === 0 || navigationDisabled}
               onClick={() => goToStep(stepIndex - 1)}
             >
               Back

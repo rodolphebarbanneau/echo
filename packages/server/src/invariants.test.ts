@@ -585,6 +585,7 @@ describe("Orchestration permissions and proof integrity", () => {
     await h.engine.handleRpc(FULL_USER, ECHO_RPC_METHODS.linksDismissSuggestion, {
       mutationId: "m_dismiss",
       linkId: suggested!.id,
+      role: suggested!.role,
     });
 
     const reSuggested = h.engine.store.goals.upsertThreadLink({

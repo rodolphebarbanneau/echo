@@ -1,4 +1,12 @@
-import type { ActionId, SpaceId, WakeId, WakeRecord } from "@echo/contracts";
+import {
+  EchoRpcError,
+  isRouteRecovery,
+  type Action,
+  type ActionId,
+  type SpaceId,
+  type WakeId,
+  type WakeRecord,
+} from "@echo/contracts";
 import { newId, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
@@ -231,7 +239,21 @@ export class RootRoutes {
     return this.readRoute(spaceId, id);
   }
 
-  acknowledge(id: string, reason: string, kind: unknown = "conclusion", reference?: unknown) {
+  acknowledge(
+    target: string | Action,
+    reason: string,
+    kind: unknown = "conclusion",
+    reference?: unknown,
+  ) {
+    // Ordinary Root tools address the route itself and retain idempotent acknowledgment.
+    // A user decision instead belongs to one failed return attempt.
+    if (typeof target === "string") return this.acknowledgeOutcome(target, reason, kind, reference);
+    return this.store.atomic(() =>
+      this.acknowledgeOutcome(this.recoveryId(target), reason, kind, reference),
+    );
+  }
+
+  private acknowledgeOutcome(id: string, reason: string, kind: unknown, reference?: unknown) {
     const row = this.row(id);
     const explanation = bounded(reason, 500, "disposition");
     if (
@@ -297,7 +319,12 @@ export class RootRoutes {
         .run(at, explanation, disposition, id);
       if (!changed.changes) throw new Error("The response changed. Read the current outcome.");
       const action = this.store.actions.findActionByDedupeKey(this.recoveryKey(row));
-      if (action && (action.status === "open" || action.status === "snoozed"))
+      if (
+        action &&
+        isRouteRecovery(action) &&
+        action.sourceRef === row.id &&
+        (action.status === "open" || action.status === "snoozed")
+      )
         this.store.actions.updateAction(
           "system:worker_report",
           { ...action, status: "dismissed", snoozedUntil: null, resolvedAt: at },
@@ -310,12 +337,39 @@ export class RootRoutes {
   private recoveryKey(row: Route) {
     return "route-recovery:" + row.id + ":" + row.return_wake_id;
   }
-  resumeRoute(id: string) {
-    this.db
-      .prepare(
-        "UPDATE root_route SET return_attempts=0,return_wake_id=NULL WHERE id=? AND returned_at IS NULL AND outcome IS NOT NULL",
-      )
-      .run(id);
+  private recoveryId(action: Action) {
+    const row = action.sourceRef && this.row(action.sourceRef);
+    if (
+      !row ||
+      !isRouteRecovery(action) ||
+      row.returned_at !== null ||
+      row.outcome === null ||
+      row.return_attempts < 2 ||
+      !row.return_wake_id ||
+      action.dedupeKey !== this.recoveryKey(row)
+    )
+      throw new EchoRpcError({
+        code: "conflict",
+        reason:
+          "Root already handled this response or a newer review replaced it. Refresh the request.",
+      });
+    return row.id;
+  }
+
+  resumeRoute(target: string | Action) {
+    this.store.atomic(() => {
+      const id = typeof target === "string" ? target : this.recoveryId(target);
+      const changed = this.db
+        .prepare(
+          "UPDATE root_route SET return_attempts=0,return_wake_id=NULL WHERE id=? AND returned_at IS NULL AND outcome IS NOT NULL",
+        )
+        .run(id);
+      if (!changed.changes)
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This response is no longer waiting for Root review.",
+        });
+    });
   }
 
   delivered(wake: WakeRecord, reasons: readonly string[]) {
@@ -432,8 +486,8 @@ export class RootRoutes {
     const key = this.recoveryKey(route);
     const action = this.store.actions.findActionByDedupeKey(key);
     if (action) {
-      if (action.status === "dismissed")
-        this.acknowledge(route.id, "User dismissed the request for further coordination.");
+      if (action.status === "dismissed" && isRouteRecovery(action) && action.sourceRef === route.id)
+        this.acknowledge(action, "User dismissed the request for further coordination.");
       return;
     }
     this.store.actions.upsertAction("system:worker_report", {

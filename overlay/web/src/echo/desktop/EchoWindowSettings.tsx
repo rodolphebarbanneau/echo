@@ -1,6 +1,11 @@
 import type { DesktopBridge } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  readDesktopNotificationPreview,
+  setDesktopNotificationPreview,
+  subscribeDesktopNotificationPreview,
+} from "../notifications/actionNotificationPresentation";
 import {
   SettingsRow,
   SettingResetButton,
@@ -9,10 +14,52 @@ import {
   SelectPopup,
   SelectTrigger,
   SelectValue,
+  Switch,
 } from "../t3";
 
 type Bridge = NonNullable<DesktopBridge["echoWindow"]>;
 type Behavior = Parameters<NonNullable<Bridge["setCloseBehavior"]>>[0];
+
+export function ActionPreviewSetting() {
+  const gt = useGT();
+  const [failed, setFailed] = useState(false);
+  const preview = useSyncExternalStore(
+    subscribeDesktopNotificationPreview,
+    readDesktopNotificationPreview,
+    () => "minimal",
+  );
+  function save(enabled: boolean) {
+    try {
+      setDesktopNotificationPreview(enabled ? "preview" : "minimal");
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }
+  const title = gt`Show Action previews`;
+  return (
+    <SettingsRow
+      id="action-notification-preview"
+      devicePreference
+      title={title}
+      description={gt`Include the subject and question in desktop notifications on this device. These can appear on the lock screen. Private requests stay hidden.`}
+      status={
+        failed ? (
+          <span
+            role="alert"
+            className="text-destructive-foreground"
+          >{gt`Couldn’t save this preference on your device.`}</span>
+        ) : null
+      }
+      resetAction={
+        preview === "preview" ? (
+          <SettingResetButton ariaLabel={gt`Hide Action previews`} onClick={() => save(false)} />
+        ) : null
+      }
+      control={<Switch aria-label={title} checked={preview === "preview"} onCheckedChange={save} />}
+    />
+  );
+}
 
 export function EchoWindowSettings() {
   const gt = useGT();

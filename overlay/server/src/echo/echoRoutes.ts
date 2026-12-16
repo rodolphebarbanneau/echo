@@ -25,6 +25,7 @@ import { requestUrl } from "../requestUrl.ts";
 import { makeEchoHostLive, normalizeHttpBaseUrl } from "./EchoHostLive.ts";
 import { registerLegacyAssistance } from "./integration/supervisedPreview.ts";
 import { projectFileRoute } from "./projectFileRoute.ts";
+import { supervisedStatusRoute } from "./supervisedStatusRoute.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
@@ -575,4 +576,4 @@ const roleRoutes = Layer.unwrap(
   }),
 ).pipe(Layer.provide(ProjectionStoreV2.layer));
 
-export const layer = Layer.merge(roleRoutes, projectFileRoute);
+export const layer = Layer.mergeAll(roleRoutes, projectFileRoute, supervisedStatusRoute);

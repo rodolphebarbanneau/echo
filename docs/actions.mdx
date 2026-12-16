@@ -7,6 +7,8 @@ An Action asks for a decision or input. At **Root**, expand **Actions** for the 
 
 ## Inspect the request
 
+Inside Echo, an alert can show the subject and the question. Desktop alerts keep the decision private by default. To include a short preview on this device, go to **Settings → General → Notifications → Show Action previews**. Turn it off if other people can see your lock screen. Private steps always use a generic notification.
+
 Read the question, its Space and the source thread or Goal. Expand **What happens next** or **Target details** where available. Confirm the machine, Project and branch before granting permission. Open **Evidence** to examine the diff, command output, pull request or test results. A truncated diff deserves a look in the original thread.
 
 | Request | What to check before answering |
@@ -45,6 +47,8 @@ Choose **Ask in side chat** to discuss the decision beside the Space’s Orchest
 
 ## Answer a series of questions
 
+Read the context under each question before choosing. Two documents can need separate decisions even when the choices are identical. When a worker changes an earlier request, check what changed and follow the link to the earlier answer if available.
+
 Related questions from a worker can appear together in one Action. For Kestrel's production rollout, pick the initial traffic percentage, enter the observation window and confirm or decline automatic promotion to 50%. Use **Next** and **Back** to review each step. Fill in missing answers before **Submit answer**. Echo sends the answers together.
 
 For a **Private step**, open the worker thread and use its secure prompt. Complete any required confirmation there or in the wizard. Never paste passwords, access tokens or sign-in codes into an ordinary reply, proof note or side chat.
@@ -56,6 +60,8 @@ Check the task, machine and Project before choosing **Start supervised assistanc
 Choose **Open shared browser** on the approved Action. To find it again, open **Actions → By you** in the same Space. If several tabs are listed, match the short ID (for example, `tab_3`) to the helper’s message.
 
 The helper starts with a blank tab. Keep the viewer open while it works. Echo waits for an interactive viewer to display the image. A read-only viewer, a chat confirmation or another blank tab cannot connect the helper.
+
+The Orchestrator can check whether a viewer is connected, who has control and whether a dialog is open. This check excludes page text, addresses and sign-in details. An older worker may be unable to confirm the viewer state.
 
 - If the picture stalls, choose **Reconnect** to retry the same tab. If you recently updated Echo, reload older browser windows so they can confirm the picture is visible.
 - To reply while watching, choose **Open in helper thread**. Opening a viewer alone does not restart a finished turn.
@@ -71,7 +77,21 @@ Choose a decision option to see the latest linked tasks and blockers. Check the 
 
 **Save answer only** and written replies leave follow-ups pending, even when the option mentions stopping work. If Echo cannot load the list, choose **Retry** before deciding what to stop. If a worker changes the list while you’re choosing, review the refreshed items and confirm again.
 
+The receipt shows which follow-ups stopped with your answer and which changed later. For older answers, Echo may only know that an item stopped. If current details are unavailable, the saved answer stays visible.
+
 To change a saved choice, find the decision under **Actions → By you** and choose **Manage report items** or **Report items and stop history**. You can still stop linked items that remain pending. For unrelated work, choose **Show other pending items in this Space**. Select tasks or blockers from one report at a time. **Restart item** returns just that item to the queue and keeps the original decision in its history.
+
+## Review unfinished work
+
+Several follow-ups can wait for the same worker run while other work continues. Echo reassesses those items when the run ends. If the run fails, disappears or becomes inaccessible, the Orchestrator reviews what happened and leaves the work incomplete.
+
+After two reviews, work that still needs a next step can appear in one Action. Check the report names and individual items. **Show more reports** expands the list. Both choices apply to the whole group, including any offline reports in the count.
+
+- **Return for review** asks the Orchestrator to plan the next steps. The choice itself runs no commands.
+- **Close without another review** ends this request. It leaves the work incomplete.
+- **Snooze** gives you time to decide. **Ask first** keeps the request open for discussion.
+
+If the group changes before your answer reaches the host, Echo asks you to review it again. In **Actions → By you**, the saved decision shows which reports it covered. Check the worker thread for the result of any later work.
 
 ## Defer or revisit a decision
 
@@ -82,7 +102,7 @@ To change a saved choice, find the decision under **Actions → By you** and cho
 
 ## Check delivery
 
-**Answer saved** means Echo recorded the answer and is tracking delivery. Give the worker time to respond. Open the original thread and check [Activity](/docs/orchestration) for the next event.
+**Answer saved** means Echo recorded the decision. When a worker needs the answer, Echo tracks delivery separately. Give the worker time to respond. Open the original thread and check [Activity](/docs/orchestration) for the next event.
 
 If you see **Check your answer** followed by the original question, Echo couldn't confirm delivery. The worker may already have acted. Echo won't automatically send the answer again.
 

@@ -3,7 +3,7 @@ import {
   type SidebarRowItemId,
   type SidebarRowLayout,
 } from "@t3tools/client-runtime/thread-row-layout";
-import type { Action, Goal } from "@echo/contracts";
+import { deriveProviderInputAsk, type Action, type Goal } from "@echo/contracts";
 import { type ReactNode, type ComponentProps } from "react";
 import {
   AlertCircleIcon,
@@ -380,19 +380,25 @@ export function SpaceFields({
 
 export function GoalFields({
   layout,
+  automationPaused = false,
   goal,
   progress,
   qualifier = null,
 }: {
   readonly layout: SidebarRowLayout;
   readonly qualifier?: string | null;
+  readonly automationPaused?: boolean;
   readonly goal: Pick<Goal, "title" | "closeMode" | "status" | "loopEnabled">;
   readonly progress: Progress;
 }) {
   const gt = useGT();
   const { total } = progress;
   const type = goal.loopEnabled
-    ? gt`Loop`
+    ? goal.status === "active"
+      ? automationPaused
+        ? gt`Automation paused`
+        : gt`Loop`
+      : gt`Loop saved`
     : goal.closeMode === "standing"
       ? gt`Standing goal`
       : goal.closeMode === "manual"
@@ -436,7 +442,7 @@ export function GoalFields({
             icon={
               inlineStatus ? (
                 <Status className="size-3.5 shrink-0" />
-              ) : goal.loopEnabled ? (
+              ) : goal.loopEnabled && goal.status === "active" && !automationPaused ? (
                 <RefreshCwIcon className="size-3 shrink-0 text-info-foreground" />
               ) : (
                 <TargetIcon className="size-3 shrink-0" />
@@ -451,11 +457,26 @@ export function GoalFields({
 }
 
 export function actionQueueTitle(
-  action: Pick<Action, "ask"> & Partial<Pick<Action, "dedupeKey" | "steps">>,
+  action: Pick<Action, "ask"> &
+    Partial<Pick<Action, "source" | "kind" | "dedupeKey" | "steps" | "threadId">>,
+  subject?: string | null,
 ) {
-  return action.dedupeKey?.startsWith("report-question:group:") && action.steps?.[0]
-    ? action.steps[0].question
-    : action.ask;
+  if (action.dedupeKey?.startsWith("report-question:group:") && action.steps?.[0]) {
+    return action.steps[0].question;
+  }
+  if (action.source && action.kind && action.steps) {
+    return deriveProviderInputAsk(
+      {
+        source: action.source,
+        kind: action.kind,
+        ask: action.ask,
+        steps: action.steps,
+        threadId: action.threadId,
+      },
+      { subject },
+    );
+  }
+  return action.ask;
 }
 
 export function ActionFields({
@@ -468,7 +489,8 @@ export function ActionFields({
   age,
 }: {
   readonly layout: SidebarRowLayout;
-  readonly action: Pick<Action, "ask" | "kind" | "rank">;
+  readonly action: Pick<Action, "ask" | "kind" | "rank"> &
+    Partial<Pick<Action, "source" | "dedupeKey" | "steps" | "threadId">>;
   readonly space: Identity | null | undefined;
   readonly scoped?: boolean;
   readonly goal?: Pick<Goal, "title" | "dueAt"> | null;
@@ -500,7 +522,7 @@ export function ActionFields({
             className={cn("text-2xs font-medium", color)}
           />
         ),
-        title: actionQueueTitle(action),
+        title: actionQueueTitle(action, thread),
         space: (
           <CardFieldLabel
             text={showGoal ? showGoal.title : (space?.name ?? gt`Root`)}

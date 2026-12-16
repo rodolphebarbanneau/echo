@@ -266,12 +266,15 @@ function ReportDialog({
                   <ul className="divide-y divide-border rounded-xl border border-border">
                     {result.items.map((item) => {
                       const action = itemAction(state, result, item);
-                      const execution = item.execution;
+                      const wait =
+                        item.disposition?.kind === "waiting" ? item.disposition.wait : null;
+                      const execution = wait ?? item.execution;
                       const target =
                         execution &&
                         props.work?.workers.find(
                           (w) =>
                             w.spaceId === result.spaceId &&
+                            !!execution.runId &&
                             w.latestRunId === execution.runId &&
                             workerKey(execution) === workerKey(w) &&
                             currentOwner(state, w),
@@ -371,7 +374,7 @@ function ReportDialog({
                                 open(target, intent);
                               })}
                             >
-                              View follow-up ·{" "}
+                              {wait ? "View shared run" : "View follow-up"} ·{" "}
                               {workerThreadTitle(target.title, target.threadId) ?? "Worker"}
                             </button>
                           )}

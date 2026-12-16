@@ -241,8 +241,17 @@ export async function seedOrbitWorkspace(
           ask: "Confirm canary traffic split percentage for staging?",
           summary: "Defaulting to 10% canary split before ramping to 100%.",
           options: [
-            { id: "10pct", label: "Start at 10%", recommended: true },
-            { id: "25pct", label: "Start at 25%" },
+            {
+              id: "10pct",
+              label: "Start at 10%",
+              hint: "Route 10% of staging traffic first to limit blast radius",
+              recommended: true,
+            },
+            {
+              id: "25pct",
+              label: "Start at 25%",
+              hint: "Route 25% of staging traffic for faster canary signal",
+            },
           ],
         },
       },

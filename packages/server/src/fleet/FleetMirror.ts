@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/global-timers -- Polling owns an unref'ed interval that stops with the mirror.
 import { epochMillis, nowIso } from "../time.ts";
-import { scopedThreadIdentityKey } from "@echo/contracts";
+import { deriveProviderInputAsk, scopedThreadIdentityKey } from "@echo/contracts";
 import { AuthOrchestrationReadScope } from "@t3tools/contracts";
 import type {
   EnvironmentId,
@@ -10,7 +10,7 @@ import type {
   RunId,
   ThreadId,
 } from "@echo/contracts";
-import { newId, sha256Hex } from "../recordIdentity.ts";
+import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
 import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
 import type {
@@ -880,6 +880,37 @@ export class FleetMirror {
         // 1. Pending request additions -> needs_input or workflow_needs_input
         for (const req of next.pendingRequests) {
           const old = prior.get(requestKey(req));
+          // A title change is metadata, not a second request. Updating only ask
+          // also handles repeated renames without disturbing a snooze or draft.
+          if (
+            old &&
+            !old.userOnly &&
+            !req.incomplete &&
+            !req.userOnly &&
+            !req.backgroundTask &&
+            req.kind === "input" &&
+            old.kind === "input" &&
+            req.steps?.length &&
+            old.title !== req.title
+          ) {
+            const action = this.store.actions.findActionByDedupeKey(
+              `${req.source}:${scopedThreadIdentityKey(environmentId, next.threadId)}:${req.requestId}`,
+            );
+            if (
+              action?.source === req.source &&
+              action.kind === "input" &&
+              action.sourceRef === req.requestId &&
+              action.threadId === next.threadId &&
+              action.environmentId === environmentId &&
+              action.spaceId === this.store.resolveThreadSpace(environmentId, next.threadId) &&
+              (action.status === "open" || action.status === "snoozed") &&
+              canonicalJson(action.steps) === canonicalJson(req.steps)
+            ) {
+              const ask = deriveProviderInputAsk(action, { subject: next.title });
+              if (ask !== action.ask)
+                this.store.actions.updateAction("system:fleet_mirror", { ...action, ask });
+            }
+          }
           if (!old || (old.incomplete && !req.incomplete) || (!old.userOnly && req.userOnly)) {
             const eventType = req.source === "t3_workflow" ? "workflow_needs_input" : "needs_input";
             const prefix = req.incomplete ? "provisional:" : req.userOnly ? "private:" : "";
@@ -901,12 +932,26 @@ export class FleetMirror {
                      AND json_extract(f.payload_json, '$.approvalContext') IS NULL`,
                 )
                 .get(key, `${req.source}:${scope}`)?.id;
+            const restoredInputRefresh =
+              !prefix &&
+              req.kind === "input" &&
+              !req.backgroundTask &&
+              Boolean(req.steps?.length) &&
+              old?.kind === "input" &&
+              old.title !== "Loading worker request" &&
+              old.title !== req.title &&
+              Boolean(old.incomplete);
             const ev = this.emitIfNew({
               environmentId,
               threadId: next.threadId,
               runId: req.runId ?? next.latestRunId,
               type: eventType,
-              dedupeKey: (previousApprovalId ? "approval-context:" : prefix) + key,
+              dedupeKey:
+                (previousApprovalId
+                  ? "approval-context:"
+                  : restoredInputRefresh
+                    ? "input-identity:"
+                    : prefix) + key,
               payload: {
                 ...serializePendingRequest(req, next),
                 userOnly: req.userOnly === true,

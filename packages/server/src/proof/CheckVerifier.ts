@@ -69,6 +69,7 @@ export class CheckVerifier {
     {
       readonly snapshot: string;
       readonly result: Promise<VerificationResult>;
+      readonly attempt: symbol;
     }
   >();
 
@@ -178,6 +179,12 @@ export class CheckVerifier {
     return results;
   }
 
+  /** Removal and Undo can round-trip to an identical snapshot while a probe is in flight. */
+  invalidatePending(checkId: GoalCheckId) {
+    this.pending.delete(checkId);
+    this.outages.delete(checkId);
+  }
+
   async verifyCheck(
     checkId: GoalCheckId,
     current?: (check: GoalCheck) => boolean,
@@ -227,8 +234,9 @@ export class CheckVerifier {
         skippedReason: "busy",
       };
     }
-    const result = this.verifySnapshot(check, snapshot, current, saveProof, signal);
-    this.pending.set(checkId, { snapshot, result });
+    const attempt = Symbol();
+    const result = this.verifySnapshot(check, snapshot, attempt, current, saveProof, signal);
+    this.pending.set(checkId, { snapshot, result, attempt });
     try {
       return await result;
     } finally {
@@ -246,6 +254,7 @@ export class CheckVerifier {
   private async verifySnapshot(
     check: GoalCheck,
     snapshot: string,
+    attempt: symbol,
     current?: (check: GoalCheck) => boolean,
     saveProof?: (result: VerificationResult) => void,
     signal?: AbortSignal,
@@ -264,6 +273,7 @@ export class CheckVerifier {
     // Checks can be edited, held, manually attested or deleted during the worker round trip.
     if (
       this.generation !== generation ||
+      this.pending.get(checkId)?.attempt !== attempt ||
       !this.store.database.db.isOpen ||
       (current && !current(check)) ||
       canonicalJson(this.store.goals.getCheck(checkId)) !== snapshot ||
@@ -316,6 +326,7 @@ export class CheckVerifier {
         this.store.goals.updateCheck("system:check_verifier", "verifier", check.id, {
           lastVerifiedAt: nowIso(),
           lastCommandResult: run,
+          verificationOutcome: "inconclusive",
         });
       }
       if (this.outages.get(check.id) === reason) return;
@@ -341,7 +352,11 @@ export class CheckVerifier {
   private applyEvaluation(check: GoalCheck, evaluation: Evaluation): VerificationResult {
     const checkId = check.id;
     const now = nowIso();
-    const run = { lastVerifiedAt: now, lastCommandResult: evaluation.lastCommandResult ?? null };
+    const run = {
+      lastVerifiedAt: now,
+      lastCommandResult: evaluation.lastCommandResult ?? null,
+      verificationOutcome: evaluation.verified ? "passed" : "failed",
+    } as const;
 
     if (evaluation.verified) {
       if (check.heldOpen) {

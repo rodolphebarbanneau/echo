@@ -4,11 +4,23 @@ import { ActionImpact } from "./ActionImpact";
 import { AssistanceSession } from "./AssistanceSession";
 import { approvedAssistance } from "./sharedBrowser";
 import { useReportDecision } from "./ActionReportItems";
-import { reportCommitFields, reportStopNotice, type ReportCommit } from "./reportItems";
+import {
+  reportCommitFields,
+  reportDecisionListReceipt,
+  reportStopNotice,
+  type ReportCommit,
+} from "./reportItems";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
+import { managedThreadKey } from "@echo/client/sync";
 import {
   ECHO_RPC_METHODS,
+  canPublishActionStep,
+  deriveProviderInputAsk,
+  publicActionResolution,
+  isRecoveryChoice,
+  formatResolvedAnswersSummary,
+  matchesActionSearch,
   workerThreadTitle,
   type Action,
   type ActionId,
@@ -34,10 +46,13 @@ import {
   XCircleIcon,
   XIcon,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useEffectiveSpaceId } from "../sidebar/useEffectiveSpaceId";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { useOpenAction } from "./useActionOrigin";
+import { choiceValue } from "./actionSteps";
+import { quickWorkerStep } from "./workerQuestions";
+import { ChoiceDetails, useWorkerQuestionFacts, WorkerQuestionFacts } from "./WorkerQuestionFacts";
 import { useEcho } from "../EchoProvider";
 import { EchoMark, shortAge } from "../components/EchoBrand";
 import { findGoalForAction } from "../sidebar/scope";
@@ -61,15 +76,18 @@ import {
 import {
   actionKindBadgeVariant,
   actionKindLabel,
+  actionTitleLookup,
   actionDetailSummary,
+  actionSavedToast,
   formatActionResolution,
   decisionHistoryLabel,
   resolvedOptionLabel,
   formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
+  missingActionContextNote,
   resolveRecommendedOptionId,
-  optionDescription,
+  optionDetailLines,
   optionOnHold,
   type SnoozePreset,
 } from "./ActionView.logic";
@@ -80,16 +98,20 @@ import { AskFirst, useActionSideChat } from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
 
-export function formatDiscussActionPrompt(action: Action): string {
+export function formatDiscussActionPrompt(
+  action: Action,
+  title = deriveProviderInputAsk(action),
+): string {
   const chosenOption = resolvedOptionLabel(action);
-  const parts: Array<string> = [`Regarding action "${action.ask}" (${action.status}):`];
+  const resolution = publicActionResolution(action);
+  const parts: Array<string> = [`Regarding action "${title}" (${action.status}):`];
   if (chosenOption) {
     parts.push(`Decision: ${chosenOption}.`);
-  } else if (action.resolution?.note) {
-    parts.push(`Decision note: ${action.resolution.note}`);
+  } else if (resolution?.note) {
+    parts.push(`Decision note: ${resolution.note}`);
   }
-  if (action.resolution?.rationale) {
-    parts.push(`Rationale: ${action.resolution.rationale}`);
+  if (resolution?.rationale) {
+    parts.push(`Rationale: ${resolution.rationale}`);
   }
   if (action.status === "snoozed" && action.snoozedUntil) {
     parts.push(`Snoozed until ${formatSnoozedUntilLabel(action.snoozedUntil)}.`);
@@ -149,11 +171,9 @@ function actionResolutionSummary(action: Action): string | null {
     if (action.resolution?.note) {
       return action.resolution.note;
     }
-    const answersCount = action.resolution?.answers
-      ? Object.keys(action.resolution.answers).length
-      : 0;
-    if (answersCount > 0) {
-      return `Answered ${answersCount} ${answersCount === 1 ? "step" : "steps"}`;
+    const answersSummary = formatResolvedAnswersSummary(action);
+    if (answersSummary) {
+      return answersSummary;
     }
     return (
       action.resolution?.rationale ??
@@ -221,6 +241,17 @@ export function ActionsSurface({
   readonly onSelectAction: (actionId: ActionId) => void;
 }) {
   const { state, mutate } = useEcho();
+  const t3Threads = useT3ThreadShells();
+  const threadTitles = new Map(
+    t3Threads.map((t) => [
+      managedThreadKey(t.environmentId, t.id),
+      workerThreadTitle(t.title, t.id),
+    ]),
+  );
+  const subjectForAction = (action: Action) =>
+    action.environmentId && action.threadId
+      ? (threadTitles.get(managedThreadKey(action.environmentId, action.threadId)) ?? null)
+      : null;
   const key = useVisitKey(threadRef, spaceId);
   const surface = useRef<HTMLDivElement>(null);
   const [uncontrolledFilter, setUncontrolledFilter] = useState<ActionsSurfaceFilter>(
@@ -285,20 +316,13 @@ export function ActionsSurface({
   const filteredActions = scopedActions.filter((action) => {
     if (!matchesActionsFilter(action, filter)) return false;
     if (!q) return true;
-    const spaceName = action.spaceId
-      ? (state.spaces.get(action.spaceId)?.name.toLowerCase() ?? "")
-      : "";
-    const optionMatch = action.options.some((opt) => opt.label.toLowerCase().includes(q));
-    return (
-      action.ask.toLowerCase().includes(q) ||
-      action.summary.toLowerCase().includes(q) ||
-      spaceName.includes(q) ||
-      (actionDecision(action) !== "manual" &&
-        (action.resolution?.note?.toLowerCase().includes(q) ||
-          action.resolution?.rationale?.toLowerCase().includes(q) ||
-          action.resolution?.savedRule?.toLowerCase().includes(q))) ||
-      optionMatch
-    );
+    const spaceName = action.spaceId ? (state.spaces.get(action.spaceId)?.name ?? null) : null;
+    const goalTitle = findGoalForAction(state, action)?.title ?? null;
+    return matchesActionSearch(action, search, {
+      spaceName,
+      goalTitle,
+      threadTitle: subjectForAction(action),
+    });
   });
 
   const handleSnooze = async (action: Action, preset: SnoozePreset) => {
@@ -337,7 +361,11 @@ export function ActionsSurface({
     setBusyActionId(action.id);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
-      toastManager.add({ title: "Action woken", description: action.ask, type: "success" });
+      toastManager.add({
+        title: "Action woken",
+        description: deriveProviderInputAsk(action, { subject: subjectForAction(action) }),
+        type: "success",
+      });
     } catch (err) {
       toastManager.add({
         title: "Couldn't wake Action",
@@ -433,8 +461,11 @@ export function ActionsSurface({
             {filteredActions.map((action) => {
               const space = action.spaceId ? (state.spaces.get(action.spaceId) ?? null) : null;
               const goal = findGoalForAction(state, action);
+              const threadTitle = subjectForAction(action);
+              const displayTitle = deriveProviderInputAsk(action, { subject: threadTitle });
               const statusPill = actionStatusPill(action);
               const snippet = actionResolutionSummary(action);
+              const listReceipt = reportDecisionListReceipt(action);
               const isBusy = busyActionId === action.id;
               const timestamp =
                 action.status === "open"
@@ -471,17 +502,28 @@ export function ActionsSurface({
                           <span className="truncate">{space.name}</span>
                         </span>
                       ) : null}
+                      {threadRef === null &&
+                      threadTitle &&
+                      !displayTitle
+                        .toLocaleLowerCase()
+                        .includes(threadTitle.toLocaleLowerCase()) ? (
+                        <span className="min-w-0 truncate">{threadTitle}</span>
+                      ) : null}
                       {timestamp ? (
                         <span className="ml-auto shrink-0 tabular-nums">{timestamp}</span>
                       ) : null}
                     </div>
 
                     <p className="line-clamp-2 text-xs leading-snug font-medium text-foreground">
-                      {action.ask}
+                      {displayTitle}
                     </p>
 
                     {snippet ? (
                       <p className="line-clamp-1 text-2xs text-muted-foreground">{snippet}</p>
+                    ) : null}
+
+                    {listReceipt ? (
+                      <p className="line-clamp-1 text-2xs text-muted-foreground">{listReceipt}</p>
                     ) : null}
                   </button>
 
@@ -577,6 +619,7 @@ export function ActionDetailSurface({
         : { kind: "workspace" },
     });
   const t3Threads = useT3ThreadShells();
+  const titleFor = actionTitleLookup(t3Threads);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   // A native panel can stay mounted while closing or behind a settings page.
@@ -591,20 +634,26 @@ export function ActionDetailSurface({
   const hidden = background || modalOpen || !panelActive;
 
   const action = state.actions.get(actionId) ?? null;
+  const workerFacts = useWorkerQuestionFacts(action);
+  const quickStep = quickWorkerStep(action);
+  const contextId = useId();
   const { canAsk, canSavePermission, automation, replyHeld } = useActionPermissions(action);
   const sideChat = useActionSideChat({ actionId: action?.id ?? null });
   const decision = actionDecision(action);
 
-  const handleResolveOption = async (
-    optionId: string,
-    stopItems?: readonly ReportItemSelection[],
+  const handleReply = async (
+    reply:
+      | { optionId: string; stopItems?: readonly ReportItemSelection[] | undefined }
+      | { answers: Record<string, string> },
     commit?: ReportCommit,
   ): Promise<boolean> => {
     if (
       !action ||
       busy ||
       hidden ||
-      !acceptsActionReply(action, { optionId }) ||
+      !acceptsActionReply(action, reply) ||
+      ("answers" in reply &&
+        (!quickStep || replyHeld || (!!workerFacts && workerFacts.status !== "ready"))) ||
       submitting.current
     )
       return false;
@@ -615,8 +664,7 @@ export function ActionDetailSurface({
         actionId: action.id,
         ...reportCommitFields(action, commit),
         resolution: {
-          optionId,
-          ...(stopItems?.length ? { stopItems } : {}),
+          ...reply,
           ...(!decision && sideChat.attachedAnswer
             ? { sideChatNote: sideChat.attachedAnswer }
             : {}),
@@ -624,12 +672,7 @@ export function ActionDetailSurface({
       });
       sideChat.clearAttached();
       if (approvedAssistance(saved)) return true;
-      toastManager.add(
-        reportStopNotice(saved, commit) ??
-          (saved.deliveryId
-            ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
-            : { title: "Action resolved", description: action.ask, type: "success" }),
-      );
+      toastManager.add(actionSavedToast(saved, titleFor(action), reportStopNotice(saved, commit)));
       return true;
     } catch (err) {
       toastManager.add({
@@ -649,7 +692,13 @@ export function ActionDetailSurface({
     background: hidden,
     disabled: busy || replyHeld,
     submit: (_, payload, commit) =>
-      handleResolveOption(payload.optionId, payload.stopItems, commit),
+      handleReply(
+        {
+          optionId: payload.optionId,
+          ...(payload.stopItems?.length ? { stopItems: payload.stopItems } : {}),
+        },
+        commit,
+      ),
   });
   const controlsDisabled = busy || hidden || reports.disabled;
 
@@ -680,6 +729,10 @@ export function ActionDetailSurface({
 
   const isOpen = action.status === "open";
   const summary = actionDetailSummary(action);
+  const missingContext = missingActionContextNote(action, {
+    canOpenThread: Boolean(action.environmentId && action.threadId),
+    canAsk,
+  });
   const recommendedOptionId = resolveRecommendedOptionId(action);
   const resolved = formatActionResolution(action);
   const statusPill = actionStatusPill(action);
@@ -718,7 +771,11 @@ export function ActionDetailSurface({
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
-      toastManager.add({ title: "Action back in inbox", description: action.ask, type: "success" });
+      toastManager.add({
+        title: "Action back in inbox",
+        description: titleFor(action),
+        type: "success",
+      });
     } catch (err) {
       toastManager.add({
         title: "Couldn't wake Action",
@@ -732,14 +789,14 @@ export function ActionDetailSurface({
   };
 
   const handleDismiss = async () => {
-    if (controlsDisabled) return;
+    if (controlsDisabled || isRecoveryChoice(action)) return;
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
       sideChat.clearAttached();
-      toastManager.add({ title: "Action dismissed", description: action.ask });
+      toastManager.add({ title: "Action dismissed", description: titleFor(action) });
     } catch (err) {
       toastManager.add({
         title: "Couldn't dismiss Action",
@@ -784,7 +841,7 @@ export function ActionDetailSurface({
               variant="ghost-muted"
               size="xs"
               disabled={controlsDisabled}
-              onClick={() => onDiscussInChat(formatDiscussActionPrompt(action))}
+              onClick={() => onDiscussInChat(formatDiscussActionPrompt(action, titleFor(action)))}
             >
               <MessageSquarePlusIcon className="size-3.5" />
               <span>Discuss</span>
@@ -840,18 +897,22 @@ export function ActionDetailSurface({
           {/* Ask & Summary */}
           <div className="space-y-1.5">
             <h2 className="text-base leading-snug font-semibold tracking-[-0.014em] wrap-anywhere text-foreground">
-              {action.ask}
+              {titleFor(action)}
             </h2>
             {summary ? (
               <p className="text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
                 {summary}
+              </p>
+            ) : missingContext ? (
+              <p role="note" className="text-xs leading-relaxed text-muted-foreground/85">
+                {missingContext}
               </p>
             ) : null}
           </div>
 
           <AssistanceSession action={action} />
           {decision === "delivery" && <DeliverySource action={action} />}
-          <ActionImpact action={action} />
+          <ActionImpact action={action} panel />
           {reports.controls}
 
           {/* Links to Goal / Thread */}
@@ -903,12 +964,30 @@ export function ActionDetailSurface({
           {/* Status / Decision Card */}
           {action.status === "open" ? (
             <div className="space-y-2.5 rounded-xl border border-border bg-card p-3">
+              {!decision && (quickStep || action.options.length > 0) && sideChat.attachedAnswer && (
+                <div className="rounded-md bg-muted px-2.5 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-medium">
+                    Attached to your answer
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      disabled={controlsDisabled}
+                      onClick={sideChat.clearAttached}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                  <p className="max-h-24 overflow-y-auto whitespace-pre-wrap wrap-anywhere">
+                    {sideChat.attachedAnswer}
+                  </p>
+                </div>
+              )}
               {decision ? (
                 <ActionDecisionPanel
                   action={action}
                   canSavePermission={canSavePermission}
                   automation={automation}
-                  disabled={controlsDisabled}
+                  disabled={controlsDisabled || reports.recoveryDisabled}
                   onChoose={(id) => reports.onChoose(action, id)}
                   onOpenThread={() => {
                     if (action.environmentId && action.threadId) {
@@ -921,36 +1000,79 @@ export function ActionDetailSurface({
                   }}
                 />
               ) : action.steps.length > 0 ? (
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-muted-foreground">
-                    {action.steps.length === 1
-                      ? "One question needs your answer."
-                      : `${action.steps.length} questions need your answers.`}
-                  </span>
-                  <Button size="xs" onClick={openFullPage}>
-                    Answer in full view
-                  </Button>
+                <div className="min-w-0 space-y-3">
+                  {(workerFacts || quickStep) &&
+                    action.steps.filter(canPublishActionStep).map((step) => (
+                      <div key={step.id} className="space-y-1 text-xs wrap-anywhere">
+                        {step.question !== action.ask && (
+                          <p className="font-medium">{step.question}</p>
+                        )}
+                        {step.workerContext && (
+                          <WorkerQuestionFacts
+                            {...(quickStep ? { id: contextId } : {})}
+                            stepId={step.id}
+                            facts={workerFacts}
+                            withOptions={!quickStep}
+                          />
+                        )}
+                      </div>
+                    ))}
+                  {quickStep && (
+                    <div
+                      className="space-y-1.5"
+                      role="group"
+                      aria-label={quickStep.question}
+                      {...(workerFacts?.byStep.has(quickStep.id)
+                        ? { "aria-describedby": contextId }
+                        : {})}
+                    >
+                      {quickStep.choices?.map((choice) => (
+                        <button
+                          key={choiceValue(choice)}
+                          type="button"
+                          disabled={
+                            controlsDisabled ||
+                            replyHeld ||
+                            (!!workerFacts && workerFacts.status !== "ready")
+                          }
+                          onClick={() =>
+                            void handleReply({ answers: { [quickStep.id]: choiceValue(choice) } })
+                          }
+                          className="block w-full cursor-pointer rounded-lg border border-border px-3 py-2 text-left wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+                        >
+                          <span className="text-xs font-medium text-foreground">
+                            {choice.label}
+                          </span>
+                          {choice.recommended && (
+                            <span className="ms-2 text-2xs text-success-foreground">
+                              Recommended
+                            </span>
+                          )}
+                          <ChoiceDetails
+                            choice={choice}
+                            context={workerFacts?.byStep.get(quickStep.id)}
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-muted-foreground">
+                      {quickStep
+                        ? workerFacts && workerFacts.status !== "ready"
+                          ? "Waiting for details before sending."
+                          : "Choose an option to send your answer."
+                        : action.steps.length === 1
+                          ? "One question needs your answer."
+                          : `${action.steps.length} questions need your answers.`}
+                    </span>
+                    <Button size="xs" onClick={openFullPage}>
+                      {quickStep ? "Open full view" : "Answer in full view"}
+                    </Button>
+                  </div>
                 </div>
               ) : action.options.length > 0 ? (
                 <div className="space-y-1.5">
-                  {sideChat.attachedAnswer && (
-                    <div className="rounded-md bg-muted px-2.5 py-2 text-xs">
-                      <div className="flex items-center justify-between gap-2 font-medium">
-                        Attached to your answer
-                        <Button
-                          size="xs"
-                          variant="ghost-muted"
-                          disabled={controlsDisabled}
-                          onClick={sideChat.clearAttached}
-                        >
-                          Remove
-                        </Button>
-                      </div>
-                      <p className="max-h-24 overflow-y-auto whitespace-pre-wrap wrap-anywhere">
-                        {sideChat.attachedAnswer}
-                      </p>
-                    </div>
-                  )}
                   {action.options.map((opt) => {
                     const isRecommended = opt.id === recommendedOptionId;
                     return (
@@ -975,9 +1097,17 @@ export function ActionDetailSurface({
                             </span>
                           ) : null}
                         </span>
-                        {optionDescription(action, opt).map((line) => (
-                          <span key={line} className="text-2xs wrap-anywhere text-muted-foreground">
-                            {line}
+                        {optionDetailLines(action, opt).map((line) => (
+                          <span
+                            key={`${line.kind}:${line.text}`}
+                            className="text-2xs wrap-anywhere text-muted-foreground"
+                          >
+                            {line.kind === "recommendation" ? (
+                              <span className="font-medium text-foreground/80">
+                                Why recommended:{" "}
+                              </span>
+                            ) : null}
+                            {line.text}
                           </span>
                         ))}
                       </button>
@@ -1004,15 +1134,17 @@ export function ActionDetailSurface({
                   triggerRender={<Button variant="outline" size="xs" disabled={controlsDisabled} />}
                   onSelectPreset={(preset) => void handleSnooze(preset)}
                 />
-                <Button
-                  variant="ghost-muted"
-                  size="xs"
-                  disabled={controlsDisabled}
-                  onClick={() => void handleDismiss()}
-                >
-                  <XIcon className="size-3" />
-                  <span>Dismiss</span>
-                </Button>
+                {!isRecoveryChoice(action) && (
+                  <Button
+                    variant="ghost-muted"
+                    size="xs"
+                    disabled={controlsDisabled}
+                    onClick={() => void handleDismiss()}
+                  >
+                    <XIcon className="size-3" />
+                    <span>Dismiss</span>
+                  </Button>
+                )}
               </div>
             </div>
           ) : action.status === "snoozed" ? (
@@ -1067,7 +1199,14 @@ export function ActionDetailSurface({
                       key={entry.id}
                       className="flex flex-wrap items-baseline justify-between gap-2 px-2.5 py-1.5"
                     >
-                      <dt className="font-medium text-muted-foreground">{entry.heading}</dt>
+                      <dt className="min-w-0 font-medium wrap-anywhere text-muted-foreground">
+                        {entry.heading}
+                        {action.steps.some(
+                          (step) => step.id === entry.id && step.workerContext,
+                        ) && (
+                          <WorkerQuestionFacts stepId={entry.id} facts={workerFacts} withOptions />
+                        )}
+                      </dt>
                       <dd className="min-w-0 break-words whitespace-pre-wrap text-foreground">
                         {entry.answer}
                       </dd>
@@ -1075,6 +1214,8 @@ export function ActionDetailSurface({
                   ))}
                 </dl>
               ) : null}
+
+              {reports.receipt}
 
               {action.resolution?.savedRule ? (
                 <div className="flex items-start gap-1.5 rounded-lg border border-border/70 bg-muted/60 px-2.5 py-1.5 text-2xs">
@@ -1110,7 +1251,9 @@ export function ActionDetailSurface({
           )}
 
           {/* Evidence */}
-          {action.evidence.length > 0 && !(isOpen && decision === "permission") ? (
+          {!reports.showingRecovery &&
+          action.evidence.length > 0 &&
+          !(isOpen && decision === "permission") ? (
             <section className="space-y-2">
               <h3 className="text-2xs font-medium text-muted-foreground">
                 Evidence ({action.evidence.length})

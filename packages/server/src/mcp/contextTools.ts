@@ -1,5 +1,9 @@
 import { redactCredentials } from "../redaction.ts";
 import {
+  canPublishActionStep,
+  isManualSetupAction,
+  isPrivateOrNativeAction,
+  publicActionResolution,
   widgetDisplayTitle,
   type Action,
   type ActionId,
@@ -39,6 +43,38 @@ const VALID_CONTEXT_SECTIONS: ReadonlySet<McpContextSection> = new Set([
   "widgets",
   "boards",
 ]);
+
+// Never pass a private form through a regex-only redactor. PINs, opaque
+// passwords and legacy answers with superseded field IDs can be plain text.
+// Keep IDs for coordination and public siblings for mixed forms.
+function actionForContext(action: Action): Action {
+  const manual = isManualSetupAction(action);
+  const restricted = manual || isPrivateOrNativeAction(action);
+  return {
+    ...action,
+    resolution: publicActionResolution(action),
+    ...(restricted
+      ? {
+          ask: manual ? "Waiting for a private setup step" : "Continue in the worker thread",
+          summary: "",
+          options: [],
+          recommendation: null,
+          evidence: [],
+          undo: null,
+          steps: action.steps.map((step) =>
+            !manual && canPublishActionStep(step)
+              ? step
+              : {
+                  id: step.id,
+                  kind: step.kind,
+                  heading: "Private step",
+                  question: "Complete this step in the worker thread.",
+                },
+          ),
+        }
+      : {}),
+  };
+}
 
 function formatEvidenceBlockForMcp(
   action: Action,
@@ -342,7 +378,7 @@ export function createContextTools({
         "open",
         wants("openActions") ? openActionsLimit : 0,
       );
-      const projectedOpenActions = open.actions.map((a) => ({
+      const projectedOpenActions = open.actions.map(actionForContext).map((a) => ({
         id: a.id,
         spaceId: a.spaceId,
         checkId: a.checkId,
@@ -351,11 +387,11 @@ export function createContextTools({
         kind: a.kind,
         status: a.status,
         rank: a.rank,
-        ask: actionText(a, truncateChars(a.ask, 200)),
-        summary: actionText(a, truncateChars(a.summary, 240)),
+        ask: actionText(a, truncateChars(redactCredentials(a.ask), 200)),
+        summary: actionText(a, truncateChars(redactCredentials(a.summary), 240)),
         options: a.options.slice(0, 6).map((opt) => ({
           id: opt.id,
-          label: actionText(a, truncateChars(opt.label, 80)),
+          label: actionText(a, truncateChars(redactCredentials(opt.label), 80)),
           ...(opt.recommended ? { recommended: true } : {}),
         })),
         recommendation: a.recommendation
@@ -363,7 +399,7 @@ export function createContextTools({
               ...(a.recommendation.optionId === undefined
                 ? {}
                 : { optionId: a.recommendation.optionId }),
-              rationale: truncateChars(a.recommendation.rationale, 160),
+              rationale: truncateChars(redactCredentials(a.recommendation.rationale), 160),
             }
           : null,
         evidenceCount: a.evidence.length,
@@ -380,15 +416,17 @@ export function createContextTools({
         "recent",
         wants("recentlyHandledActions") ? recentlyHandledLimit : 0,
       );
-      const projectedRecentlyHandled = recent.actions.map((a) => ({
+      const projectedRecentlyHandled = recent.actions.map(actionForContext).map((a) => ({
         id: a.id,
         spaceId: a.spaceId,
         kind: a.kind,
-        ask: actionText(a, truncateChars(a.ask, 160)),
+        ask: actionText(a, truncateChars(redactCredentials(a.ask), 160)),
         status: a.status,
         resolvedBy: a.resolvedBy,
         resolutionOptionId: a.resolution?.optionId ?? null,
-        resolutionNote: a.resolution?.note ? truncateChars(a.resolution.note, 120) : null,
+        resolutionNote: a.resolution?.note
+          ? truncateChars(redactCredentials(a.resolution.note), 120)
+          : null,
         resolvedAt: a.resolvedAt,
       }));
 
@@ -610,8 +648,8 @@ export function createContextTools({
 
     echo_read_action({ binding, args }) {
       const actionId = requireNonEmptyString(args, "actionId") as ActionId;
-      const action = store.actions.getAction(actionId);
-      if (!action) {
+      const record = store.actions.getAction(actionId);
+      if (!record) {
         if (binding.spaceId !== null) {
           throw new Error(
             `Scope violation: Action "${actionId}" is outside space scope "${binding.spaceId}".`,
@@ -619,12 +657,13 @@ export function createContextTools({
         }
         throw new Error(`Action not found: "${actionId}".`);
       }
-      if (binding.spaceId !== null && action.spaceId !== binding.spaceId) {
+      if (binding.spaceId !== null && record.spaceId !== binding.spaceId) {
         throw new Error(
           `Scope violation: Action "${actionId}" is outside space scope "${binding.spaceId}".`,
         );
       }
 
+      const action = actionForContext(record);
       const includeEvidence = args.includeEvidence !== false;
       const evidenceIndex =
         args.evidenceIndex === undefined ? null : requireInteger(args, "evidenceIndex");
@@ -686,17 +725,19 @@ export function createContextTools({
             status: action.status,
             rank: action.rank,
             ask: actionText(action, action.ask),
-            summary: actionText(action, truncateChars(action.summary, 1_500)),
+            summary: actionText(action, truncateChars(redactCredentials(action.summary), 1_500)),
             options: action.options.map((o) => ({
               id: o.id,
               label: actionText(action, o.label),
               ...(o.hint === undefined ? {} : { hint: actionText(action, o.hint) }),
               ...(o.recommended === undefined ? {} : { recommended: o.recommended }),
-              ...(o.replyTemplate === undefined ? {} : { replyTemplate: o.replyTemplate }),
+              ...(o.replyTemplate === undefined
+                ? {}
+                : { replyTemplate: redactCredentials(o.replyTemplate) }),
               hasEffect: o.effect !== undefined,
             })),
             steps: JSON.parse(redactCredentialsForJson(action.steps)),
-            recommendation: action.recommendation,
+            recommendation: JSON.parse(redactCredentialsForJson(action.recommendation)),
             hasEffect: !expiredAssistance && action.effect !== null,
             effectKind: expiredAssistance ? null : (action.effect?.kind ?? null),
             ...assistanceTiming(action),
@@ -704,7 +745,7 @@ export function createContextTools({
             resolution: action.resolution
               ? JSON.parse(redactCredentialsForJson(action.resolution))
               : null,
-            undo: action.undo,
+            undo: JSON.parse(redactCredentialsForJson(action.undo)),
             createdAt: action.createdAt,
             resolvedAt: action.resolvedAt,
             snoozedUntil: action.snoozedUntil,

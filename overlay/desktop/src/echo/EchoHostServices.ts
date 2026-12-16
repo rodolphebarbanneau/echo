@@ -44,6 +44,8 @@ export function openedAtLogin() {
 const runtimeKeys = new Set([
   "PATH",
   "PATHEXT",
+  // The standalone Codex installer checks OS before updating on Windows.
+  "OS",
   "SYSTEMROOT",
   "SYSTEMDRIVE",
   "WINDIR",

@@ -1,3 +1,5 @@
+import { formatResolvedAnswersSummary } from "@echo/contracts";
+import { reportDecisionListReceipt } from "../actions/reportItems";
 import { ECHO_RPC_METHODS } from "@echo/contracts";
 import {
   AlarmClockIcon,
@@ -482,8 +484,10 @@ export function SpaceTabs({
                     {recentFoldOpen ? (
                       <div className="space-y-1">
                         {space.pastActions.slice(0, 12).map((item) => {
+                          const receipt = reportDecisionListReceipt(item.action);
                           const detail =
                             resolvedOptionLabel(item.action) ??
+                            (formatResolvedAnswersSummary(item.action) || undefined) ??
                             item.action.resolution?.note ??
                             item.action.resolution?.rationale ??
                             item.summary;
@@ -519,6 +523,7 @@ export function SpaceTabs({
                                       <span className="tabular-nums">{resolvedAge}</span>
                                     </>
                                   ) : null}
+                                  {receipt ? <span className="truncate">{receipt}</span> : null}
                                   {detail ? (
                                     <>
                                       <span aria-hidden="true" className="opacity-50">

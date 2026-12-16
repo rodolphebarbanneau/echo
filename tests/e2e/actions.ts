@@ -38,7 +38,11 @@ export async function createReviewAction(
           options: [
             { id: "merge", label: "Merge to main", hint: "Squash merge PR #48 now" },
             { id: "revise", label: "Request changes", hint: "Send follow-up feedback to worker" },
-            { id: "defer", label: "Leave open for now" },
+            {
+              id: "defer",
+              label: "Leave open for now",
+              hint: "Keep PR #48 open without merging or sending changes",
+            },
           ],
           recommendation: {
             optionId: "merge",

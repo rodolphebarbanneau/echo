@@ -100,6 +100,98 @@ describe("Echo client-runtime changeFeed", () => {
     expect(updated(action)).toBe(step.question);
     expect(updated({ ...action, steps: [{ ...step, kind: "secret" }] })).toBe("Question");
     expect(updated({ ...action, ask: "Choose a browser" })).toBe("Choose a browser");
+    const restricted: Action = {
+      ...action,
+      status: "resolved",
+      steps: [
+        { id: "native", kind: "native", heading: "Worker question", question: "Open thread" },
+      ],
+      resolution: { answers: { old: "601933" }, note: "601933" },
+    };
+    const initial = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: { ...emptySnapshot(1), actions: [restricted] },
+    });
+    expect(initial.actions.get(action.id)?.resolution).toEqual({});
+    const replacement = applySyncEvent(state, {
+      type: "delta",
+      revision: 2,
+      changes: [{ kind: "action", value: restricted }],
+    });
+    expect(replacement.actions.get(action.id)?.resolution).toEqual({});
+    expect(restricted.resolution?.answers?.old).toBe("601933");
+
+    const multiStep: Action = {
+      ...action,
+      id: "multi" as ActionId,
+      ask: "Question",
+      steps: [
+        {
+          id: "s1",
+          heading: "Question",
+          question: "Include guide examples?",
+          kind: "choice",
+          choices: [{ label: "Yes" }, { label: "No" }],
+        },
+        {
+          id: "s2",
+          heading: "Frage 2",
+          question: "Share a preview?",
+          kind: "choice",
+          choices: [{ label: "Yes" }, { label: "No" }],
+        },
+      ],
+    };
+    const multiSnapshot = applySyncEvent(emptyEchoState(), {
+      type: "snapshot",
+      snapshot: { ...emptySnapshot(1), actions: [multiStep] },
+    });
+    expect(multiSnapshot.actions.get(multiStep.id)?.ask).toBe("Include guide examples? + 1 more");
+    expect(
+      applySyncEvent(multiSnapshot, {
+        type: "delta",
+        revision: 2,
+        changes: [{ kind: "action", value: { ...multiStep, ask: "Include guide examples?" } }],
+      }).actions.get(multiStep.id)?.ask,
+    ).toBe("Include guide examples? + 1 more");
+    expect(
+      applySyncEvent(multiSnapshot, {
+        type: "delta",
+        revision: 3,
+        changes: [
+          {
+            kind: "action",
+            value: {
+              ...multiStep,
+              steps: [
+                { ...multiStep.steps[0]!, heading: "Target" },
+                { ...multiStep.steps[1]!, heading: "Window" },
+              ],
+              ask: "Target",
+            },
+          },
+        ],
+      }).actions.get(multiStep.id)?.ask,
+    ).toBe("Target + 1 more");
+    expect(
+      applySyncEvent(multiSnapshot, {
+        type: "delta",
+        revision: 4,
+        changes: [
+          {
+            kind: "action",
+            value: {
+              ...multiStep,
+              steps: [
+                ...multiStep.steps,
+                { id: "s3", heading: "Secret", question: "API key", kind: "secret" },
+              ],
+              ask: "Question",
+            },
+          },
+        ],
+      }).actions.get(multiStep.id)?.ask,
+    ).toBe("Question");
   });
   it("keeps the active pause across snapshots and ignores a stale resume", () => {
     const paused = applySyncEvent(emptyEchoState(), {

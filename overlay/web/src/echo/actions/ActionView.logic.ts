@@ -1,11 +1,41 @@
 import type { Action, ActionId, ActionKind, EffectPayload, IsoDateTime } from "@echo/contracts";
 import {
   actionSummaryContext,
+  acceptsRecoveryChoice,
+  isRecoveryChoice,
+  isWorkerRecovery,
   assistanceExpiresAt,
+  deriveProviderInputAsk,
+  formatPublicResolvedStepAnswers,
   isManualSetupAction,
-  isResolvedRecovery,
+  isTerminalRecovery,
+  publicActionResolution,
+  scopedThreadIdentityKey,
 } from "@echo/contracts";
-import { stepTitle } from "./actionSteps";
+
+/** Use the live subject for provider requests, falling back to the saved
+ * identity when a worker has been archived or disconnected. */
+export function actionTitleLookup(
+  threads: readonly {
+    readonly environmentId: string;
+    readonly id: string;
+    readonly title: string;
+  }[],
+) {
+  const subjects = new Map(
+    threads.map((thread) => [
+      scopedThreadIdentityKey(thread.environmentId, thread.id),
+      thread.title,
+    ]),
+  );
+  return (action: Action) =>
+    deriveProviderInputAsk(action, {
+      subject:
+        action.environmentId && action.threadId
+          ? subjects.get(scopedThreadIdentityKey(action.environmentId, action.threadId))
+          : null,
+    });
+}
 
 export interface SnoozePreset {
   readonly id: string;
@@ -283,6 +313,7 @@ function isPermissionOption(id: string | undefined) {
 
 export function actionDecision(action: Action | null) {
   if (!action) return null;
+  if (isRecoveryChoice(action)) return "recovery";
   if (isManualSetupAction(action)) return "manual";
   if (
     action.source === "engine" &&
@@ -326,7 +357,7 @@ export function isAssistanceHistory(action: Action): boolean {
 
 export function canUseActionSideChat(action: Action): boolean {
   return (
-    action.kind !== "failed" &&
+    (action.kind !== "failed" || isRecoveryChoice(action)) &&
     !action.steps.some((step) => step.kind === "secret") &&
     canAskAboutDecision(actionDecision(action))
   );
@@ -347,6 +378,8 @@ export function canSaveActionRule(action: Action): boolean {
 
 export function actionQuestions(action: Action | null): string[] {
   if (!action || !canAskAboutAction(action)) return [];
+  if (isRecoveryChoice(action))
+    return ["What still needs review?", "What happens if I close this request?"];
   const questions = [];
   if (action.recommendation || action.options.some((option) => option.recommended))
     questions.push("Why do you recommend this?");
@@ -364,7 +397,7 @@ export function actionQuestions(action: Action | null): string[] {
 
 export function canReopenAction(action: Action): boolean {
   if (action.status !== "resolved" && action.status !== "dismissed") return false;
-  if (action.deliveryId || action.resolution?.stopItems?.length || isResolvedRecovery(action))
+  if (action.deliveryId || action.resolution?.stopItems?.length || isTerminalRecovery(action))
     return false;
   if (
     action.source === "engine" &&
@@ -393,7 +426,20 @@ export function canReopenAction(action: Action): boolean {
   const decision = actionDecision(action);
   return (
     !decision ||
+    (action.status === "dismissed" && isWorkerRecovery(action)) ||
     (action.status === "dismissed" && (isThreadDecision(decision) || decision === "permission"))
+  );
+}
+
+function recoveryEvidence(action: Action) {
+  // Reading the same sources again only advances the provenance timestamp.
+  return JSON.stringify(
+    action.evidence.map(({ provenance, ...block }) => [
+      block,
+      provenance.environmentId,
+      provenance.threadId,
+      provenance.runId,
+    ]),
   );
 }
 
@@ -412,6 +458,9 @@ export function canBeginAction(
     current.spaceId === scheduled.spaceId &&
     current.ask === scheduled.ask &&
     current.summary === scheduled.summary &&
+    (!isWorkerRecovery(current) ||
+      current.evidence === scheduled.evidence ||
+      recoveryEvidence(current) === recoveryEvidence(scheduled)) &&
     current.recommendation?.suggestedRule === scheduled.recommendation?.suggestedRule &&
     (current.options === scheduled.options ||
       JSON.stringify(current.options) === JSON.stringify(scheduled.options)) &&
@@ -429,6 +478,7 @@ export function acceptsActionReply(
 ): boolean {
   const decision = actionDecision(action);
   if (!decision) return true;
+  if (decision === "recovery") return acceptsRecoveryChoice(action, reply);
   if (isThreadDecision(decision) || reply.note !== undefined || reply.answers !== undefined)
     return false;
   const id = reply.optionId;
@@ -462,7 +512,15 @@ export function workerCorrection(action: Action) {
     : null;
 }
 
-export function optionDescription(action: Action, option: Action["options"][number]) {
+export interface OptionDetailLine {
+  readonly kind: "consequence" | "recommendation";
+  readonly text: string;
+}
+
+export function optionDetailLines(
+  action: Action,
+  option: Action["options"][number],
+): ReadonlyArray<OptionDetailLine> {
   const hint = option.hint?.trim();
   const rationale =
     resolveRecommendedOptionId(action) === option.id
@@ -470,13 +528,76 @@ export function optionDescription(action: Action, option: Action["options"][numb
       : null;
   const normalize = (s: string) => s.replace(/\s+/gu, " ").trim();
   const unique = new Set([normalize(option.label)]);
-  const lines: string[] = [];
-  for (const text of [hint, rationale]) {
-    if (!text || unique.has(normalize(text))) continue;
-    unique.add(normalize(text));
-    lines.push(text);
+  const lines: OptionDetailLine[] = [];
+  for (const entry of [
+    ...(hint ? [{ kind: "consequence" as const, text: hint }] : []),
+    ...(rationale ? [{ kind: "recommendation" as const, text: rationale }] : []),
+  ]) {
+    if (!entry.text || unique.has(normalize(entry.text))) continue;
+    unique.add(normalize(entry.text));
+    lines.push(entry);
   }
   return lines;
+}
+
+export function optionDescription(action: Action, option: Action["options"][number]) {
+  return optionDetailLines(action, option).map((line) => line.text);
+}
+
+/** Calm fallback when a pre-existing or external question omits context. Never invents facts. */
+export function missingActionContextNote(
+  action: Action | null,
+  context: { readonly canOpenThread: boolean; readonly canAsk: boolean },
+): string | null {
+  if (!action) return null;
+  if (
+    actionDetailSummary(action) ||
+    action.evidence.length > 0 ||
+    actionDecision(action) !== null ||
+    action.effect !== null ||
+    action.steps.some(
+      (step) =>
+        Boolean(step.help?.trim() && step.help.trim() !== step.question.trim()) ||
+        step.workerContext === true,
+    )
+  ) {
+    return null;
+  }
+  if (action.status === "open" || action.status === "snoozed") {
+    if (context.canOpenThread && context.canAsk) {
+      return "No extra context was included with this question. Open the linked thread or use Ask first before answering.";
+    }
+    if (context.canOpenThread) {
+      return "No extra context was included with this question. Open the linked thread before answering.";
+    }
+    if (context.canAsk) {
+      return "No extra context was included with this question. Use Ask first to clarify what changed and what each answer affects.";
+    }
+    return "No extra context was included with this question.";
+  }
+  return context.canOpenThread
+    ? "No extra context was recorded with this decision. Open the linked thread for details."
+    : "No extra context was recorded with this decision.";
+}
+
+/** Report only what is confirmed after saving: never imply delivery or publication before confirmed. */
+export function actionSavedToast(
+  saved: Action,
+  ask: string,
+  reportNotice: {
+    readonly title: string;
+    readonly description?: string;
+    readonly type: "success";
+  } | null,
+) {
+  if (reportNotice) return reportNotice;
+  if (saved.deliveryId) {
+    return { title: "Answer saved", description: "Echo is tracking delivery to the worker." };
+  }
+  if (saved.kind === "input" || saved.kind === "review") {
+    return { title: "Answer saved", description: ask, type: "success" as const };
+  }
+  return { title: "Decision recorded", description: ask, type: "success" as const };
 }
 
 /** Never turn a bare Enter into approval or an arbitrary first answer. */
@@ -570,45 +691,7 @@ export function resolveAttachedExchangeId(
  * and friendly confirm labels ("Confirmed" / "Declined").
  */
 export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedResolvedAnswer> {
-  const answers = action.resolution?.answers;
-  if (!answers) return [];
-
-  const entries: Array<FormattedResolvedAnswer> = [];
-  const seen = new Set<string>();
-
-  for (const step of action.steps) {
-    seen.add(step.id);
-    if (step.kind === "secret" || step.kind === "native") continue;
-    const raw = answers[step.id];
-    if (typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    const formatted =
-      step.kind === "confirm"
-        ? trimmed === "yes"
-          ? "Confirmed"
-          : trimmed === "no"
-            ? "Declined"
-            : trimmed
-        : step.kind === "choice"
-          ? (step.choices?.find((choice) => choice.value === raw)?.label ?? trimmed)
-          : trimmed;
-    entries.push({
-      id: step.id,
-      heading: stepTitle(step),
-      answer: formatted,
-    });
-  }
-
-  for (const [key, raw] of Object.entries(answers)) {
-    if (seen.has(key) || typeof raw !== "string") continue;
-    entries.push({
-      id: key,
-      heading: key,
-      answer: raw.trim(),
-    });
-  }
-
-  return entries;
+  return isManualSetupAction(action) ? [] : formatPublicResolvedStepAnswers(action);
 }
 
 /** Follow-up summaries can be shortened for the queue. Show the complete
@@ -682,7 +765,8 @@ export function formatActionResolution(action: Action | null) {
   const answers = formatResolvedAnswers(action);
   const automatic = action.resolvedBy === "echo";
   const summary = action.summary.trim();
-  const note = action.resolution?.note?.trim();
+  const resolution = publicActionResolution(action);
+  const note = resolution?.note?.trim();
   const headline =
     resolvedOptionLabel(action) ||
     (note && (!automatic || note !== summary) ? note : null) ||
@@ -691,7 +775,7 @@ export function formatActionResolution(action: Action | null) {
       : automatic
         ? automaticOutcome(action)
         : "Answered");
-  const rationale = action.resolution?.rationale?.trim();
+  const rationale = resolution?.rationale?.trim();
   return {
     headline,
     rationale: rationale && rationale !== headline && rationale !== summary ? rationale : null,

@@ -16,6 +16,7 @@ import type {
   OrchestratorProfile,
   SpaceId,
 } from "@echo/contracts";
+import type { AssistanceBrowserStatus } from "../engine/assistanceDiagnostics.ts";
 import type {
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
@@ -225,4 +226,8 @@ export interface EchoHost {
   ) => Promise<GatewayPullRequestState | null>;
   /** In-process workspace file existence check for Master. */
   readonly checkMasterFileExists?: (projectId: ProjectId, relativePath: string) => Promise<boolean>;
+  /** In-process live viewer status check for an exact supervised assistance helper on Master. */
+  readonly readMasterSupervisedBrowserStatus?: (
+    threadId: ThreadId,
+  ) => Promise<AssistanceBrowserStatus>;
 }

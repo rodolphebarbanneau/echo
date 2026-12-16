@@ -9,9 +9,9 @@ import {
   TargetIcon,
 } from "lucide-react";
 import { useEcho } from "../EchoProvider";
-import { actionKindLabel } from "../actions/ActionView.logic";
+import { actionKindLabel, actionTitleLookup } from "../actions/ActionView.logic";
 import { useOrderedGoals } from "../sidebar/useSidebarOutline";
-import { useGT } from "../t3";
+import { useGT, useT3ThreadShells } from "../t3";
 import { BreadcrumbMenu } from "./BreadcrumbMenu";
 
 const kindIcons = {
@@ -44,27 +44,29 @@ export function ActionTitleMenu({
   const gt = useGT();
   const { state } = useEcho();
   const icon = <ActionKindIcon kind={action.kind} />;
+  const titleFor = actionTitleLookup(useT3ThreadShells());
+  const title = titleFor(action);
   // A direct link to a past decision has no live queue. Never invent one.
   if (!actions.some((item) => item.id === action.id)) {
     return (
       <span className="inline-flex min-w-0 items-center gap-1.5">
         {icon}
-        <span className="truncate" title={action.ask}>
-          {action.ask}
+        <span className="truncate" title={title}>
+          {title}
         </span>
       </span>
     );
   }
   return (
     <BreadcrumbMenu
-      label={action.ask}
-      ariaLabel={gt`Switch action: ${{ title: action.ask }}`}
+      label={title}
+      ariaLabel={gt`Switch action: ${{ title }}`}
       placeholder={gt`Search actions...`}
       icon={icon}
       selectedId={action.id}
       items={actions.map((item) => ({
         id: item.id,
-        label: item.ask,
+        label: titleFor(item),
         icon: <ActionKindIcon kind={item.kind} className="size-4" />,
         detail: item.spaceId ? state.spaces.get(item.spaceId)?.name : gt`Root`,
         keywords: actionKindLabel(item),
@@ -89,7 +91,7 @@ export function GoalTitleMenu({
   const goals = useOrderedGoals(selectSpaceGoals(state, goal.spaceId), goal.spaceId);
   return (
     <BreadcrumbMenu
-      label={goal.title}
+      label={gt`Goals`}
       ariaLabel={gt`Switch goal: ${{ title: goal.title }}`}
       placeholder={gt`Search goals...`}
       icon={<TargetIcon />}

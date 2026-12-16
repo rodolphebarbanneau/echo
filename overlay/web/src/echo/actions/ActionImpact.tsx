@@ -11,10 +11,18 @@ import {
   describeActionEffect,
   isThreadDecision,
 } from "./ActionView.logic";
+import { isOrdinaryReviewDecision } from "./reportItems";
+import { OrdinaryReviewImpact } from "./ReportDecisionReceipt";
 
 /** Show only operations attached to an actual selectable option. A stored
  * proposal alone does not grant authority to execute it. */
-export function ActionImpact({ action }: { readonly action: Action }) {
+export function ActionImpact({
+  action,
+  panel = false,
+}: {
+  readonly action: Action;
+  readonly panel?: boolean;
+}) {
   const { state } = useEcho();
   const navigate = useNavigate();
   const settings = actionSettingsLink(action);
@@ -53,6 +61,7 @@ export function ActionImpact({ action }: { readonly action: Action }) {
         </p>
       )}
       <ActionImpactDetails
+        panel={panel}
         action={action}
         environments={state.environments}
         projects={projects}
@@ -63,12 +72,14 @@ export function ActionImpact({ action }: { readonly action: Action }) {
 }
 
 export function ActionImpactDetails({
+  panel = false,
   action,
   environments,
   projects,
   threads,
 }: {
   readonly action: Action;
+  readonly panel?: boolean;
   readonly environments: EchoContextValue["state"]["environments"];
   readonly projects: ReturnType<typeof useT3Projects>;
   readonly threads: ReturnType<typeof useT3ThreadShells>;
@@ -104,7 +115,11 @@ export function ActionImpactDetails({
         : workerThreadTitle(thread?.title, thread?.id);
     return [{ id: option.id, label: option.label, machine, target, effect, mode }];
   });
-  if (!operations.length) return null;
+  if (!operations.length) {
+    return isOrdinaryReviewDecision(action) ? (
+      <OrdinaryReviewImpact action={action} panel={panel} />
+    ) : null;
+  }
   return (
     <section
       aria-label="What happens next"

@@ -10,7 +10,14 @@ import {
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
-import { Action, ActionResolution, ReportDecisionContext, ReportItemSelection } from "./action.ts";
+import {
+  Action,
+  ActionResolution,
+  RecoveryPage,
+  ReportDecisionContext,
+  ReportItemSelection,
+  WorkerQuestionContext,
+} from "./action.ts";
 import {
   Board,
   BoardLayoutCommit,
@@ -31,10 +38,15 @@ import {
 } from "./fleet.ts";
 import {
   CheckDecider,
+  CheckVerification,
+  VerificationTarget,
+  GoalReview,
+  GoalRunResult,
   Goal,
   CommandVerifierConfig,
   GoalCheck,
   GoalCloseMode,
+  LinkRemovalReview,
   ThreadLink,
   ThreadLinkRole,
   VerifierConfig,
@@ -241,11 +253,13 @@ export const ECHO_RPC_METHODS = {
   hello: "echo.hello",
   syncSubscribe: "echo.sync.subscribe",
   syncSnapshot: "echo.sync.snapshot",
+  actionsRecovery: "echo.actions.recovery",
   actionsResolve: "echo.actions.resolve",
   actionsSnooze: "echo.actions.snooze",
   actionsUnsnooze: "echo.actions.wake",
   actionsDismiss: "echo.actions.dismiss",
   actionsReopen: "echo.actions.reopen",
+  actionsWorkerContext: "echo.actions.workerContext",
   actionsAskFirst: "echo.actions.askFirst",
   actionsAttachSideChat: "echo.actions.attachSideChat",
   goalsCreate: "echo.goals.create",
@@ -262,6 +276,7 @@ export const ECHO_RPC_METHODS = {
   checksClearHold: "echo.checks.clearHold",
   checksUpdate: "echo.checks.update",
   checksRemove: "echo.checks.remove",
+  checksRestore: "echo.checks.restore",
   checksApproveCommand: "echo.checks.approveCommand",
   checksVerifyNow: "echo.checks.verifyNow",
   linksCreate: "echo.links.create",
@@ -332,11 +347,13 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.hello]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.syncSubscribe]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.syncSnapshot]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.actionsRecovery]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsResolve]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsSnooze]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsUnsnooze]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsDismiss]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsReopen]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.actionsWorkerContext]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsAskFirst]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsAttachSideChat]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsCreate]: AuthOrchestrationOperateScope,
@@ -353,6 +370,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.checksClearHold]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.checksUpdate]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.checksRemove]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.checksRestore]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.checksApproveCommand]: AuthTerminalOperateScope,
   [ECHO_RPC_METHODS.checksVerifyNow]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.linksCreate]: AuthOrchestrationOperateScope,
@@ -456,11 +474,17 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
     stream: true,
   }),
+  Rpc.make(ECHO_RPC_METHODS.actionsRecovery, {
+    payload: Schema.Struct({ actionId: ActionId, offset: Schema.optionalKey(NonNegativeInt) }),
+    success: RecoveryPage,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.actionsResolve, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       actionId: ActionId,
       resolution: ActionResolution,
+      recoveryVersion: Schema.optionalKey(TrimmedNonEmptyString),
       /** Compare the follow-ups shown in the picker without persisting the read token. */
       reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
       expectedDecision: Schema.optionalKey(ReportDecisionContext),
@@ -511,6 +535,11 @@ export const EchoRpcs = RpcGroup.make(
     success: Action,
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.actionsWorkerContext, {
+    payload: Schema.Struct({ actionId: ActionId }),
+    success: Schema.Array(WorkerQuestionContext),
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.actionsAskFirst, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -553,6 +582,7 @@ export const EchoRpcs = RpcGroup.make(
   }),
   Rpc.make(ECHO_RPC_METHODS.goalsUpdate, {
     payload: Schema.Struct({
+      expectedReview: Schema.optionalKey(GoalReview),
       mutationId: ClientMutationId,
       goalId: GoalId,
       title: Schema.optionalKey(TrimmedNonEmptyString),
@@ -566,12 +596,20 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.goalsAchieve, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, goalId: GoalId }),
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      goalId: GoalId,
+      expectedReview: Schema.optionalKey(GoalReview),
+    }),
     success: Goal,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.goalsReopen, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, goalId: GoalId }),
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      goalId: GoalId,
+      expectedReview: Schema.optionalKey(GoalReview),
+    }),
     success: Goal,
     error: EchoRpcError,
   }),
@@ -601,6 +639,7 @@ export const EchoRpcs = RpcGroup.make(
     payload: Schema.Struct({
       mutationId: ClientMutationId,
       checkId: GoalCheckId,
+      expectedTarget: Schema.optionalKey(VerificationTarget),
       proofText: Schema.optionalKey(Schema.String),
     }),
     success: GoalCheck,
@@ -630,6 +669,15 @@ export const EchoRpcs = RpcGroup.make(
   }),
   Rpc.make(ECHO_RPC_METHODS.checksRemove, {
     payload: Schema.Struct({ mutationId: ClientMutationId, checkId: GoalCheckId }),
+    success: Schema.Struct({ ...GoalCheck.fields, restoreVersion: TrimmedNonEmptyString }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.checksRestore, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      checkId: GoalCheckId,
+      restoreVersion: TrimmedNonEmptyString,
+    }),
     success: GoalCheck,
     error: EchoRpcError,
   }),
@@ -643,8 +691,15 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.checksVerifyNow, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, checkId: GoalCheckId }),
-    success: GoalCheck,
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      checkId: GoalCheckId,
+      expectedTarget: Schema.optionalKey(VerificationTarget),
+    }),
+    success: Schema.Struct({
+      ...GoalCheck.fields,
+      verification: Schema.optionalKey(CheckVerification),
+    }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.linksCreate, {
@@ -659,18 +714,34 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.linksAcceptSuggestion, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, linkId: ThreadLinkId }),
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      linkId: ThreadLinkId,
+      role: ThreadLinkRole,
+    }),
     success: ThreadLink,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.linksDismissSuggestion, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, linkId: ThreadLinkId }),
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      linkId: ThreadLinkId,
+      role: ThreadLinkRole,
+    }),
     success: ThreadLink,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.linksRemove, {
-    payload: Schema.Struct({ mutationId: ClientMutationId, linkId: ThreadLinkId }),
-    success: Schema.Struct({ removed: Schema.Boolean }),
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      linkId: ThreadLinkId,
+      review: LinkRemovalReview,
+    }),
+    success: Schema.Struct({
+      removed: Schema.Boolean,
+      clearedProof: Schema.Boolean,
+      reopenedGoal: Schema.Boolean,
+    }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.spacesCreate, {
@@ -925,7 +996,7 @@ export const EchoRpcs = RpcGroup.make(
       mutationId: ClientMutationId,
       goalId: GoalId,
     }),
-    success: Schema.Struct({ triggered: Schema.Boolean }),
+    success: GoalRunResult,
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.goalsDelete, {

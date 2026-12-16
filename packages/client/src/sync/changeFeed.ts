@@ -1,6 +1,8 @@
 import {
   DEFAULT_ROOT_BUDGETS,
   DEFAULT_ROOT_MODELS,
+  normalizeProviderInputAction,
+  publicActionResolution,
   scopedThreadIdentityKey,
 } from "@echo/contracts";
 import type {
@@ -138,23 +140,14 @@ function workspaceHello(hello: EchoHello | null, workspace: EchoSnapshot["worksp
   };
 }
 
-// Native providers sometimes use “Question” as the entire heading. Promote the
-// actual single prompt everywhere, including older inbox entries. The step
-// wizard already suppresses the matching question when it is the page title.
+// Native providers often use bare, numbered, or localized placeholders (or just
+// the first step's heading) as the title. Derive one consistent, safe identity
+// across snapshots, deltas, and earlier persisted records without promoting private steps.
 function displayAction(action: Action): Action {
-  const step = action.steps[0];
-  if (
-    (action.source !== "t3_request" && action.source !== "t3_workflow") ||
-    action.kind !== "input" ||
-    action.steps.length !== 1 ||
-    !step ||
-    step.kind === "secret" ||
-    step.kind === "native" ||
-    !/^(?:question|input|worker needs input)\s*[:?]?$/iu.test(action.ask.trim())
-  )
-    return action;
-  const question = step.question.trim();
-  return question ? { ...action, ask: question } : action;
+  const resolution = publicActionResolution(action);
+  return normalizeProviderInputAction(
+    resolution === action.resolution ? action : { ...action, resolution },
+  );
 }
 
 export function applySnapshot(prev: EchoClientState, snapshot: EchoSnapshot): EchoClientState {

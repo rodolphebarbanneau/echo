@@ -176,8 +176,18 @@ export class WakeDispatcher {
   }
 
   // Absence from the shell is not evidence that an accepted run failed.
-  canInspectMissingRun(environmentId: EnvironmentId, threadId: ThreadId) {
-    return this.mirror.observedThreadActivity(environmentId, threadId) === "idle";
+  canInspectMissingRun(environmentId: EnvironmentId, threadId: ThreadId, runId?: RunId | null) {
+    return this.mirror.observedThreadActivity(environmentId, threadId, runId) === "idle";
+  }
+
+  liveRunShell(environmentId: EnvironmentId, threadId: ThreadId) {
+    return this.mirror.isArchived(environmentId, threadId)
+      ? null
+      : this.mirror.getThreadShell(environmentId, threadId);
+  }
+
+  isThreadArchived(environmentId: EnvironmentId, threadId: ThreadId) {
+    return this.mirror.isArchived(environmentId, threadId);
   }
 
   private clearStaleInFlight(key: SpaceId | null, nowMs = epochMillis()): void {

@@ -3,6 +3,8 @@ import {
   ActionStep,
   EvidenceReference,
   ReportItemSelection,
+  actionSummaryContext,
+  isRepeatedDecisionText,
   isReportDecision,
   VerifierConfig,
   type Action,
@@ -25,6 +27,10 @@ import {
   proposeGoalChange,
   proposeRule,
 } from "../engine/ActionProposals.ts";
+import {
+  isAssistanceViewDiagnostic,
+  isSupervisedAssistanceThread,
+} from "../engine/assistanceDiagnostics.ts";
 import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
 import { newId, canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import {
@@ -40,22 +46,51 @@ import {
 } from "./tools.ts";
 
 /**
- * Strips any `effect` payload from orchestrator-supplied ActionOption entries so an orchestrator
- * can never smuggle un-gated side effects onto user option buttons.
+ * Validates orchestrator-supplied ActionOption entries, requiring a distinct consequence hint for
+ * each option and stripping any `effect` payload so an orchestrator can never smuggle un-gated
+ * side effects onto user option buttons.
  */
-function sanitizeOrchestratorOptions(raw: unknown): Array<ActionOption> {
-  if (!Array.isArray(raw)) return [];
+function readOrchestratorOptions(raw: unknown, ask: string): Array<ActionOption> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error(
+      'Invalid argument "options" (expected an array of options with id, label, and hint).',
+    );
+  }
+  const seenIds = new Set<string>();
+  const seenLabels = new Set<string>();
   const out: Array<ActionOption> = [];
   for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error('Invalid entry in "options" (expected an object with id, label, and hint).');
+    }
     const obj = item as Record<string, unknown>;
     const id = typeof obj.id === "string" ? obj.id.trim() : "";
     const label = typeof obj.label === "string" ? obj.label.trim() : "";
-    if (!id || !label) continue;
+    if (!id || !label) {
+      throw new Error('Each option in "options" must include a non-empty "id" and "label".');
+    }
+    const normalizedLabel = label.normalize("NFKC").toLowerCase();
+    if (seenIds.has(id) || seenLabels.has(normalizedLabel)) {
+      throw new Error('Each option in "options" must have a unique "id" and "label".');
+    }
+    const hint = typeof obj.hint === "string" ? obj.hint.trim() : "";
+    if (!hint) {
+      throw new Error(
+        'Each option in "options" must include a non-empty "hint" explaining what choosing it changes (its consequence).',
+      );
+    }
+    if (isRepeatedDecisionText(hint, [label, ask])) {
+      throw new Error(
+        'Each option "hint" must explain what choosing that option changes rather than repeating its label or the question.',
+      );
+    }
+    seenIds.add(id);
+    seenLabels.add(normalizedLabel);
     out.push({
       id,
       label,
-      ...(typeof obj.hint === "string" ? { hint: obj.hint } : {}),
+      hint,
       ...(typeof obj.recommended === "boolean" ? { recommended: obj.recommended } : {}),
       ...(typeof obj.replyTemplate === "string" ? { replyTemplate: obj.replyTemplate } : {}),
     });
@@ -75,7 +110,53 @@ const isBlockedItems = Schema.is(
 const isEvidenceReferences = Schema.is(Schema.Array(EvidenceReference));
 const isVerifierConfig = Schema.is(VerifierConfig);
 
-function readActionSteps(raw: unknown): ReadonlyArray<ActionStep> {
+function evidenceSummaryTexts(blocks: ReadonlyArray<EvidenceBlock>): string[] {
+  const texts: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "command") texts.push(block.command);
+    else if (block.kind === "excerpt") {
+      texts.push(block.title, block.markdown, `${block.title} · ${block.markdown}`);
+    } else if (block.kind === "note") {
+      texts.push(block.title, block.body, `${block.title} ${block.body}`);
+    }
+  }
+  return texts;
+}
+
+function validateActionSummary(
+  rawSummary: string,
+  input: {
+    readonly ask: string;
+    readonly options: ReadonlyArray<ActionOption>;
+    readonly steps: ReadonlyArray<ActionStep>;
+    readonly evidence: ReadonlyArray<EvidenceBlock>;
+  },
+): string {
+  const trimmed = rawSummary.trim();
+  if (!trimmed) {
+    throw new Error(
+      'Provide a non-empty "summary" explaining the relevant facts, why this decision is needed now, what step is blocked, and who acts next (or state explicitly what is unknown).',
+    );
+  }
+  const evidenceTexts = evidenceSummaryTexts(input.evidence);
+  const known = [
+    input.ask,
+    ...input.options.map((option) => option.label),
+    ...input.steps.flatMap((step) => [step.question, `[${step.heading}] ${step.question}`]),
+    ...evidenceTexts,
+  ];
+  if (
+    isRepeatedDecisionText(trimmed, known) ||
+    actionSummaryContext(trimmed, [input.ask, ...evidenceTexts], input.steps).trim().length === 0
+  ) {
+    throw new Error(
+      'Provide distinct context in "summary" explaining what happened, why a decision is needed now, what is blocked, and who acts next, rather than repeating the question, options, or attached evidence.',
+    );
+  }
+  return trimmed;
+}
+
+function readActionSteps(raw: unknown, ask: string, summary?: string): ReadonlyArray<ActionStep> {
   if (raw === undefined) return [];
   if (
     !isActionSteps(raw) ||
@@ -88,21 +169,106 @@ function readActionSteps(raw: unknown): ReadonlyArray<ActionStep> {
   ) {
     throw new Error("Expected valid Action steps with unique IDs.");
   }
+  for (const step of raw) {
+    if (step.workerContext !== undefined) {
+      throw new Error('Invalid steps: "workerContext" is reserved for verified worker reports.');
+    }
+    if (step.kind !== "secret") {
+      if (step.help !== undefined) {
+        if (!step.help.trim() || isRepeatedDecisionText(step.help, [step.question, step.heading])) {
+          throw new Error(
+            'Invalid steps: step "help" must add context for that decision rather than being blank or repeating the question.',
+          );
+        }
+      }
+      if (raw.length > 1) {
+        if (!step.help?.trim()) {
+          throw new Error(
+            'Invalid steps: when asking multiple decisions, include per-step "help" explaining the context for each step.',
+          );
+        }
+        if (summary && isRepeatedDecisionText(step.help, [summary, step.question, step.heading])) {
+          throw new Error(
+            'Invalid steps: each step "help" must add context specific to that decision rather than repeating the shared summary.',
+          );
+        }
+      }
+    }
+    if (step.choices?.length) {
+      const seenLabels = new Set<string>();
+      const seenValues = new Set<string>();
+      for (const choice of step.choices) {
+        const normalizedLabel = choice.label.normalize("NFKC").trim().toLowerCase();
+        const choiceVal = choice.value ?? choice.label;
+        if (seenLabels.has(normalizedLabel) || seenValues.has(choiceVal)) {
+          throw new Error("Invalid steps: each choice must have a distinct label and value.");
+        }
+        seenLabels.add(normalizedLabel);
+        seenValues.add(choiceVal);
+        const hint = choice.hint?.trim() ?? "";
+        if (!hint) {
+          throw new Error(
+            'Invalid steps: each choice must include a non-empty "hint" explaining what choosing it changes.',
+          );
+        }
+        if (isRepeatedDecisionText(hint, [choice.label, step.question, ask])) {
+          throw new Error(
+            'Invalid steps: each choice "hint" must explain its consequence rather than repeating its label or the question.',
+          );
+        }
+      }
+    }
+  }
   return raw;
 }
 
-function sanitizeActionRecommendation(raw: unknown): ActionRecommendation | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+function readActionRecommendation(
+  raw: unknown,
+  options: ReadonlyArray<ActionOption>,
+  ask: string,
+): ActionRecommendation | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error('Invalid argument "recommendation" (expected an object with rationale).');
+  }
   const obj = raw as Record<string, unknown>;
-  if (typeof obj.rationale !== "string") return null;
-  const optionId = typeof obj.optionId === "string" ? obj.optionId : undefined;
-  const suggestedRule =
-    typeof obj.suggestedRule === "string" && obj.suggestedRule.trim().length > 0
-      ? obj.suggestedRule.trim()
-      : undefined;
+  const rationale = typeof obj.rationale === "string" ? obj.rationale.trim() : "";
+  if (!rationale) {
+    throw new Error(
+      'Provide a non-empty "recommendation.rationale" explaining the tradeoff behind the recommendation.',
+    );
+  }
+  let optionId: string | undefined;
+  if (obj.optionId !== undefined) {
+    if (typeof obj.optionId !== "string" || !obj.optionId.trim()) {
+      throw new Error('Invalid "recommendation.optionId" (expected a non-empty option ID).');
+    }
+    optionId = obj.optionId.trim();
+  }
+  const matched = optionId ? options.find((option) => option.id === optionId) : undefined;
+  if (optionId !== undefined && !matched) {
+    throw new Error('Invalid "recommendation.optionId": must match one of the listed options.');
+  }
+  if (
+    isRepeatedDecisionText(rationale, [
+      ask,
+      ...(matched ? [matched.label, ...(matched.hint ? [matched.hint] : [])] : []),
+    ])
+  ) {
+    throw new Error(
+      'Explain the tradeoff in "recommendation.rationale" separately from the question, option label, and consequence hint.',
+    );
+  }
+  let suggestedRule: string | undefined;
+  if (obj.suggestedRule !== undefined) {
+    if (typeof obj.suggestedRule !== "string" || !obj.suggestedRule.trim()) {
+      throw new Error('Invalid "recommendation.suggestedRule" (expected a non-empty string).');
+    }
+    suggestedRule = obj.suggestedRule.trim();
+  }
   return {
     ...(optionId === undefined ? {} : { optionId }),
-    rationale: obj.rationale,
+    rationale,
     ...(suggestedRule === undefined ? {} : { suggestedRule }),
   };
 }
@@ -137,6 +303,8 @@ export function createProposalTools({
       action.proposal ||
       action.effect?.kind === "launch_thread" ||
       action.effect?.kind === "settle_thread" ||
+      ((action.source === "t3_request" || action.source === "t3_workflow") &&
+        action.kind === "approval") ||
       action.steps.some((step) => step.kind === "secret" || step.kind === "native")
     ) {
       throw new Error("This protected Action cannot be edited by an orchestrator.");
@@ -155,6 +323,60 @@ export function createProposalTools({
     const threadId = requireNonEmptyString(args, "threadId") as ThreadId;
     assertThreadInSpace(store, scopeId, environmentId, threadId);
     return { checkId, environmentId, threadId };
+  }
+
+  function assertNoViewerDiagnostics(
+    spaceId: SpaceId,
+    proposal: Pick<Action, "ask" | "options" | "steps" | "evidence" | "environmentId" | "threadId">,
+    source: { blockedItems?: unknown; actionId?: ActionId },
+  ) {
+    const { ask, options, steps, evidence, environmentId, threadId } = proposal;
+    if (
+      !isAssistanceViewDiagnostic(
+        ask,
+        options.map((option) => option.label),
+      ) &&
+      !steps.some((step) =>
+        isAssistanceViewDiagnostic(
+          step.question,
+          step.choices?.map((choice) => choice.label),
+        ),
+      )
+    )
+      return;
+
+    const isHelper = (env: EnvironmentId, thread: ThreadId) =>
+      isSupervisedAssistanceThread(store, spaceId, env, thread);
+    const targetHelper =
+      environmentId && threadId
+        ? isHelper(environmentId, threadId)
+        : store
+            .listManagedThreads(spaceId)
+            .some(
+              (thread) =>
+                thread.managed &&
+                thread.purpose === "helper" &&
+                isHelper(thread.environmentId, thread.threadId),
+            );
+    if (
+      targetHelper ||
+      evidence.some(
+        ({ provenance }) =>
+          provenance.environmentId &&
+          provenance.threadId &&
+          isHelper(provenance.environmentId, provenance.threadId),
+      ) ||
+      (isBlockedItems(source.blockedItems) &&
+        source.blockedItems.some(({ resultId }) => {
+          const report = dispatcher.inbox.read(spaceId, resultId);
+          return isHelper(report.environmentId, report.threadId);
+        })) ||
+      (source.actionId && dispatcher.inbox.hasSupervisedDependency(spaceId, source.actionId))
+    ) {
+      throw new Error(
+        "Do not ask the user to diagnose the shared view. Inspect assistanceStatus from echo_read_worker_result or echo_read_thread first, then state the affected task, last verified state, and one available next step.",
+      );
+    }
   }
 
   function readProposedCheck(scopeId: SpaceId, args: Record<string, unknown>) {
@@ -225,12 +447,29 @@ export function createProposalTools({
       const scopeId = requireSpaceScope(binding);
       const kind = requireEnum(args, "kind", ["approval", "input", "review", "failed"] as const);
       const ask = requireNonEmptyString(args, "ask");
-      const summary = requireString(args, "summary");
-      const steps = readActionSteps(args.steps);
+      const rawSummary = requireString(args, "summary");
+      if (!rawSummary.trim()) {
+        validateActionSummary(rawSummary, { ask, options: [], steps: [], evidence: [] });
+      }
+      const options = readOrchestratorOptions(args.options, ask);
+      const steps = readActionSteps(args.steps, ask, rawSummary);
+      const recommendation = readActionRecommendation(args.recommendation, options, ask);
+      validateActionSummary(rawSummary, { ask, options, steps, evidence: [] });
       const { refs, assertCurrent } = readEvidenceRefs(scopeId, args.evidenceRefs, binding.token);
       const evidenceBlocks = await boundedWorkerRead(evidence.resolve(refs, assertCurrent));
       assertCurrent();
+      const summary = validateActionSummary(rawSummary, {
+        ask,
+        options,
+        steps,
+        evidence: evidenceBlocks,
+      });
       const target = readActionTarget(scopeId, args);
+      assertNoViewerDiagnostics(
+        scopeId,
+        { ...target, ask, options, steps, evidence: evidenceBlocks },
+        { blockedItems: args.blockedItems },
+      );
       const rawDedupe = typeof args.dedupeKey === "string" ? args.dedupeKey.trim() : "";
       const origin =
         rawDedupe ||
@@ -252,9 +491,9 @@ export function createProposalTools({
           }),
           ask,
           summary,
-          options: sanitizeOrchestratorOptions(args.options),
+          options,
           steps,
-          recommendation: sanitizeActionRecommendation(args.recommendation),
+          recommendation,
           evidence: [...evidenceBlocks],
           effect: null,
           status: "open",
@@ -306,44 +545,87 @@ export function createProposalTools({
     async echo_update_action({ binding, args, actor, commit }) {
       const scopeId = requireSpaceScope(binding);
       const actionId = requireNonEmptyString(args, "actionId") as ActionId;
-      let existing = requireEditableAction(scopeId, actionId);
-      let extraEvidence: ReadonlyArray<EvidenceBlock> | null = null;
+      const rawSummary = args.summary === undefined ? undefined : requireString(args, "summary");
+      const mergeUpdate = (
+        existing: Action,
+        extraEvidence?: ReadonlyArray<EvidenceBlock>,
+      ): Action => {
+        if (
+          rawSummary !== undefined &&
+          (existing.source === "t3_request" || existing.source === "t3_workflow") &&
+          existing.summary.trim() &&
+          !rawSummary.includes(existing.summary.trim())
+        ) {
+          throw new Error(
+            'Cannot overwrite native request context in "summary"; preserve the provider summary or attach evidenceRefs.',
+          );
+        }
+        // Only authored choices are editable. A native prompt or engine decision
+        // may carry authority through its option IDs alone.
+        const authored = existing.source === "orchestrator";
+        const editableOptions =
+          authored &&
+          existing.effect === null &&
+          !existing.options.some((option) => option.effect !== undefined) &&
+          !existing.sourceRef?.startsWith("goal_proposal:") &&
+          !existing.sourceRef?.startsWith("verifier:");
+        const options =
+          editableOptions && args.options !== undefined
+            ? readOrchestratorOptions(args.options, existing.ask)
+            : existing.options;
+        const steps = authored
+          ? readActionSteps(
+              args.steps === undefined ? existing.steps : args.steps,
+              existing.ask,
+              rawSummary ?? existing.summary,
+            )
+          : existing.steps;
+        const mergedEvidence = extraEvidence
+          ? enforceEvidenceByteCap([...existing.evidence, ...extraEvidence])
+          : existing.evidence;
+        // Validate relationships against the merged form, including inherited
+        // fields. Legacy/native options are never rewritten to satisfy copy rules.
+        const summary =
+          authored || rawSummary !== undefined
+            ? validateActionSummary(rawSummary ?? existing.summary, {
+                ask: existing.ask,
+                options,
+                steps,
+                evidence: mergedEvidence,
+              })
+            : existing.summary;
+        const recommendation =
+          args.recommendation !== undefined || editableOptions
+            ? readActionRecommendation(
+                args.recommendation === undefined ? existing.recommendation : args.recommendation,
+                options,
+                existing.ask,
+              )
+            : existing.recommendation;
+        const updated = {
+          ...existing,
+          summary,
+          options,
+          steps,
+          recommendation,
+          evidence: mergedEvidence,
+        };
+        if (authored) assertNoViewerDiagnostics(scopeId, updated, { actionId: existing.id });
+        return updated;
+      };
+
+      let extraEvidence: ReadonlyArray<EvidenceBlock> | undefined;
       if (args.evidenceRefs !== undefined) {
+        // Reject malformed edits before requesting remote evidence. Nothing
+        // read here can authorize a write after an asynchronous boundary.
+        mergeUpdate(requireEditableAction(scopeId, actionId));
         const { refs, assertCurrent } = readEvidenceRefs(scopeId, args.evidenceRefs, binding.token);
         extraEvidence = await boundedWorkerRead(evidence.resolve(refs, assertCurrent));
         assertCurrent();
-        existing = requireEditableAction(scopeId, actionId);
       }
-      // Provider questions and engine decisions can trigger work through
-      // their option IDs alone. Only an orchestrator owns its question steps.
-      const fixedQuestions = existing.source !== "orchestrator";
-      const fixedOptions =
-        fixedQuestions ||
-        existing.effect !== null ||
-        existing.options.some((option) => option.effect !== undefined) ||
-        existing.sourceRef?.startsWith("goal_proposal:") ||
-        existing.sourceRef?.startsWith("verifier:");
-      const mergedEvidence = extraEvidence
-        ? [...enforceEvidenceByteCap([...existing.evidence, ...extraEvidence])]
-        : existing.evidence;
       return commit(() => {
-        const updated = store.actions.updateAction(actor, {
-          ...existing,
-          summary: typeof args.summary === "string" ? args.summary : existing.summary,
-          options:
-            !fixedOptions && Array.isArray(args.options)
-              ? sanitizeOrchestratorOptions(args.options)
-              : existing.options,
-          steps:
-            args.steps === undefined || fixedQuestions
-              ? existing.steps
-              : readActionSteps(args.steps),
-          recommendation:
-            args.recommendation === undefined
-              ? existing.recommendation
-              : sanitizeActionRecommendation(args.recommendation),
-          evidence: mergedEvidence,
-        });
+        const merged = mergeUpdate(requireEditableAction(scopeId, actionId), extraEvidence);
+        const updated = store.actions.updateAction(actor, merged);
         return { actionId: updated.id, status: updated.status };
       });
     },
@@ -491,8 +773,17 @@ export function createProposalTools({
               ? `Proposed goal with ${createdChecks.length} check(s):\n${createdChecks.map((c) => `- ${c.text}`).join("\n")}`
               : `Proposed goal "${title}" awaits your approval before becoming active.`,
           options: [
-            { id: "accept_goal", label: "Accept goal and checks", recommended: true },
-            { id: "dismiss_goal", label: "Dismiss proposal" },
+            {
+              id: "accept_goal",
+              label: "Accept goal and checks",
+              hint: "Activates the goal and its proposed checks.",
+              recommended: true,
+            },
+            {
+              id: "dismiss_goal",
+              label: "Dismiss proposal",
+              hint: "Deletes the paused goal proposal without activating its checks.",
+            },
           ],
           steps: [],
           recommendation: {

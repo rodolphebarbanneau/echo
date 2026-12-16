@@ -6,7 +6,7 @@ index 033aca8..c3e4c5a 100644
  import * as PreviewBrowser from "./PreviewBrowser.ts";
  import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
  import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
-+import { bindSupervisedViewer, checkSupervisedInput, invalidateViewer, supervised, withSupervision } from "../echo/integration/supervisedPreview.ts";
++import { bindSupervisedViewer, checkSupervisedInput, invalidateViewer, releaseSupervisedTabs, supervised, withSupervision } from "../echo/integration/supervisedPreview.ts";
  import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
  import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
 
@@ -118,6 +118,14 @@ index 033aca8..c3e4c5a 100644
            viewer.paused = paused;
            streamGeneration += 1;
            const currentStreamGeneration = streamGeneration;
+@@ -4257,6 +4273,7 @@ const make = Effect.gen(function* () {
+   );
+   yield* Effect.addFinalizer(() =>
+     Effect.promise(async () => {
++      releaseSupervisedTabs(tabs);
+       await contexts.close();
+     }),
+   );
 diff --git a/apps/server/src/mcp/PreviewAutomationBroker.ts b/apps/server/src/mcp/PreviewAutomationBroker.ts
 index 36cc633..ce9d51e 100644
 --- a/apps/server/src/mcp/PreviewAutomationBroker.ts

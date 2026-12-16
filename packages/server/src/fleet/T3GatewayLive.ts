@@ -5,8 +5,16 @@ import { AutomationPausedError, isNativeDenial } from "../AutomationDispatches.t
 import { requireAssistanceTarget } from "../engine/ActionProposals.ts";
 import {
   SUPERVISED_BROWSER_UNAVAILABLE,
+  isSupervisedBrowserThread,
   supervisedBrowserThreadId,
 } from "../engine/assistanceThread.ts";
+import {
+  shortAssistanceTabLabel,
+  unavailableAssistanceStatus,
+  type AssistanceBrowserStatus,
+  type AssistanceViewState,
+} from "../engine/assistanceDiagnostics.ts";
+import { nowIso } from "../time.ts";
 import * as NodeCrypto from "node:crypto";
 import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -289,6 +297,76 @@ function mapPullRequestCheckStatus(status: string): "ok" | "warn" | "fail" | "pe
     default:
       return "pending";
   }
+}
+
+const ASSISTANCE_VIEW_STATES = new Set<AssistanceViewState>([
+  "active",
+  "human_control",
+  "dialog",
+  "paused",
+  "stalled",
+  "read_only",
+  "disconnected",
+  "missing",
+  "ambiguous",
+  "unavailable",
+]);
+
+function sanitizeSupervisedStatus(raw: unknown): AssistanceBrowserStatus {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return unavailableAssistanceStatus(
+      "Echo received an unrecognized shared-view status response from the helper’s machine.",
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const state =
+    typeof obj.state === "string" && ASSISTANCE_VIEW_STATES.has(obj.state as AssistanceViewState)
+      ? (obj.state as AssistanceViewState)
+      : null;
+  if (!state) {
+    return unavailableAssistanceStatus(
+      "Echo received an unrecognized shared-view status response from the helper’s machine.",
+    );
+  }
+  const visible =
+    typeof obj.visible === "boolean"
+      ? obj.visible
+      : state === "active" || state === "human_control" || state === "dialog";
+  const tabLabels = Array.isArray(obj.tabLabels)
+    ? obj.tabLabels
+        .slice(0, 16)
+        .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        .map((entry, position) => shortAssistanceTabLabel(entry, position))
+    : [];
+  const controlOwner =
+    obj.controlOwner === "agent" || obj.controlOwner === "human" ? obj.controlOwner : null;
+  // The guidance is delivered outside the untrusted worker excerpt. Never
+  // reflect arbitrary status text (including an error or timestamp) there.
+  const checkedAt =
+    typeof obj.checkedAt === "string" &&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/u.test(obj.checkedAt) &&
+    Number.isFinite(Date.parse(obj.checkedAt))
+      ? obj.checkedAt
+      : nowIso();
+  if (
+    state === "unavailable" ||
+    (state === "active" &&
+      (obj.visible !== true || controlOwner !== "agent" || tabLabels.length !== 1)) ||
+    (state === "human_control" && (obj.visible !== true || controlOwner !== "human"))
+  ) {
+    return unavailableAssistanceStatus(
+      "Echo couldn’t verify the helper’s live shared-view status on this machine.",
+      tabLabels,
+      checkedAt,
+    );
+  }
+  return {
+    state,
+    visible,
+    tabLabels,
+    controlOwner,
+    checkedAt,
+  };
 }
 
 /**
@@ -1512,6 +1590,204 @@ export class T3GatewayLive implements T3Gateway {
     }
     // Older servers omit `exists` and fail the read of a missing file instead.
     return res.exists !== false;
+  }
+
+  async readSupervisedBrowserStatus(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<AssistanceBrowserStatus> {
+    const owner = this.store.getThreadAssignment(environmentId, threadId);
+    const managed = this.store.getManagedThread(environmentId, threadId);
+    const isHelper = Boolean(
+      owner?.spaceId &&
+      this.store.getSpace(owner.spaceId)?.status === "active" &&
+      managed?.managed &&
+      managed.launchedByEcho &&
+      managed.purpose === "helper" &&
+      managed.spaceId === owner.spaceId &&
+      (managed.assistanceActionId || isSupervisedBrowserThread(threadId)),
+    );
+    if (!isHelper || !owner?.spaceId || !managed) {
+      throw new Error(
+        "Scope violation: This is not a supervised assistance helper in an active Space.",
+      );
+    }
+    const env = this.store.fleet.getEnvironment(environmentId);
+    if (!env || env.status !== "connected") {
+      return unavailableAssistanceStatus(
+        "Echo couldn’t check this helper’s shared-view status because its machine is currently offline.",
+      );
+    }
+    if (env.role === "worker" && !env.scopes.includes(AuthOrchestrationReadScope)) {
+      return unavailableAssistanceStatus(
+        "Echo couldn’t check this helper’s shared-view status because this machine connection lacks orchestration:read access.",
+      );
+    }
+    // Bind status to the authorized launch (or the current capture on older
+    // installations). A supervised thread ID alone grants no project access.
+    const action =
+      managed.assistanceActionId && this.store.actions.getAction(managed.assistanceActionId);
+    const launch =
+      action &&
+      action.spaceId === owner.spaceId &&
+      action.status === "resolved" &&
+      action.resolution?.optionId === "approve" &&
+      action.effect?.kind === "launch_thread" &&
+      action.effect.supervisedAssistance &&
+      action.effect.environmentId === environmentId
+        ? action.effect
+        : null;
+    const db = this.store.database.db;
+    const captured = db
+      .prepare(
+        "SELECT DISTINCT project_id FROM worker_capture WHERE environment_id=? AND thread_id=? AND assignment_revision=? AND space_id=? AND project_id IS NOT NULL LIMIT 2",
+      )
+      .all(environmentId, threadId, owner.revision, owner.spaceId);
+    const projectId = launch?.projectId ?? (captured[0]?.project_id as ProjectId | undefined);
+    if (
+      !projectId ||
+      (managed.assistanceActionId && !launch) ||
+      captured.some((row) => row.project_id !== projectId)
+    ) {
+      return unavailableAssistanceStatus("Echo couldn’t verify the helper’s current Project.");
+    }
+    const isolated =
+      environmentId === this.host.masterEnvironmentId &&
+      projectId === "echo_helper_" + owner.spaceId;
+    const guard = this.guardTarget(
+      { environmentId, threadId, projectId: isolated ? null : projectId },
+      AuthOrchestrationReadScope,
+    );
+    const ensureCurrent = () => {
+      signal?.throwIfAborted();
+      guard();
+      if (!this.store.workerCapture.authorized(owner, projectId)) {
+        throw new Error("The supervised helper was archived or access changed.");
+      }
+    };
+    ensureCurrent();
+    if (environmentId === this.host.masterEnvironmentId) {
+      if (!this.host.readMasterSupervisedBrowserStatus) {
+        return unavailableAssistanceStatus(
+          "Echo couldn’t check this helper’s live shared-view status because this host does not expose viewer status.",
+        );
+      }
+      try {
+        const raw = await this.host.readMasterSupervisedBrowserStatus(threadId);
+        ensureCurrent();
+        return sanitizeSupervisedStatus(raw);
+      } catch {
+        ensureCurrent();
+        return unavailableAssistanceStatus(
+          "Echo couldn’t check this helper’s live shared-view status right now.",
+        );
+      }
+    }
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    ensureCurrent();
+    try {
+      const raw = await this.fetchJson<unknown>(
+        endpointUrl,
+        "/api/echo/supervised-browser-status",
+        token,
+        {
+          method: "POST",
+          ...(signal ? { signal } : {}),
+          body: JSON.stringify({ threadId }),
+        },
+      );
+      ensureCurrent();
+      return sanitizeSupervisedStatus(raw);
+    } catch (error) {
+      ensureCurrent();
+      const missingRoute =
+        error instanceof Error &&
+        (error.message.endsWith(" returned 404.") ||
+          error.message.endsWith(" returned 405.") ||
+          // Older non-prefixed helpers are only registered on the Master. The
+          // worker route denies them, but scoped preview.list can still list tabs.
+          (!isSupervisedBrowserThread(threadId) && error.message.endsWith(" returned 403.")));
+      if (!missingRoute) {
+        return unavailableAssistanceStatus(
+          "Echo couldn’t reach the helper’s machine to check its live shared-view status.",
+        );
+      }
+      // Older Echo or stock T3 workers still expose scoped preview.list under orchestration:read.
+      try {
+        const list = await this.callMachineWsRpc<{
+          readonly sessions?: ReadonlyArray<{
+            readonly threadId?: unknown;
+            readonly tabId?: unknown;
+            readonly runtime?: unknown;
+            readonly automationOwner?: unknown;
+            readonly reveal?: unknown;
+          }>;
+        }>(
+          endpointUrl,
+          token,
+          WS_METHODS.previewList,
+          { threadId },
+          { ensureCurrent, timeoutMs: 2000 },
+        );
+        ensureCurrent();
+        const sessions = Array.isArray(list?.sessions) ? list.sessions : null;
+        if (!sessions) {
+          return unavailableAssistanceStatus(
+            "Echo couldn’t verify the helper’s shared tabs on this machine.",
+          );
+        }
+        const matching = sessions.filter((tab) => {
+          if (
+            tab.threadId !== threadId ||
+            tab.runtime !== "server" ||
+            tab.reveal === false ||
+            typeof tab.tabId !== "string" ||
+            typeof tab.automationOwner !== "string"
+          )
+            return false;
+          const parts = tab.automationOwner.split("\u0000");
+          return (
+            parts.length === 3 &&
+            parts[0] === environmentId &&
+            Boolean(parts[1]?.trim()) &&
+            parts[2] === threadId
+          );
+        });
+        const checkedAt = nowIso();
+        if (matching.length === 0) {
+          return {
+            state: "missing",
+            visible: false,
+            tabLabels: [],
+            controlOwner: null,
+            checkedAt,
+          };
+        }
+        const tabLabels = matching
+          .slice(0, 16)
+          .map((tab, position) => shortAssistanceTabLabel(String(tab.tabId), position));
+        if (matching.length > 1) {
+          return {
+            state: "ambiguous",
+            visible: false,
+            tabLabels,
+            controlOwner: null,
+            checkedAt,
+          };
+        }
+        return unavailableAssistanceStatus(
+          "Echo found a shared tab on this machine, but couldn’t verify whether a viewer is currently displaying it.",
+          tabLabels,
+          checkedAt,
+        );
+      } catch {
+        ensureCurrent();
+        return unavailableAssistanceStatus(
+          "Echo couldn’t check this helper’s live shared-view status right now.",
+        );
+      }
+    }
   }
 
   async runApprovedCommand(config: CommandVerifierConfig, signal?: AbortSignal) {

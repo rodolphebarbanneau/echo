@@ -11,6 +11,7 @@ import { useActionQueue, useRegisterDetailSnooze } from "./useActionOrigin";
 import { ActionContinuation, DeliverySource } from "./ActionContinuation";
 import {
   ECHO_RPC_METHODS,
+  isRecoveryChoice,
   workerThreadTitle,
   type Action,
   type ActionId,
@@ -75,7 +76,9 @@ import {
 import {
   actionKindBadgeVariant,
   actionKindLabel,
+  actionTitleLookup,
   actionDetailSummary,
+  actionSavedToast,
   formatActionResolution,
   formatSnoozedUntilLabel,
   canSnoozeAction,
@@ -83,8 +86,9 @@ import {
   actionDecision,
   canReopenAction,
   keyboardDefault,
+  missingActionContextNote,
   resolveRecommendedOptionId,
-  optionDescription,
+  optionDetailLines,
   type SnoozePreset,
 } from "./ActionView.logic";
 import { AskFirst, explainActionQuestion, useActionSideChat } from "./AskFirst";
@@ -95,6 +99,7 @@ import { useActionPermissions } from "./useActionPermissions";
 import { useActionOptionPick } from "./useActionOptionPick";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "./ActionReply";
 import { StepWizard } from "./StepWizard";
+import { useWorkerQuestionFacts, WorkerQuestionFacts } from "./WorkerQuestionFacts";
 import { useStepWizard } from "./useStepWizard";
 
 function ActionOptionRadio({ checked }: { readonly checked: boolean }) {
@@ -334,7 +339,9 @@ function ActionViewContent({
   const queue = useActionQueue(activeAction, "standard");
   const openActions = queue.actions;
   const missingSelectedAction = !isLoading && !activeAction;
-  const thread = useT3ThreadShells().find(
+  const threads = useT3ThreadShells();
+  const titleFor = actionTitleLookup(threads);
+  const thread = threads.find(
     (item) =>
       item.environmentId === activeAction?.environmentId && item.id === activeAction?.threadId,
   );
@@ -478,20 +485,14 @@ function ActionViewContent({
 
       if (approvedAssistance(saved)) return true;
       const reportNotice = reportStopNotice(saved, commit);
+      const savedToast = actionSavedToast(saved, titleFor(action), reportNotice);
       if (!canReopenAction(saved)) {
-        toastManager.add(
-          reportNotice ??
-            (saved.deliveryId
-              ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
-              : { title: "Decision recorded", description: action.ask, type: "success" }),
-        );
+        toastManager.add(savedToast);
         queue.advance();
         return true;
       }
       const toastId = toastManager.add({
-        title: reportNotice?.title ?? "Action resolved",
-        description: reportNotice?.description ?? action.ask,
-        type: "success",
+        ...savedToast,
         actionProps: {
           children: "Undo",
           onClick: () => {
@@ -502,7 +503,7 @@ function ActionViewContent({
             })
               .then(() => {
                 queue.go(action.id);
-                toastManager.add({ title: "Action reopened", description: action.ask });
+                toastManager.add({ title: "Action reopened", description: titleFor(action) });
               })
               .catch((undoErr) => {
                 toastManager.add({
@@ -529,6 +530,7 @@ function ActionViewContent({
     }
   };
 
+  const workerFacts = useWorkerQuestionFacts(activeAction);
   const wizard = useStepWizard(
     activeAction,
     drafts,
@@ -536,6 +538,7 @@ function ActionViewContent({
     async (target, answers) => {
       await resolveAction(target, { answers });
     },
+    !!workerFacts && workerFacts.status !== "ready",
   );
   const showComposer =
     isOpenAction &&
@@ -580,7 +583,7 @@ function ActionViewContent({
             void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id })
               .then(() => {
                 queue.go(action.id);
-                toastManager.add({ title: "Action back in inbox", description: action.ask });
+                toastManager.add({ title: "Action back in inbox", description: titleFor(action) });
               })
               .catch((undoErr) => {
                 toastManager.add({
@@ -618,7 +621,7 @@ function ActionViewContent({
       if (!queue.isCurrent()) return;
       toastManager.add({
         title: "Action back in inbox",
-        description: action.ask,
+        description: titleFor(action),
         type: "success",
       });
     } catch (err) {
@@ -634,7 +637,7 @@ function ActionViewContent({
   };
 
   const dismissAction = async (action: Action) => {
-    if (controlsDisabled) return;
+    if (controlsDisabled || isRecoveryChoice(action)) return;
     if (!queue.begin(action)) return;
     setBusy(true);
     try {
@@ -642,13 +645,13 @@ function ActionViewContent({
       sideChat.clearAttached();
       if (!queue.isCurrent()) return;
       if (!canReopenAction({ ...action, status: "dismissed" })) {
-        toastManager.add({ title: "Action dismissed", description: action.ask });
+        toastManager.add({ title: "Action dismissed", description: titleFor(action) });
         queue.advance();
         return;
       }
       const toastId = toastManager.add({
         title: "Action dismissed",
-        description: action.ask,
+        description: titleFor(action),
         actionProps: {
           children: "Undo",
           onClick: () => {
@@ -659,7 +662,7 @@ function ActionViewContent({
             })
               .then(() => {
                 queue.go(action.id);
-                toastManager.add({ title: "Action reopened", description: action.ask });
+                toastManager.add({ title: "Action reopened", description: titleFor(action) });
               })
               .catch((undoErr) => {
                 toastManager.add({
@@ -692,6 +695,7 @@ function ActionViewContent({
     activeAction !== null &&
     activeAction.options.length > 0;
   const canOpenThread = Boolean(activeAction?.environmentId && activeAction?.threadId);
+  const missingContext = missingActionContextNote(activeAction, { canOpenThread, canAsk });
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (snoozeOpen || resnoozeOpen) {
@@ -758,11 +762,13 @@ function ActionViewContent({
     }
   };
 
+  const activeTitle = activeAction ? titleFor(activeAction) : null;
+
   const breadcrumbLeft = (
     <Breadcrumb
       ariaLabel="Action path"
       space={activeSpace ?? (activeAction?.spaceId ? undefined : null)}
-      label={activeAction?.ask ?? (missingSelectedAction ? "Not found" : "Actions")}
+      label={activeTitle ?? (missingSelectedAction ? "Not found" : "Actions")}
       icon={<InboxIcon />}
       current={
         activeAction && (
@@ -774,7 +780,7 @@ function ActionViewContent({
 
   const pager = showPager ? (
     <ActionPager
-      openActions={openActions}
+      openActions={openActions.map((item) => ({ ...item, ask: titleFor(item) }))}
       activeIndex={activeIndex}
       spaces={state.spaces}
       queueLabel={queue.label}
@@ -824,12 +830,15 @@ function ActionViewContent({
                     </span>
                   ) : null}
                 </span>
-                {optionDescription(activeAction, opt).map((line) => (
+                {optionDetailLines(activeAction, opt).map((line) => (
                   <span
-                    key={line}
+                    key={`${line.kind}:${line.text}`}
                     className="text-2xs leading-relaxed text-pretty wrap-anywhere text-muted-foreground"
                   >
-                    {line}
+                    {line.kind === "recommendation" ? (
+                      <span className="font-medium text-foreground/80">Why recommended: </span>
+                    ) : null}
+                    {line.text}
                   </span>
                 ))}
               </div>
@@ -990,7 +999,7 @@ function ActionViewContent({
 
                   {/* Ask Headline */}
                   <h1 className="text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance wrap-anywhere text-foreground sm:text-[30px]">
-                    {activeAction.ask}
+                    {activeTitle}
                   </h1>
 
                   <ActionContinuation
@@ -1004,6 +1013,13 @@ function ActionViewContent({
                   {summary ? (
                     <p className="mt-2.5 max-w-[64ch] text-[15px] leading-relaxed whitespace-pre-wrap text-pretty wrap-anywhere text-muted-foreground">
                       {summary}
+                    </p>
+                  ) : missingContext ? (
+                    <p
+                      role="note"
+                      className="mt-2.5 max-w-[64ch] text-sm leading-relaxed text-pretty text-muted-foreground/85"
+                    >
+                      {missingContext}
                     </p>
                   ) : null}
                   <AssistanceSession action={activeAction} />
@@ -1130,7 +1146,18 @@ function ActionViewContent({
                               key={entry.id}
                               className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-3 py-2"
                             >
-                              <dt className="font-medium text-muted-foreground">{entry.heading}</dt>
+                              <dt className="min-w-0 font-medium wrap-anywhere text-muted-foreground">
+                                {entry.heading}
+                                {activeAction.steps.some(
+                                  (step) => step.id === entry.id && step.workerContext,
+                                ) && (
+                                  <WorkerQuestionFacts
+                                    stepId={entry.id}
+                                    facts={workerFacts}
+                                    withOptions
+                                  />
+                                )}
+                              </dt>
                               <dd className="min-w-0 break-words whitespace-pre-wrap text-foreground">
                                 {entry.answer}
                               </dd>
@@ -1138,6 +1165,8 @@ function ActionViewContent({
                           ))}
                         </dl>
                       ) : null}
+
+                      {reports.receipt}
 
                       {activeAction.resolution?.savedRule ? (
                         <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
@@ -1187,7 +1216,7 @@ function ActionViewContent({
                         action={activeAction}
                         canSavePermission={canSavePermission}
                         automation={automation}
-                        disabled={controlsDisabled || askMode}
+                        disabled={controlsDisabled || askMode || reports.recoveryDisabled}
                         onChoose={(optionId) => reports.onChoose(activeAction, optionId)}
                         onOpenThread={() => openThreadForAction(activeAction)}
                       />
@@ -1205,6 +1234,7 @@ function ActionViewContent({
                     >
                       <StepWizard
                         wizard={wizard}
+                        facts={workerFacts}
                         environmentId={activeAction.environmentId}
                         threadId={activeAction.threadId}
                       />
@@ -1219,7 +1249,8 @@ function ActionViewContent({
                     </ComposerBanner.Root>
                   ) : null}
                   {/* Evidence Section — sits cleanly in the scrollable reading stage above docked options */}
-                  {activeAction.evidence.length > 0 &&
+                  {!reports.showingRecovery &&
+                  activeAction.evidence.length > 0 &&
                   !(isOpenAction && decision === "permission") ? (
                     <section className="mt-7">
                       <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -1301,7 +1332,7 @@ function ActionViewContent({
                                       ? optionSummary
                                       : isMobile
                                         ? `Show ${optionSummary}`
-                                        : activeAction.ask}
+                                        : activeTitle}
                                   </span>
                                 </ComposerBanner.Content>
                                 <ComposerBanner.Actions className="gap-0">
@@ -1424,15 +1455,17 @@ function ActionViewContent({
                         onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
                       />
 
-                      <Button
-                        variant="ghost-muted"
-                        size="xs"
-                        disabled={controlsDisabled}
-                        onClick={() => void dismissAction(activeAction)}
-                      >
-                        <XIcon className="size-3.5" />
-                        <span>Dismiss</span>
-                      </Button>
+                      {!isRecoveryChoice(activeAction) && (
+                        <Button
+                          variant="ghost-muted"
+                          size="xs"
+                          disabled={controlsDisabled}
+                          onClick={() => void dismissAction(activeAction)}
+                        >
+                          <XIcon className="size-3.5" />
+                          <span>Dismiss</span>
+                        </Button>
+                      )}
                     </div>
                   </ComposerSurface.ContextStrip>
                 </div>

@@ -1,6 +1,12 @@
 import { boundedWorkerRead } from "./WorkerOperations.ts";
 import type { EnvironmentId, RunId, ThreadId } from "@echo/contracts";
+import {
+  isAssistanceViewDiagnostic,
+  readSupervisedAssistanceStatus,
+} from "../engine/assistanceDiagnostics.ts";
 import { wrapUntrustedWorkerOutput } from "../engine/WakePacket.ts";
+import type { AssistanceStatusCheck } from "../engine/WorkerInbox.ts";
+import type { RunWaitInput } from "../engine/WorkerWaits.ts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import {
   MAX_MCP_RESULT_BYTES,
@@ -25,11 +31,14 @@ export function createWorkerInboxTools({
   gateway,
 }: Pick<ToolServices, "dispatcher" | "store" | "mirror" | "threads" | "gateway">) {
   return {
-    echo_read_worker_result({ binding, args }) {
+    async echo_read_worker_result({ binding, args }) {
       const scope = requireSpaceScope(binding);
       const id = typeof args.resultId === "string" ? args.resultId : "";
       const inbox = dispatcher.inbox;
       const report = id ? inbox.read(scope, id) : null;
+      const beforeRevision = report
+        ? store.getThreadAssignment(report.environmentId, report.threadId)?.revision
+        : undefined;
       const sections = Array.isArray(args.sections) ? args.sections.map(String) : [];
       const entries: unknown[] = [];
       if (!report) entries.push(...inbox.recent(scope, 80));
@@ -113,6 +122,29 @@ export function createWorkerInboxTools({
       if (!page.length && entries.length > start)
         throw new Error("Report item too large. Request a narrower section or inspect its source.");
       const end = start + page.length;
+      let assistanceStatus = null;
+      if (report && start === 0) {
+        assistanceStatus = await boundedWorkerRead(
+          readSupervisedAssistanceStatus({
+            store,
+            gateway,
+            mirror,
+            spaceId: scope,
+            environmentId: report.environmentId,
+            threadId: report.threadId,
+            fallbackTitle: report.title,
+          }),
+        );
+        if (assistanceStatus) {
+          inbox.read(scope, id);
+          if (
+            store.getThreadAssignment(report.environmentId, report.threadId)?.revision !==
+            beforeRevision
+          ) {
+            throw new Error("Worker changed Spaces while reading.");
+          }
+        }
+      }
       return {
         resultId: id,
         revision: report?.revision,
@@ -120,10 +152,47 @@ export function createWorkerInboxTools({
         truncated: end < entries.length,
         nextOffset: end < entries.length ? end : null,
         nextCursor: end < entries.length ? stamp + "." + end : null,
+        ...(assistanceStatus ? { assistanceStatus } : {}),
       };
     },
 
-    echo_account_item({ binding, args, commit }) {
+    async echo_account_item({ binding, args, commit }) {
+      // A coordinator's free-text reason is not evidence that the viewer is
+      // usable. Probe once, outside the write transaction, only when needed.
+      const spaceId = requireSpaceScope(binding);
+      let viewer: AssistanceStatusCheck | undefined;
+      if (args.outcome === "handled") {
+        const report = dispatcher.inbox.read(spaceId, requireNonEmptyString(args, "resultId"));
+        const selected = new Set([
+          args.itemId,
+          ...(Array.isArray(args.relatedItemIds) ? args.relatedItemIds : []),
+        ]);
+        if (
+          report.items.some(
+            (item) =>
+              selected.has(item.id) &&
+              item.kind === "blocker" &&
+              !item.disposition &&
+              isAssistanceViewDiagnostic(item.text, item.options),
+          )
+        ) {
+          const { environmentId, threadId } = report;
+          const owner = store.getThreadAssignment(environmentId, threadId);
+          if (owner?.spaceId === spaceId) {
+            const status = await readSupervisedAssistanceStatus({
+              store,
+              gateway,
+              mirror,
+              spaceId,
+              environmentId,
+              threadId,
+              fallbackTitle: report.title,
+            });
+            if (status)
+              viewer = { environmentId, threadId, assignmentRevision: owner.revision, status };
+          }
+        }
+      }
       return commit(() => {
         const related = args.relatedItemIds ?? [];
         if (
@@ -131,8 +200,26 @@ export function createWorkerInboxTools({
           !related.every((id) => typeof id === "string" && id.trim()) ||
           (related.length && args.outcome === "correct")
         )
-          throw new Error("Expected an array of related item IDs for handled or blocked.");
+          throw new Error(
+            "Expected an array of related item IDs for handled, blocked, or waiting.",
+          );
+        let run: RunWaitInput | undefined;
+        if (args.run !== undefined) {
+          if (typeof args.run !== "object" || args.run === null || Array.isArray(args.run)) {
+            throw new Error(
+              "Expected run to be an object with environmentId, threadId, and runId.",
+            );
+          }
+          const raw = args.run as Record<string, unknown>;
+          run = {
+            environmentId: requireNonEmptyString(raw, "environmentId"),
+            threadId: requireNonEmptyString(raw, "threadId"),
+            runId: requireNonEmptyString(raw, "runId"),
+          };
+        }
         if (args.outcome === "correct") {
+          if (run !== undefined)
+            throw new Error("The run target is only valid with outcome waiting.");
           if (args.itemId !== "review") throw new Error("Apply corrections to the report review.");
           return dispatcher.inbox.correct(
             requireSpaceScope(binding),
@@ -149,9 +236,11 @@ export function createWorkerInboxTools({
           requireNonEmptyString(args, "itemId"),
           requireNonEmptyString(args, "outcome"),
           requireNonEmptyString(args, "reason"),
-          typeof args.reference === "string" ? args.reference : undefined,
+          typeof args.reference === "string" && args.reference.trim() ? args.reference : undefined,
           typeof args.revision === "number" ? args.revision : undefined,
           related,
+          run,
+          viewer,
         );
       });
     },
@@ -203,12 +292,25 @@ export function createWorkerInboxTools({
         return assignment.revision;
       };
       const before = assertReadable(runId);
+      const ownerSpace = binding.spaceId ?? store.resolveThreadSpace(environmentId, threadId);
       const offset =
         typeof args.offset === "number" && Number.isSafeInteger(args.offset)
           ? Math.max(0, args.offset)
           : 0;
-      const digest = await boundedWorkerRead(
-        gateway.readThreadDigest(environmentId, threadId, maxChars, runId, offset),
+      const [digest, assistanceStatus] = await boundedWorkerRead(
+        Promise.all([
+          gateway.readThreadDigest(environmentId, threadId, maxChars, runId, offset),
+          ownerSpace && offset === 0
+            ? readSupervisedAssistanceStatus({
+                store,
+                gateway,
+                mirror,
+                spaceId: ownerSpace,
+                environmentId,
+                threadId,
+              })
+            : Promise.resolve(null),
+        ]),
       );
       if (runId && digest.runId !== runId) throw new Error("Could not verify the requested run.");
       if (
@@ -282,6 +384,7 @@ export function createWorkerInboxTools({
             ? { changedFilesTotal: digest.changedFiles.length }
             : {}),
           pullRequests: digest.pullRequests.slice(0, MAX_PULL_REQUESTS),
+          ...(assistanceStatus ? { assistanceStatus } : {}),
         };
       };
 

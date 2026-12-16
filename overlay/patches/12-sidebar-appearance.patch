@@ -17,12 +17,11 @@ diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps
          <SettingsRow
            {...searchableSetting("effort-display")}
            description={gt`Show reasoning effort in the composer as its name, such as High, or as bars.`}
-@@ -532,6 +532,8 @@
+@@ -532,6 +532,7 @@
          </AdvancedSettings>
        </SettingsSection>
 
 +      <SidebarAppearanceSettings><SidebarRowLayoutRow /></SidebarAppearanceSettings>
-+
        <TypographySection />
      </SettingsPageContainer>
    );
@@ -34,7 +33,7 @@ index f6fa738..d269de6 100644
  import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
  import { m as resolveMessage } from "~/i18n/messages";
  import { useAtomValue } from "@effect/atom-react";
-+import { EchoWindowSettings } from "../../echo/desktop/EchoWindowSettings";
++import { EchoWindowSettings, ActionPreviewSetting } from "../../echo/desktop/EchoWindowSettings";
  import { NotificationSettings } from "./NotificationSettings";
  import { SidebarNavigationSettings } from "./SidebarNavigationSettings";
  import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
@@ -56,7 +55,12 @@ index f6fa738..d269de6 100644
        sidebarRowLayout: DEFAULT_UNIFIED_SETTINGS.sidebarRowLayout,
        ...RESET_THREAD_DETAILS_ITEMS,
        fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
-@@ -894,8 +899,7 @@ export function GeneralSettingsPanel() {
+@@ -890,12 +895,12 @@ export function GeneralSettingsPanel() {
+     <SettingsPageContainer>
+       <SettingsSection id="notifications" title={gt`Notifications`}>
+         <NotificationSettings />
++        <ActionPreviewSetting />
+         <SettingsRow
            {...setting("in-app-notifications")}
            description={
              <T>
@@ -66,7 +70,7 @@ index f6fa738..d269de6 100644
              </T>
            }
            control={
-@@ -1121,6 +1125,7 @@
+@@ -1121,6 +1126,7 @@
              />
            }
          />

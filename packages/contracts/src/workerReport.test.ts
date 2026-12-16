@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { authenticationReport as sample } from "./workerReport.fixture.ts";
 import {
   WORKER_REPORT_JSON_SCHEMA,
+  isRepeatedDecisionText,
   validateWorkerReport,
   workerReportSubmissionProblem,
 } from "./workerReport.ts";
@@ -94,5 +95,185 @@ describe("Worker report v1", () => {
       })),
     };
     expect(validateWorkerReport(report)).toEqual({ ok: true, report });
+  });
+
+  it("keeps wire compatibility for legacy v1 reports while enforcing decision context and option consequences on new submissions", () => {
+    const legacy = {
+      ...sample,
+      decisions: [
+        {
+          key: "day",
+          question: "Which day?",
+          options: [
+            { key: "mon", label: "Monday" },
+            { key: "thu", label: "Thursday" },
+          ],
+          allowCustom: false,
+          evidenceKeys: [],
+        },
+      ],
+      nextSteps: [],
+    };
+    // Pre-existing v1 records without context/consequence still decode cleanly at intake.
+    expect(validateWorkerReport(legacy)).toEqual({ ok: true, report: legacy });
+
+    // New worker submissions must provide decision context and each option's consequence.
+    expect(
+      workerReportSubmissionProblem(WORKER_REPORT_JSON_SCHEMA, JSON.stringify(legacy)),
+    ).toMatch(/decision context/i);
+
+    const missingConsequence = {
+      ...legacy,
+      decisions: [
+        {
+          ...legacy.decisions[0],
+          context:
+            "The draft is approved and review is complete; publication planning is blocked until a target date is chosen.",
+        },
+      ],
+    };
+    expect(
+      workerReportSubmissionProblem(WORKER_REPORT_JSON_SCHEMA, JSON.stringify(missingConsequence)),
+    ).toMatch(/consequence/i);
+
+    // Prose-quality rules apply at submission only. Never invalidate the other
+    // work or dependencies in a wire-compatible historical report.
+    const baseDecision = sample.decisions[0];
+    for (const bad of [
+      { summary: "How long should sessions last?" },
+      { summary: "How long should sessions last? 7 days / 30 days" },
+      { decisions: [{ ...baseDecision, subject: "How long should sessions last?" }] },
+      { decisions: [{ ...baseDecision, context: "How long should sessions last?" }] },
+      {
+        decisions: [
+          {
+            ...baseDecision,
+            options: [
+              { ...baseDecision.options[0], consequence: "7 days." },
+              baseDecision.options[1],
+            ],
+          },
+        ],
+      },
+      {
+        decisions: [
+          {
+            ...baseDecision,
+            recommendation: { optionKey: "week", rationale: "7 days" },
+          },
+        ],
+      },
+      {
+        decisions: [
+          {
+            ...baseDecision,
+            recommendation: {
+              optionKey: "week",
+              rationale: baseDecision.options[0].consequence,
+            },
+          },
+        ],
+      },
+    ]) {
+      const historical = { ...sample, ...bad };
+      expect(validateWorkerReport(historical)).toEqual({ ok: true, report: historical });
+      expect(
+        workerReportSubmissionProblem(WORKER_REPORT_JSON_SCHEMA, JSON.stringify(historical)),
+      ).toMatch(/summary|subject|context|consequence|rationale/i);
+    }
+
+    // Multiple decisions require distinct per-decision context rather than copying the shared summary.
+    const multiSharedContext = {
+      ...sample,
+      decisions: [
+        { ...baseDecision, key: "d1", context: sample.summary },
+        { ...baseDecision, key: "d2", question: "Which region?", context: sample.summary },
+      ],
+      nextSteps: [],
+    };
+    expect(
+      workerReportSubmissionProblem(WORKER_REPORT_JSON_SCHEMA, JSON.stringify(multiSharedContext)),
+    ).toMatch(/distinct context/i);
+  });
+
+  it("requires a reader-visible distinction between repeated sibling decisions", () => {
+    const [first] = sample.decisions;
+    const second = { ...first, key: "other", question: "HOW LONG SHOULD SESSIONS LAST ?" };
+    const submit = (changes: Record<string, unknown>) =>
+      workerReportSubmissionProblem(
+        WORKER_REPORT_JSON_SCHEMA,
+        JSON.stringify({ ...sample, decisions: [first, { ...second, ...changes }] }),
+      );
+    expect(submit({})).toMatch(/distinct subject/i);
+    expect(submit({ context: first.context.toUpperCase() })).toMatch(/distinct subject/i);
+    expect(submit({ subject: "Mobile app session" })).toBeNull();
+    expect(
+      submit({ context: "The mobile client needs a separate lifetime before release." }),
+    ).toBeNull();
+    expect(submit({ evidenceKeys: ["e1"] })).toBeNull();
+  });
+
+  it("supports localized French decisions with English source material and explicit uncertainty", () => {
+    const frenchWithMissingSource = {
+      version: 1,
+      outcome: "partial",
+      summary:
+        "Le brouillon du guide est approuvé (« Release checklist: passed »), mais le calendrier de sortie est introuvable dans cet espace.",
+      changes: [],
+      verification: [],
+      evidence: [
+        {
+          key: "review",
+          description: "Release checklist: passed; draft approved by owner.",
+        },
+      ],
+      decisions: [
+        {
+          key: "publish_date",
+          subject: "Publication du guide",
+          question: "Quand l'équipe doit-elle publier le guide ?",
+          context:
+            "La source du calendrier n'est pas disponible dans cet espace, donc la date de sortie exacte reste inconnue. L'équipe attend votre choix pour planifier la publication ; aucune préférence enregistrée ne tranche.",
+          options: [
+            {
+              key: "mon",
+              label: "Lundi 4 janvier 2027",
+              consequence:
+                "Planifier le guide pour la prochaine version sans le publier tout de suite.",
+            },
+            {
+              key: "thu",
+              label: "Jeudi 7 janvier 2027",
+              consequence: "Laisser le temps d'ajouter un exemple avant de figer le plan.",
+            },
+          ],
+          allowCustom: true,
+          recommendation: {
+            optionKey: "mon",
+            rationale:
+              "Aligne la documentation sur la date visée si aucun exemple supplémentaire n'est requis.",
+          },
+          evidenceKeys: ["review"],
+        },
+      ],
+      blockers: [],
+      nextSteps: [],
+    };
+    expect(
+      workerReportSubmissionProblem(
+        WORKER_REPORT_JSON_SCHEMA,
+        JSON.stringify(frenchWithMissingSource),
+      ),
+    ).toBeNull();
+
+    // Whole-token repetition checks never falsely reject short labels appearing inside longer words.
+    expect(isRepeatedDecisionText("Cannot publish without approval", ["No", "Yes"])).toBe(false);
+    expect(isRepeatedDecisionText("No / Yes", ["No", "Yes"])).toBe(true);
+    expect(
+      isRepeatedDecisionText("Which day ? Monday / Thursday", ["Which day?", "Monday", "Thursday"]),
+    ).toBe(true);
+    expect(isRepeatedDecisionText("Quand publier le guide ?", ["Quand publier le guide?"])).toBe(
+      true,
+    );
   });
 });

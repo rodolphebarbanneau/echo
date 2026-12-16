@@ -6,6 +6,7 @@ import {
   type ScopedThreadRef,
 } from "@echo/contracts";
 import { managedThreadKey, type EchoClientState } from "@echo/client/sync";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
 import {
   AuthOrchestrationReadScope,
@@ -147,15 +148,23 @@ function WorkerBrowser({
   const canOperate = useEnvironmentScope(worker.environmentId, AuthPreviewOperateScope);
   const available = useEnvironmentSupportsServerBrowser(worker.environmentId);
   const machine = useEnvironment(worker.environmentId);
-  if (machine && machine.connection.phase !== "connected") {
-    return (
-      <p role="status" className="my-2 text-sm text-muted-foreground">
-        Waiting for the helper’s machine to reconnect before checking its tabs.
-      </p>
-    );
-  }
+  const navigate = useNavigate();
   return (
-    <BrowserAccess allowed={canRead && canOperate} available={available}>
+    <BrowserAccess
+      allowed={canRead && canOperate}
+      available={available}
+      offline={!!machine && machine.connection.phase !== "connected"}
+      {...(!embedded && canRead
+        ? {
+            openHelper: () =>
+              void navigate({
+                to: "/$environmentId/$threadId",
+                state: threadRouteState(worker.spaceId),
+                params: scopeThreadRef(worker.environmentId, worker.threadId),
+              }),
+          }
+        : {})}
+    >
       <SharedBrowser worker={worker} embedded={embedded} />
     </BrowserAccess>
   );
@@ -164,17 +173,30 @@ function WorkerBrowser({
 export function BrowserAccess({
   allowed,
   available,
+  offline = false,
+  openHelper,
   children,
 }: {
   allowed: boolean;
   available: boolean;
+  offline?: boolean;
+  openHelper?: () => void;
   children: ReactNode;
 }) {
-  if (!allowed || !available)
+  if (offline || !allowed || !available)
     return (
-      <p className="my-2 text-sm text-muted-foreground">
-        Open this Action on a device with browser access to the helper’s machine.
-      </p>
+      <div className="my-2 flex flex-wrap items-center gap-2">
+        <p role="status" className="text-sm text-muted-foreground">
+          {offline
+            ? "Waiting for the helper’s machine to reconnect before checking its tabs."
+            : "Open this Action on a device with browser access to the helper’s machine."}
+        </p>
+        {openHelper && (
+          <Button size="sm" variant="ghost" onClick={openHelper}>
+            Open helper thread
+          </Button>
+        )}
+      </div>
     );
   return children;
 }
@@ -215,7 +237,9 @@ function SharedBrowser({ worker, embedded }: { worker: ManagedThread; embedded: 
   const shell = useQuietThreadShell(ref);
   const status = shell && resolveThreadListStatus(shell);
   const turnEnded =
-    !!shell?.latestRun?.completedAt && status !== "working" && status !== "preparing";
+    !!shell?.latestRun?.completedAt &&
+    (status === "ready" || status === "failed" || status === "limited") &&
+    !backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? []);
   usePreviewSession(ref);
   const state = useThreadPreviewState(ref);
   // Subscribe to the same list as the native session sync. A failed list otherwise
@@ -268,14 +292,25 @@ type TabLookup = "loading" | "ready" | "failed";
 // Show the same short ID the helper can quote. The suffix identifies the
 // server process and is identical across all its tabs.
 function tabLabel(tabId: string, position: number) {
-  return /^(tab_[a-z0-9]+)(?:_|$)/.exec(tabId)?.[1] ?? `tab ${position + 1}`;
+  return /^(tab_[a-z0-9]{1,24})(?:_|$)/iu.exec(tabId)?.[1] ?? `tab ${position + 1}`;
 }
 
-function tabGuidance(lookup: TabLookup, hasTabs: boolean, turnEnded: boolean, embedded: boolean) {
+function tabGuidance(lookup: TabLookup, tabCount: number, turnEnded: boolean, embedded: boolean) {
   if (lookup === "failed")
-    return "Couldn’t check the helper’s tabs. Retry when the machine is connected.";
+    return embedded
+      ? "Couldn’t check the helper’s shared-view status. Retry when the machine is connected."
+      : "Couldn’t check the helper’s shared-view status. Open the helper thread for its last update, or retry when the machine is connected.";
   if (lookup === "loading") return "Checking for the helper’s shared tab…";
-  if (hasTabs) {
+  if (tabCount > 1) {
+    return turnEnded
+      ? embedded
+        ? "Several shared tabs are open. The last helper turn ended. Choose the helper’s exact tab by its short ID, then choose Open in helper thread to continue."
+        : "Several shared tabs are open. The last helper turn ended. Choose the helper’s exact tab by its short ID, then choose Open in helper thread to continue, or open the helper thread to check its reply."
+      : embedded
+        ? "Several shared tabs are open. Choose the helper’s exact tab by its short ID and keep it visible."
+        : "Several shared tabs are open. Choose the helper’s exact tab by its short ID and keep it visible, or open the helper thread to check which tab it is using.";
+  }
+  if (tabCount === 1) {
     return turnEnded
       ? "The last helper turn ended. Open the shared browser, then choose Open in helper thread to continue."
       : "Keep the shared browser visible. You don’t need to take control to connect.";
@@ -404,7 +439,7 @@ export function SharedBrowserView({
       <p role="status" className="basis-full text-xs text-muted-foreground">
         {tabGuidance(
           lookup === "ready" && !state.listLoaded ? "loading" : lookup,
-          tabs.length > 0,
+          tabs.length,
           turnEnded,
           embedded,
         )}

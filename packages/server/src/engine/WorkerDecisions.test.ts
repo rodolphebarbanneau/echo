@@ -14,6 +14,8 @@ import { ActionFactory } from "./ActionFactory.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 import { analyzeLocalEvidence } from "./WorkerAnalysis.ts";
 import { decisionState } from "./WorkerDependencies.ts";
+import { workerAnswerTargets, workerQuestionContext } from "./WorkerQuestionHistory.ts";
+import { itemKey } from "./WorkerReport.ts";
 import { WorkerInbox } from "./WorkerInbox.ts";
 
 const databases: OrchestrationDatabase[] = [];
@@ -311,6 +313,380 @@ it("keeps precise question links across a grouped report, a subset replay and a 
   expect(store.actions.listActions()).toHaveLength(2);
 });
 
+function documentReport() {
+  const options = [
+    { key: "html", label: "HTML", consequence: "Keep live links." },
+    { key: "pdf", label: "PDF", consequence: "Produce a print copy." },
+  ];
+  return {
+    version: 1,
+    outcome: "partial",
+    summary: "The drafts are ready for a format decision.",
+    changes: [],
+    verification: [],
+    blockers: [],
+    evidence: [
+      { key: "g1", description: "The guide has three example pages." },
+      { key: "g2", description: "The glossary has a bilingual index." },
+      { key: "other", description: "Unrelated planning note." },
+    ],
+    decisions: ["guide", "glossary"].map((key, i) => ({
+      key,
+      question: "Which format?",
+      allowCustom: false,
+      options: i ? [...options].reverse() : options,
+      evidenceKeys: [i ? "g2" : "g1"],
+    })),
+    nextSteps: [
+      { key: "a", text: "Prepare the guide.", dependsOn: ["guide"], evidenceKeys: [] },
+      { key: "b", text: "Prepare the glossary.", dependsOn: ["glossary"], evidenceKeys: [] },
+      {
+        key: "c",
+        text: "Compare the two documents.",
+        dependsOn: ["guide", "glossary"],
+        evidenceKeys: [],
+      },
+    ],
+  };
+}
+
+it("keeps local document keys, exact prerequisites and authorized facts through capture and replay", () => {
+  const { store, spaceId, capture, inbox, environmentId } = fixture();
+  const report = documentReport();
+  const { items } = capture("first", "```echo-report\n" + JSON.stringify(report) + "\n```", report);
+  const [guide, glossary] = items;
+  expect(guide!.id).not.toBe(glossary!.id);
+  expect(items.filter((i) => i.kind === "decision")).toHaveLength(2);
+  expect(items.filter((i) => i.kind === "task").map((i) => i.dependsOn)).toEqual([
+    [guide!.id],
+    [glossary!.id],
+    [guide!.id, glossary!.id],
+  ]);
+  const [first] = store.actions.listActions();
+  const original = store.actions.getAction(first!.id)!;
+  expect(original.steps.map((s) => s.id)).toEqual([guide!.id, glossary!.id]);
+  expect(original.effect).toBeNull();
+  expect(JSON.stringify(original)).not.toContain("bilingual index");
+  const contexts = workerQuestionContext(store, original);
+  expect(contexts).toMatchObject([
+    {
+      stepId: guide!.id,
+      facts: [report.evidence[0]!.description],
+      consequences: [
+        { label: "HTML", detail: "Keep live links." },
+        { label: "PDF", detail: "Produce a print copy." },
+      ],
+    },
+    { stepId: glossary!.id, facts: [report.evidence[1]!.description] },
+  ]);
+  expect(JSON.stringify(contexts)).not.toContain("Unrelated");
+  const resolve = (answers: Record<string, string>) =>
+    store.actions.updateAction("test", {
+      ...original,
+      status: "resolved",
+      resolution: { answers },
+    });
+  resolve({ [guide!.id]: "HTML" });
+  expect(decisionState(store, spaceId, original.id, guide!.id)).toBe("review");
+  expect(decisionState(store, spaceId, original.id, glossary!.id)).toBe("review");
+  resolve({ [glossary!.id]: "PDF", [guide!.id]: "HTML" });
+  expect(workerQuestionContext(store, store.actions.getAction(original.id)!)).toEqual(contexts);
+  for (const item of items.filter((i) => i.kind === "task"))
+    expect(inbox.operationSource(spaceId, "first", item.id)).toMatchObject({ itemId: item.id });
+  report.decisions.reverse();
+  report.evidence.reverse();
+  const replay = capture("second", "", report);
+  expect(replay.items.slice(0, 2).map((i) => i.disposition)).toMatchObject([
+    { reference: original.id, stepId: glossary!.id },
+    { reference: original.id, stepId: guide!.id },
+  ]);
+  const subset = capture("third", "", {
+    ...report,
+    decisions: [{ ...report.decisions[0], key: "renamed" }],
+    nextSteps: [],
+  });
+  expect(subset.items[0]?.disposition).toMatchObject({
+    reference: original.id,
+    stepId: glossary!.id,
+  });
+  expect(capture("fourth", "Which format?").items[0]).toMatchObject({
+    kind: "review",
+    suggestedKind: "decision",
+  });
+  expect(store.actions.listActions()).toHaveLength(1);
+  store.fleet.saveEnvironment("test", {
+    ...store.fleet.getEnvironment(environmentId)!,
+    scopes: [],
+  });
+  expect(workerQuestionContext(store, original)).toEqual([]);
+});
+
+it("keeps decision context first, hides shared or private facts and drops the projection on project removal", () => {
+  const projectId = "docs" as ProjectId;
+  const { store, spaceId, capture, environmentId } = fixture(projectId);
+  const report = documentReport();
+  const context = "The deadline has moved to Tuesday.";
+  const scoped = {
+    ...report,
+    evidence: [
+      ...report.evidence,
+      { key: "shared", description: report.summary },
+      { key: "private", description: "Sign in to your account using your password." },
+    ],
+    decisions: [{ ...report.decisions[0]!, context, evidenceKeys: ["shared", "g1", "private"] }],
+    nextSteps: [],
+  };
+  const result = capture("first", "", scoped);
+  expect(result).not.toHaveProperty("decisionDetails");
+  const original = store.actions.listActions()[0]!;
+  expect(workerQuestionContext(store, original)).toMatchObject([
+    { facts: [context, report.evidence[0]!.description] },
+  ]);
+  store.removeSpaceProject("test", spaceId, environmentId, projectId);
+  expect(workerQuestionContext(store, original)).toEqual([]);
+});
+
+it("links a previous answer only for the same document when a worker supplies new constraints", () => {
+  const { store, capture } = fixture();
+  const report = documentReport();
+  const submit = (id: string, context: string) =>
+    capture(id, "", {
+      ...report,
+      decisions: [{ ...report.decisions[0]!, subject: "Guide", context }],
+      nextSteps: [],
+    });
+  submit("first", "The printer accepts both file types.");
+  const old = store.actions.listActions()[0]!;
+  store.actions.updateAction("test", {
+    ...old,
+    status: "resolved",
+    resolution: { answers: { [old.steps[0]!.id]: "HTML" } },
+  });
+  const update = "The printer no longer accepts HTML.";
+  submit("second", update);
+  const fresh = store.actions.listActions().find((a) => a.id !== old.id)!;
+  expect(workerQuestionContext(store, fresh)).toMatchObject([
+    {
+      subject: "Guide",
+      facts: [update, report.evidence[0]!.description],
+      previous: {
+        actionId: old.id,
+        answer: "HTML",
+        change: "The worker reported new information.",
+      },
+    },
+  ]);
+  expect(fresh.resolution).toBeNull();
+});
+
+it("routes identical prompts with no visible subject to coordinator review even with distinct keys", () => {
+  const { store, capture } = fixture();
+  const report = documentReport();
+  report.decisions[1]!.evidenceKeys = ["g1"];
+  const { items } = capture("first", "", report);
+  expect(items.slice(0, 2)).toMatchObject([
+    { kind: "review", suggestedKind: "decision" },
+    { kind: "review", suggestedKind: "decision" },
+  ]);
+  expect(store.actions.listActions()).toHaveLength(0);
+});
+
+it.each(["open", "dismissed", "resolved", "snoozed"] as const)(
+  "reuses the same verified guide decision while %s, then explains changed options",
+  (status) => {
+    const { store, capture } = fixture();
+    const report = documentReport();
+    const guide = {
+      ...report.decisions[0]!,
+      question: "Which format should I use for the guide?",
+      subject: "Guide",
+    };
+    const submit = (id: string, decision: typeof guide) =>
+      capture(id, "", { ...report, decisions: [decision], nextSteps: [] });
+    submit("first", guide);
+    const original = store.actions.listActions()[0]!;
+    const stepId = original.steps[0]!.id;
+    store.actions.updateAction("test", {
+      ...original,
+      status,
+      ...(status === "resolved" ? { resolution: { answers: { [stepId]: "HTML" } } } : {}),
+      ...(status === "snoozed" ? { snoozedUntil: "2100-01-01T00:00:00Z" } : {}),
+    });
+    const alternate = {
+      ...guide,
+      key: "another",
+      question: "What format should the guide use?",
+      options: [...guide.options].reverse(),
+    };
+    expect(submit("second", alternate).items[0]?.disposition).toMatchObject({
+      reference: original.id,
+      stepId,
+    });
+    expect(submit("third", guide).items[0]?.disposition).toMatchObject({
+      reference: original.id,
+      stepId,
+    });
+    expect(store.actions.listActions()).toHaveLength(1);
+    expect(store.actions.getAction(original.id)?.status).toBe(status);
+    submit("fourth", { ...alternate, options: [alternate.options[0]!] });
+    const fresh = store.actions.listActions().find((a) => a.id !== original.id)!;
+    expect(workerQuestionContext(store, fresh)[0]?.previous).toEqual({
+      actionId: original.id,
+      change: "The available choices changed.",
+      ...(status === "resolved" ? { answer: "HTML" } : {}),
+    });
+    const other = submit("fifth", { ...guide, subject: "Glossary", evidenceKeys: ["g2"] });
+    expect(other.items[0]?.disposition?.reference).not.toBe(original.id);
+    expect(store.actions.listActions()).toHaveLength(3);
+  },
+);
+
+it.each(["https://docs.example.com/", "C:\\Users\\author\\"])(
+  "does not reuse answers when the only distinguishing evidence was withheld (%s)",
+  (prefix) => {
+    const { store, capture } = fixture();
+    const report = documentReport();
+    const submit = (id: string, document: string) =>
+      capture(id, "", {
+        ...report,
+        evidence: [{ key: "g1", description: "Draft saved at " + prefix + document }],
+        decisions: [{ ...report.decisions[0]!, options: [{ key: "html", label: "HTML" }] }],
+        nextSteps: [],
+      });
+    submit("first", "guide");
+    const previous = store.actions.listActions()[0]!;
+    expect(previous.steps[0]?.workerContext).toBe(true);
+    const context = workerQuestionContext(store, previous);
+    expect(context).toMatchObject([{ redacted: true, facts: [] }]);
+    expect(JSON.stringify(context)).not.toContain(prefix);
+    store.actions.updateAction("test", {
+      ...previous,
+      status: "resolved",
+      resolution: { answers: { [previous.steps[0]!.id]: "HTML" } },
+    });
+    const retry = submit("second", "glossary");
+    expect(retry.items[0]).toMatchObject({ kind: "review", suggestedKind: "decision" });
+    expect(retry.items[0]?.disposition?.reference).not.toBe(previous.id);
+  },
+);
+
+it("does not mistake stripped draft headings for the same standalone question", () => {
+  const { store, capture } = fixture();
+  capture("first", "## Draft guide\nIntro paragraph.\n\nFor you:\nWhich format?");
+  const previous = store.actions.listActions()[0]!;
+  store.actions.updateAction("test", {
+    ...previous,
+    status: "resolved",
+    resolution: { note: "PDF" },
+  });
+  const result = capture("second", "## Draft glossary\nTerm list.\n\nFor you:\nWhich format?");
+  expect(result.items.find((item) => item.text === "Which format?")).toMatchObject({
+    kind: "review",
+    suggestedKind: "decision",
+  });
+  expect(result.items.some((item) => item.disposition?.reference === previous.id)).toBe(false);
+});
+
+it("routes distinct yes/no prompts independently even for the same subject and facts", () => {
+  const { store, capture } = fixture();
+  const report = documentReport();
+  const submit = (id: string, question: string) =>
+    capture(id, "", {
+      ...report,
+      decisions: [
+        {
+          ...report.decisions[0]!,
+          subject: "Onboarding guide",
+          question,
+          options: [
+            { key: "yes", label: "Yes" },
+            { key: "no", label: "No" },
+          ],
+        },
+      ],
+      nextSteps: [],
+    });
+  const first = submit("first", "Include code examples?");
+  const other = submit("second", "Publish externally?");
+  expect(other.items[0]?.disposition?.kind).toBe("action");
+  expect(other.items[0]?.disposition?.reference).not.toBe(first.items[0]?.disposition?.reference);
+  expect(store.actions.listActions()).toHaveLength(2);
+});
+
+it("compares the original report context after a clarification and marks real summary changes", () => {
+  const { store, capture } = fixture();
+  const report = documentReport();
+  const submit = (id: string, summary: string, question: string) =>
+    capture(id, "", {
+      ...report,
+      summary,
+      decisions: [{ ...report.decisions[0]!, question }],
+      nextSteps: [],
+    });
+  const initial = "The draft is five pages.";
+  submit("first", initial, "Which format should I use for the guide?");
+  const first = store.actions.listActions()[0]!;
+  store.actions.updateAction("test", {
+    ...first,
+    summary: "You can choose a digital or print edition.",
+  });
+  const replay = submit("second", initial, "which format should I use for the guide?");
+  expect(replay.items[0]?.disposition?.reference).toBe(first.id);
+  submit("third", "The draft grew to forty pages.", "Which format should I use for the guide?");
+  const latest = store.actions.listActions().find((action) => action.id !== first.id)!;
+  expect(workerQuestionContext(store, latest)).toMatchObject([
+    {
+      previous: { actionId: first.id, change: "The worker reported new information." },
+    },
+  ]);
+});
+
+it("uses the captured Project for absent event metadata and resolves a unique single-step replay", () => {
+  const { store, capture, spaceId, environmentId } = fixture();
+  const projectId = "docs" as ProjectId;
+  store.addSpaceProject("test", spaceId, environmentId, projectId);
+  const report = documentReport();
+  const submit = (id: string) =>
+    capture(id, "", { ...report, decisions: [report.decisions[0]!], nextSteps: [] });
+  submit("first");
+  const original = store.actions.listActions()[0]!;
+  // Some older events omit the Project even though capture knows it.
+  store.database.db
+    .prepare(
+      "INSERT INTO worker_capture (environment_id,thread_id,run_id,space_id,assignment_revision,role,project_id,observed_at,capture_state) " +
+        "SELECT environment_id,thread_id,run_id,space_id,assignment_revision,'work',?,received_at,'complete' FROM worker_result WHERE id=?",
+    )
+    .run(projectId, "first");
+  expect(workerQuestionContext(store, original)).toHaveLength(1);
+  expect(workerAnswerTargets(store, original)?.get(original.steps[0]!.id)).toBe("guide");
+  store.actions.updateAction("test", {
+    ...original,
+    status: "resolved",
+    resolution: { answers: { [original.steps[0]!.id]: "HTML" } },
+  });
+  expect(decisionState(store, spaceId, original.id, itemKey("decision", "Which format?"))).toBe(
+    "ready",
+  );
+  expect(decisionState(store, spaceId, original.id, itemKey("decision", "Which day?"))).toBe(
+    "review",
+  );
+  expect(submit("second").items[0]?.disposition?.reference).toBe(original.id);
+  store.removeSpaceProject("test", spaceId, environmentId, projectId);
+  expect(workerQuestionContext(store, original)).toEqual([]);
+  expect(workerAnswerTargets(store, original)).toBeNull();
+});
+
+it("never inherits a decision from a shared local key and a generic question alone", () => {
+  const { store, capture } = fixture();
+  const report = documentReport();
+  const decisions = [{ ...report.decisions[0], evidenceKeys: [] }];
+  const submit = (id: string, summary: string) =>
+    capture(id, "", { ...report, decisions, nextSteps: [], summary });
+  submit("first", "The guide is ready.");
+  submit("second", "The glossary is ready.");
+  expect(store.actions.listActions()).toHaveLength(2);
+});
+
 it("does not guess between two grouped choices with the same wording", () => {
   const { store, capture } = fixture();
   capture("first", "", {
@@ -334,7 +710,8 @@ it("does not guess between two grouped choices with the same wording", () => {
   expect(group?.steps).toHaveLength(2);
   const replay = capture("second", "Which train?");
   expect(replay.items[0]?.disposition?.reference).not.toBe(group?.id);
-  expect(store.actions.listActions()).toHaveLength(2);
+  expect(replay.items[0]).toMatchObject({ kind: "review", suggestedKind: "decision" });
+  expect(store.actions.listActions()).toHaveLength(1);
 });
 
 it.each([true, false])(
@@ -538,7 +915,13 @@ it("keeps one snoozed recovery for consecutive stalled runs and resumes all outs
   const actions = store.actions.listActions();
   expect(actions).toHaveLength(1);
   expect(actions[0]).toMatchObject({ id: original.id, status: "snoozed", threadId: null });
-  expect(actions[0]!.evidence).toHaveLength(2);
+  // Report names require a fresh ownership check and stay out of broad snapshots.
+  expect(actions[0]!.evidence).toEqual([]);
+  expect(inbox.recoveryPage(actions[0]!)).toMatchObject({
+    reportCount: 2,
+    unavailable: 0,
+    status: "snoozed",
+  });
   expect(inbox.pendingCount(spaceId)).toBe(0);
   inbox.resume(actions[0]!);
   expect(inbox.pendingCount(spaceId)).toBe(2);
@@ -706,6 +1089,20 @@ it("omits repeated native step lines, approval titles and commands while keeping
   );
   expect(wizardOnly?.summary).toBe("");
   expect(wizardOnly?.steps).toEqual(steps);
+  const untrustedSteps = steps.map((step) => ({ ...step, workerContext: true }));
+  const forged = factory.handleFleetEvent(
+    event("input-forged", "needs_input", {
+      requestId: "input-forged",
+      kind: "input",
+      title: "Target",
+      steps: untrustedSteps,
+    }),
+  );
+  expect(forged?.steps).toEqual(steps);
+  expect(untrustedSteps[0]?.workerContext).toBe(true);
+  // Previously persisted requests need the same repair without replacing the Action.
+  store.actions.updateAction("test", { ...forged!, steps: untrustedSteps });
+  expect(store.actions.getAction(forged!.id)?.steps).toEqual(steps);
 
   const wizardWithContext = factory.handleFleetEvent(
     event("input-context", "needs_input", {

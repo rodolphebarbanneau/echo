@@ -1,5 +1,13 @@
 import * as NodeAsyncHooks from "node:async_hooks";
-import { isSupervisedBrowserThread, SHARED_BROWSER_GUIDANCE } from "@echo/server";
+import {
+  isSupervisedBrowserThread,
+  nowIso,
+  SHARED_BROWSER_GUIDANCE,
+  shortAssistanceTabLabel,
+  unavailableAssistanceStatus,
+  type AssistanceBrowserStatus,
+  type AssistanceViewState,
+} from "@echo/server";
 import {
   OrchestratorMcpFailure,
   type PreviewAutomationOpenInput,
@@ -41,6 +49,7 @@ const streams = new WeakMap<object, { viewer: Viewer; tab: Tab; sequence: number
 const displays = new WeakMap<Viewer, Display>();
 const waitingForFrame = new WeakMap<Tab, Set<() => void>>();
 const FRAME_ACK_TIMEOUT_MS = 10_000;
+let liveTabs: ReadonlyMap<string, Tab> | null = null;
 
 // An idle page may never repaint. Only an outstanding image can time out.
 function activeDisplay(viewer: Viewer) {
@@ -129,6 +138,7 @@ type Tab = {
   readonly threadId: string;
   readonly tabId: string;
   readonly closing: boolean;
+  readonly reveal?: boolean;
   readonly dialog?: unknown;
   readonly viewers: ReadonlySet<Viewer>;
   readonly control: {
@@ -174,7 +184,7 @@ function status(
   const unavailable = requested
     ? "The requested tab is no longer available to this helper. Do not substitute another tab or request a handoff. Check the helper thread for its last update."
     : owned.length > 1
-      ? "Several tabs are open. Check the exact helper tab by its ID before asking the user to reconnect."
+      ? "Several tabs are open. Check the exact helper tab by its ID with preview_status before reporting a display blocker. Do not ask the user to diagnose controls."
       : "This helper has no shared tab. A control handoff cannot connect a missing tab.";
   return {
     available: true,
@@ -210,9 +220,104 @@ export function checkSupervisedInput() {
   inputCheck.getStore()?.();
 }
 
+/**
+ * Inspects live supervised viewer state for one exact helper thread without reading
+ * page URLs, titles, dialog text, downloads, credentials, or other threads' tabs.
+ */
+export function inspectSupervisedBrowser(
+  tabs: ReadonlyMap<string, Tab>,
+  threadId: string,
+  checkedAt: string = nowIso(),
+): AssistanceBrowserStatus {
+  if (!supervised(threadId)) {
+    return unavailableAssistanceStatus(
+      "This thread is not a supervised browser helper.",
+      [],
+      checkedAt,
+    );
+  }
+  const matching = [...tabs.values()].filter(
+    (tab) =>
+      !tab.closing &&
+      tab.reveal !== false &&
+      tab.threadId === threadId &&
+      tab.control.agentId !== null,
+  );
+  if (matching.length === 0) {
+    return {
+      state: "missing",
+      visible: false,
+      tabLabels: [],
+      controlOwner: null,
+      checkedAt,
+    };
+  }
+  const tabLabels = matching
+    .slice(0, 16)
+    .map((tab, position) => shortAssistanceTabLabel(tab.tabId, position));
+  if (matching.length > 1) {
+    return {
+      state: "ambiguous",
+      visible: matching.some((tab) => [...tab.viewers].some(activeDisplay)),
+      tabLabels,
+      controlOwner: null,
+      checkedAt,
+    };
+  }
+  const tab = matching[0]!;
+  const viewers = [...tab.viewers];
+  const visible = viewers.some(activeDisplay);
+  const controlOwner = tab.control.controller === null ? ("agent" as const) : ("human" as const);
+  let state: AssistanceViewState;
+  if (visible) {
+    state = controlOwner === "human" ? "human_control" : tab.dialog ? "dialog" : "active";
+  } else if (viewers.some((viewer) => viewer.canOperate && !viewer.paused)) {
+    state = "stalled";
+  } else if (viewers.some((viewer) => viewer.canOperate)) {
+    state = "paused";
+  } else if (viewers.length > 0) {
+    state = "read_only";
+  } else {
+    state = "disconnected";
+  }
+  return {
+    state,
+    visible,
+    tabLabels,
+    controlOwner,
+    checkedAt,
+  };
+}
+
+export function readLiveSupervisedBrowserStatus(
+  threadId: string,
+  checkedAt: string = nowIso(),
+): AssistanceBrowserStatus {
+  if (!supervised(threadId)) {
+    return unavailableAssistanceStatus(
+      "This thread is not a supervised browser helper.",
+      [],
+      checkedAt,
+    );
+  }
+  if (!liveTabs) {
+    return unavailableAssistanceStatus(
+      "Echo couldn’t check this helper’s live shared-view status because the server browser has not initialized.",
+      [],
+      checkedAt,
+    );
+  }
+  return inspectSupervisedBrowser(liveTabs, threadId, checkedAt);
+}
+
+export function releaseSupervisedTabs(tabs: ReadonlyMap<string, Tab>) {
+  if (liveTabs === tabs) liveTabs = null;
+}
+
 /** Bind a call to one agent, one tab and a continuous viewer. A queued call
  * cannot inherit a replacement viewer or cross a human handoff. */
 export function withSupervision(tabs: ReadonlyMap<string, Tab>, execute: Execute): Execute {
+  liveTabs = tabs;
   return async (request, deadline) => {
     const { threadId, agentSessionId, operation, tabId } = request;
     if (!supervised(threadId)) return execute(request, deadline);

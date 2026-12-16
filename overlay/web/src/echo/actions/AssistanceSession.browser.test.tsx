@@ -287,6 +287,14 @@ it("never guesses between eligible tabs, and keeps credentials and search parame
     .element(screen.getByRole("button", { name: "Open shared browser" }))
     .not.toBeInTheDocument();
   await expect
+    .element(
+      screen.getByText(
+        /Several shared tabs are open\. Choose the helper’s exact tab by its short ID/,
+      ),
+    )
+    .toBeVisible();
+  expect(screen.getByRole("status").element().textContent).not.toContain("Open the shared browser");
+  await expect
     .element(screen.getByRole("button", { name: "Open tab 1 · Blank tab" }))
     .toBeVisible();
   await screen.getByRole("button", { name: "Open tab 2 · Another" }).click();
@@ -314,6 +322,14 @@ it.each([false, true])(
     await expect
       .element(screen.getByRole("button", { name: "Open shared browser" }))
       .not.toBeInTheDocument();
+    await expect
+      .element(screen.getByText(/Couldn’t check the helper’s shared-view status/))
+      .toBeVisible();
+    if (!embedded) {
+      await expect
+        .element(screen.getByRole("button", { name: "Open helper thread" }))
+        .toBeVisible();
+    }
     await screen.getByRole("button", { name: "Retry" }).click();
     await screen.rerender(<SharedBrowserView {...props} state={{ ...preview, sessions: {} }} />);
     await expect.element(screen.getByText(/No shared tab is available/)).toBeVisible();
@@ -400,6 +416,27 @@ it.each(["denied permission", "missing viewer"])(
     );
     await expect.element(screen.getByText(/device with browser access/)).toBeVisible();
     await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
+  },
+);
+
+it.each([true, false])(
+  "keeps the existing helper reachable without a viewer (offline %s)",
+  async (offline) => {
+    let opened = 0;
+    await using screen = await render(
+      <BrowserAccess allowed={false} available offline={offline} openHelper={() => opened++}>
+        <UnexpectedSession />
+      </BrowserAccess>,
+    );
+    await expect
+      .element(screen.getByRole("status"))
+      .toHaveTextContent(
+        offline
+          ? "Waiting for the helper’s machine to reconnect before checking its tabs."
+          : "Open this Action on a device with browser access to the helper’s machine.",
+      );
+    await screen.getByRole("button", { name: "Open helper thread" }).click();
+    expect(opened).toBe(1);
   },
 );
 

@@ -1,3 +1,4 @@
+import { normalizeProviderInputAction, withoutWorkerContext } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -190,10 +191,15 @@ export function mapLink(r: Record<string, unknown>): ThreadLink {
 
 export function mapAction(r: Record<string, unknown>): Action {
   const effect: Action["effect"] = r.effect_json ? JSON.parse(String(r.effect_json)) : null;
+  const steps: Action["steps"] = JSON.parse(String(r.steps_json));
+  // Older providers or authored forms could set this internal flag and
+  // permanently block their own submission on a non-existent report.
+  const reportQuestion =
+    r.source === "engine" && String(r.dedupe_key).startsWith("report-question:");
   // Earlier hosts retained the original approval choices when retiring an offer.
   const expiredAssistance =
     r.status === "expired" && effect?.kind === "launch_thread" && effect.supervisedAssistance;
-  return {
+  return normalizeProviderInputAction({
     id: r.id as ActionId,
     ...(typeof r.delivery_id === "string" ? { deliveryId: r.delivery_id } : {}),
     spaceId: (r.space_id as SpaceId | null) ?? null,
@@ -208,7 +214,7 @@ export function mapAction(r: Record<string, unknown>): Action {
     ask: String(r.ask),
     summary: String(r.summary),
     options: expiredAssistance ? [] : JSON.parse(String(r.options_json)),
-    steps: JSON.parse(String(r.steps_json)),
+    steps: reportQuestion ? steps : steps.map(withoutWorkerContext),
     recommendation: r.recommendation_json ? JSON.parse(String(r.recommendation_json)) : null,
     evidence: JSON.parse(String(r.evidence_json)),
     ...(r.proposal_json ? { proposal: JSON.parse(String(r.proposal_json)) } : {}),
@@ -223,7 +229,7 @@ export function mapAction(r: Record<string, unknown>): Action {
     askHistory: r.ask_history_json ? JSON.parse(String(r.ask_history_json)) : [],
     createdAt: r.created_at as IsoDateTime,
     resolvedAt: (r.resolved_at as IsoDateTime | null) ?? null,
-  };
+  });
 }
 
 export function mapEffect(r: Record<string, unknown>): EffectRecord {

@@ -11,6 +11,7 @@ import { ActionContinuation, DeliverySource } from "../actions/ActionContinuatio
 import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import {
   ECHO_RPC_METHODS,
+  isRecoveryChoice,
   workerThreadTitle,
   type Action,
   type ActionId,
@@ -39,7 +40,9 @@ import { useEcho } from "../EchoProvider";
 import {
   actionKindBadgeVariant,
   actionKindLabel,
+  actionTitleLookup,
   actionDetailSummary,
+  actionSavedToast,
   formatActionResolution,
   formatSnoozedUntilLabel,
   canSnoozeAction,
@@ -47,8 +50,9 @@ import {
   actionDecision,
   canReopenAction,
   keyboardDefault,
+  missingActionContextNote,
   resolveRecommendedOptionId,
-  optionDescription,
+  optionDetailLines,
   type SnoozePreset,
 } from "../actions/ActionView.logic";
 import { AskFirst, explainActionQuestion, useActionSideChat } from "../actions/AskFirst";
@@ -61,6 +65,7 @@ import { attachComposerOverlay } from "../components/composerOverlay";
 import { EvidenceBlocks } from "../actions/EvidenceBlocks";
 import { SnoozeMenu } from "../actions/SnoozeMenu";
 import { StepWizard } from "../actions/StepWizard";
+import { useWorkerQuestionFacts, WorkerQuestionFacts } from "../actions/WorkerQuestionFacts";
 import { useStepWizard } from "../actions/useStepWizard";
 import { shortAge } from "../components/EchoBrand";
 import {
@@ -167,6 +172,7 @@ function OrbitActionStageContent({
 }: OrbitActionStageProps) {
   const { state, mutate } = useEcho();
   const t3Threads = useT3ThreadShells();
+  const titleFor = actionTitleLookup(t3Threads);
   const drafts = useActionDrafts(action);
   const { canAsk, canSaveRule, canSavePermission, automation, replyHeld } =
     useActionPermissions(action);
@@ -281,20 +287,14 @@ function OrbitActionStageContent({
 
       if (approvedAssistance(saved)) return true;
       const reportNotice = reportStopNotice(saved, commit);
+      const savedToast = actionSavedToast(saved, titleFor(targetAction), reportNotice);
       if (!canReopenAction(saved)) {
-        toastManager.add(
-          reportNotice ??
-            (saved.deliveryId
-              ? { title: "Answer saved", description: "Echo is tracking delivery to the worker." }
-              : { title: "Decision recorded", description: targetAction.ask, type: "success" }),
-        );
+        toastManager.add(savedToast);
         queue.advance();
         return true;
       }
       const toastId = toastManager.add({
-        title: reportNotice?.title ?? "Action resolved",
-        description: reportNotice?.description ?? targetAction.ask,
-        type: "success",
+        ...savedToast,
         actionProps: {
           children: "Undo",
           onClick: () => {
@@ -305,7 +305,7 @@ function OrbitActionStageContent({
             })
               .then(() => {
                 queue.go(targetAction.id);
-                toastManager.add({ title: "Action reopened", description: targetAction.ask });
+                toastManager.add({ title: "Action reopened", description: titleFor(targetAction) });
               })
               .catch((undoErr) => {
                 toastManager.add({
@@ -333,6 +333,7 @@ function OrbitActionStageContent({
     }
   };
 
+  const workerFacts = useWorkerQuestionFacts(action);
   const wizard = useStepWizard(
     action,
     drafts,
@@ -340,6 +341,7 @@ function OrbitActionStageContent({
     async (target, answers) => {
       await resolveAction(target, { answers });
     },
+    !!workerFacts && workerFacts.status !== "ready",
   );
   const showComposer =
     isOpenAction && ((canAsk && asking) || (!decision && (!hasSteps || wizard.editor !== null)));
@@ -399,7 +401,7 @@ function OrbitActionStageContent({
                 queue.go(targetAction.id);
                 toastManager.add({
                   title: "Action back in inbox",
-                  description: targetAction.ask,
+                  description: titleFor(targetAction),
                 });
               })
               .catch((undoErr) => {
@@ -437,7 +439,7 @@ function OrbitActionStageContent({
       if (!queue.isCurrent()) return;
       toastManager.add({
         title: "Action back in inbox",
-        description: targetAction.ask,
+        description: titleFor(targetAction),
         type: "success",
       });
     } catch (err) {
@@ -453,7 +455,7 @@ function OrbitActionStageContent({
   };
 
   const dismissAction = async (targetAction: Action) => {
-    if (controlsDisabled) return;
+    if (controlsDisabled || isRecoveryChoice(targetAction)) return;
     if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
@@ -461,13 +463,13 @@ function OrbitActionStageContent({
       actionSession.sideChat.clearAttached();
       if (!queue.isCurrent()) return;
       if (!canReopenAction({ ...targetAction, status: "dismissed" })) {
-        toastManager.add({ title: "Action dismissed", description: targetAction.ask });
+        toastManager.add({ title: "Action dismissed", description: titleFor(targetAction) });
         queue.advance();
         return;
       }
       const toastId = toastManager.add({
         title: "Action dismissed",
-        description: targetAction.ask,
+        description: titleFor(targetAction),
         actionProps: {
           children: "Undo",
           onClick: () => {
@@ -478,7 +480,7 @@ function OrbitActionStageContent({
             })
               .then(() => {
                 queue.go(targetAction.id);
-                toastManager.add({ title: "Action reopened", description: targetAction.ask });
+                toastManager.add({ title: "Action reopened", description: titleFor(targetAction) });
               })
               .catch((undoErr) => {
                 toastManager.add({
@@ -702,6 +704,10 @@ function OrbitActionStageContent({
   const stacked = metrics.turn || metrics.W < 720;
   const resolved = formatActionResolution(action);
   const summary = actionDetailSummary(action);
+  const missingContext = missingActionContextNote(action, {
+    canOpenThread: Boolean(openThread),
+    canAsk,
+  });
 
   // Ask first suspends option shortcuts, but their explanations remain visible.
   const showStandaloneRationale =
@@ -949,7 +955,7 @@ function OrbitActionStageContent({
 
               {/* Bold Ask Title */}
               <h1 className="font-semibold text-balance wrap-anywhere text-foreground">
-                {action.ask}
+                {titleFor(action)}
               </h1>
 
               <ActionContinuation action={action} queue={queue} drafts={drafts} busy={busy} />
@@ -961,6 +967,13 @@ function OrbitActionStageContent({
                   style={{ fontSize: `clamp(0.95rem, ${(u * 1.8).toFixed(1)}px, 1.15rem)` }}
                 >
                   {summary}
+                </p>
+              ) : missingContext ? (
+                <p
+                  role="note"
+                  className="max-w-[62ch] text-sm leading-relaxed text-pretty text-muted-foreground/85"
+                >
+                  {missingContext}
                 </p>
               ) : null}
               <AssistanceSession action={action} />
@@ -994,7 +1007,7 @@ function OrbitActionStageContent({
               </Button>
             )}
             {/* Real Verified EvidenceBlocks */}
-            {action.evidence.length > 0 ? (
+            {!reports.showingRecovery && action.evidence.length > 0 ? (
               <div className="pt-1">
                 <EvidenceBlocks blocks={action.evidence} onOpenThread={openThread} />
               </div>
@@ -1037,7 +1050,7 @@ function OrbitActionStageContent({
                     action={action}
                     canSavePermission={canSavePermission}
                     automation={automation}
-                    disabled={controlsDisabled || asking}
+                    disabled={controlsDisabled || asking || reports.recoveryDisabled}
                     onChoose={(optionId) => reports.onChoose(action, optionId)}
                     onOpenThread={() => openThread?.()}
                   />
@@ -1052,6 +1065,7 @@ function OrbitActionStageContent({
                 >
                   <StepWizard
                     wizard={wizard}
+                    facts={workerFacts}
                     variant="orbit"
                     environmentId={action.environmentId}
                     threadId={action.threadId}
@@ -1120,12 +1134,17 @@ function OrbitActionStageContent({
                             </span>
                           ) : null}
 
-                          {optionDescription(action, opt).map((line) => (
+                          {optionDetailLines(action, opt).map((line) => (
                             <span
-                              key={line}
+                              key={`${line.kind}:${line.text}`}
                               className="block text-xs leading-relaxed wrap-anywhere text-muted-foreground"
                             >
-                              {line}
+                              {line.kind === "recommendation" ? (
+                                <span className="font-medium text-foreground/80">
+                                  Why recommended:{" "}
+                                </span>
+                              ) : null}
+                              {line.text}
                             </span>
                           ))}
                         </span>
@@ -1230,16 +1249,18 @@ function OrbitActionStageContent({
                   onSelectPreset={(preset) => void snoozeAction(action, preset)}
                 />
 
-                <Button
-                  variant="ghost-muted"
-                  size="sm"
-                  disabled={controlsDisabled}
-                  onClick={() => void dismissAction(action)}
-                  className="w-full justify-start gap-2.5"
-                >
-                  <XIcon className="size-3.5 shrink-0" />
-                  <span className="flex-1 text-left">Dismiss</span>
-                </Button>
+                {!isRecoveryChoice(action) && (
+                  <Button
+                    variant="ghost-muted"
+                    size="sm"
+                    disabled={controlsDisabled}
+                    onClick={() => void dismissAction(action)}
+                    className="w-full justify-start gap-2.5"
+                  >
+                    <XIcon className="size-3.5 shrink-0" />
+                    <span className="flex-1 text-left">Dismiss</span>
+                  </Button>
+                )}
 
                 {openThreadButton}
               </div>
@@ -1292,7 +1313,18 @@ function OrbitActionStageContent({
                         key={entry.id}
                         className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2"
                       >
-                        <dt className="font-medium text-muted-foreground">{entry.heading}</dt>
+                        <dt className="min-w-0 font-medium wrap-anywhere text-muted-foreground">
+                          {entry.heading}
+                          {action.steps.some(
+                            (step) => step.id === entry.id && step.workerContext,
+                          ) && (
+                            <WorkerQuestionFacts
+                              stepId={entry.id}
+                              facts={workerFacts}
+                              withOptions
+                            />
+                          )}
+                        </dt>
                         <dd className="min-w-0 break-words whitespace-pre-wrap text-foreground">
                           {entry.answer}
                         </dd>
@@ -1300,6 +1332,8 @@ function OrbitActionStageContent({
                     ))}
                   </dl>
                 ) : null}
+
+                {reports.receipt}
 
                 {action.resolution?.savedRule ? (
                   <div className="rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">

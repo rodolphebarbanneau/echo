@@ -9,7 +9,7 @@ import type {
   VerifierKind,
 } from "@echo/contracts";
 import { internalThreadPredicate } from "../sidebar/scope";
-import { projectKey } from "../sidebar/internalProjects";
+import { internalProjectKeys, projectKey } from "../sidebar/internalProjects";
 import type { useT3Projects, useT3ThreadShells } from "../t3";
 import {
   type CommandFields,
@@ -130,16 +130,20 @@ export function buildCheckContext(
 ) {
   // Lookup tables for thread shells, orchestrator threads, and environments
   const isInternalThread = internalThreadPredicate(state);
-  const orchestratorProjectKeys = new Set<string>();
+  const hiddenProjects = internalProjectKeys(t3Projects);
+  const orchestratorProjectKeys = new Set(hiddenProjects);
 
   const threadShellMap = new Map<string, (typeof t3Threads)[number]>();
   const linkableThreads: Array<(typeof t3Threads)[number]> = [];
   for (const shell of t3Threads) {
-    threadShellMap.set(managedThreadKey(shell.environmentId, shell.id), shell);
-    if (isInternalThread(shell)) {
+    if (
+      isInternalThread(shell) ||
+      hiddenProjects.has(projectKey(shell.environmentId, shell.projectId))
+    ) {
       orchestratorProjectKeys.add(projectKey(shell.environmentId, shell.projectId));
       continue;
     }
+    threadShellMap.set(managedThreadKey(shell.environmentId, shell.id), shell);
     if (!shell.deletedAt && !shell.archivedAt) {
       linkableThreads.push(shell);
     }

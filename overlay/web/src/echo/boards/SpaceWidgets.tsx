@@ -1,3 +1,4 @@
+import { useGoalListVisit } from "../goals/goalVisits";
 import { SpaceIcon } from "../components/SpaceIcon";
 import { selectOpenActions } from "@echo/client/state/actions";
 import { selectFleetEnvironments } from "@echo/client/state/fleet";
@@ -258,6 +259,7 @@ export function GoalsWidget({
       return a.createdAt.localeCompare(b.createdAt);
     });
 
+  const visit = useGoalListVisit(spaceId ?? "root", goals.length > 0);
   if (goals.length === 0) {
     return (
       <>
@@ -290,7 +292,7 @@ export function GoalsWidget({
 
   return (
     <>
-      <ul className="divide-y divide-border">
+      <ul ref={visit.list} className="divide-y divide-border">
         {goals.map((goal) => {
           const progress = selectGoalProgress(state, goal.id);
           const checkIds = new Set<string>();
@@ -313,7 +315,11 @@ export function GoalsWidget({
               <button
                 type="button"
                 className="flex w-full cursor-pointer items-center gap-4 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                onClick={() => openGoal(goal.spaceId, goal.id)}
+                data-goal-id={goal.id}
+                onClick={() => {
+                  visit.save(goal.id);
+                  openGoal(goal.spaceId, goal.id);
+                }}
               >
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-foreground">{goal.title}</p>
@@ -328,8 +334,18 @@ export function GoalsWidget({
                       </>
                     ) : null}
                     <span className="inline-flex items-center gap-1">
-                      {goal.loopEnabled ? <RepeatIcon className="size-3 text-info" /> : null}
-                      <span>{goal.loopEnabled ? "Loop" : "No loop"}</span>
+                      {goal.status === "active" && goal.loopEnabled && !state.automationPause ? (
+                        <RepeatIcon className="size-3 text-info" />
+                      ) : null}
+                      <span>
+                        {!goal.loopEnabled
+                          ? "Loop off"
+                          : goal.status !== "active"
+                            ? "Loop saved"
+                            : state.automationPause
+                              ? "Automation paused"
+                              : "Loop on"}
+                      </span>
                     </span>
                     {goal.dueAt ? (
                       <>
@@ -365,17 +381,20 @@ export function GoalsWidget({
                 </div>
 
                 <div className="flex w-24 shrink-0 items-center justify-end gap-1.5">
-                  {waitingCount > 0 ? (
-                    <span className="text-xs font-medium text-warning-foreground tabular-nums">
-                      {waitingCount} waiting
-                    </span>
-                  ) : goal.status === "achieved" ? (
-                    <span className="text-xs font-medium text-success-foreground">Achieved</span>
-                  ) : goal.status === "paused" ? (
-                    <span className="text-xs text-muted-foreground">Paused</span>
-                  ) : (
-                    <span className="text-xs text-muted-foreground">Moving</span>
-                  )}
+                  <span className="flex flex-col items-end">
+                    {waitingCount > 0 ? (
+                      <span className="text-xs font-medium text-warning-foreground tabular-nums">
+                        {waitingCount} waiting
+                      </span>
+                    ) : null}
+                    {goal.status === "achieved" ? (
+                      <span className="text-xs font-medium text-success-foreground">Achieved</span>
+                    ) : goal.status === "paused" ? (
+                      <span className="text-xs text-muted-foreground">Paused</span>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">Active</span>
+                    )}
+                  </span>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground/60" />
                 </div>
               </button>

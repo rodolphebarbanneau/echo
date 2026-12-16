@@ -155,6 +155,46 @@ export const ThreadLink = Schema.Struct({
 });
 export type ThreadLink = typeof ThreadLink.Type;
 
+/** Snapshot exactly what a reviewer can lose. Never send command output or configuration. */
+export const LinkRemovalReview = Schema.Struct({
+  role: ThreadLinkRole,
+  checkId: GoalCheckId,
+  checkText: Schema.String,
+  met: Schema.Boolean,
+  proofAt: Schema.NullOr(IsoDateTime),
+  proofBy: Schema.NullOr(Schema.String),
+  proofKind: Schema.NullOr(CheckProofKind),
+  proofText: Schema.NullOr(Schema.String),
+  goalId: GoalId,
+  goalTitle: Schema.String,
+  goalStatus: GoalStatus,
+  closeMode: GoalCloseMode,
+  achievedAt: Schema.NullOr(IsoDateTime),
+});
+export type LinkRemovalReview = typeof LinkRemovalReview.Type;
+
+export function linkRemovalReview(
+  link: ThreadLink,
+  check: GoalCheck,
+  goal: Goal,
+): LinkRemovalReview {
+  return {
+    role: link.role,
+    checkId: check.id,
+    checkText: check.text,
+    met: check.met,
+    proofAt: check.proofAt,
+    proofBy: check.proofBy,
+    proofKind: check.proofKind,
+    proofText: check.proofText,
+    goalId: goal.id,
+    goalTitle: goal.title,
+    goalStatus: goal.status,
+    closeMode: goal.closeMode,
+    achievedAt: goal.achievedAt,
+  };
+}
+
 export const DerivedCheckActivity = Schema.Literals([
   "met",
   "working",
@@ -164,3 +204,97 @@ export const DerivedCheckActivity = Schema.Literals([
   "open",
 ]);
 export type DerivedCheckActivity = typeof DerivedCheckActivity.Type;
+
+// A reviewer confirms the exact set of active checks shown in the completion preview.
+export const GoalReview = Schema.Struct({
+  id: GoalId,
+  title: TrimmedNonEmptyString,
+  closeMode: GoalCloseMode,
+  status: GoalStatus,
+  checks: Schema.Array(
+    Schema.Struct({ id: GoalCheckId, text: TrimmedNonEmptyString, met: Schema.Boolean }),
+  ),
+});
+export type GoalReview = typeof GoalReview.Type;
+
+export function goalReview(goal: Goal, checks: readonly GoalCheck[]): GoalReview {
+  return {
+    id: goal.id,
+    title: goal.title,
+    closeMode: goal.closeMode,
+    status: goal.status,
+    checks: checks
+      .filter((check) => check.status === "active" && check.goalId === goal.id)
+      .map(({ id, text, met }) => ({ id, text, met }))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+  };
+}
+
+export const CheckVerification = Schema.Struct({
+  outcome: Schema.Literals([
+    "passed",
+    "failed",
+    "unavailable",
+    "inconclusive",
+    "stale",
+    "paused",
+    "goal_paused",
+    "space_inactive",
+    "busy",
+    "unapproved",
+    "skipped",
+  ]),
+  evidenceChanged: Schema.Boolean,
+});
+export type CheckVerification = typeof CheckVerification.Type;
+
+export const GoalRunResult = Schema.Struct({
+  triggered: Schema.Boolean,
+  goalStatus: Schema.optionalKey(GoalStatus),
+  outcome: Schema.optionalKey(
+    Schema.Literals([
+      "requested",
+      "queued_behind_turn",
+      "achieved_during_verification",
+      "already_achieved",
+      "goal_paused",
+      "automation_paused",
+      "loop_disabled",
+      "space_inactive",
+      "goal_deleted",
+    ]),
+  ),
+});
+export type GoalRunResult = typeof GoalRunResult.Type;
+
+export const VerificationTarget = Schema.Struct({
+  expectedProof: Schema.NullOr(Schema.String),
+  text: TrimmedNonEmptyString,
+  decider: CheckDecider,
+  verifierConfig: VerifierConfig,
+  verifierApprovalDigest: Schema.NullOr(Schema.String),
+  heldOpen: Schema.Boolean,
+  met: Schema.Boolean,
+  proofAt: Schema.NullOr(IsoDateTime),
+});
+export function verificationTarget({
+  text,
+  decider,
+  verifierConfig,
+  verifierApprovalDigest,
+  heldOpen,
+  met,
+  proofAt,
+  expectedProof,
+}: GoalCheck): typeof VerificationTarget.Type {
+  return {
+    text,
+    decider,
+    verifierConfig,
+    verifierApprovalDigest,
+    heldOpen,
+    met,
+    proofAt,
+    expectedProof,
+  };
+}

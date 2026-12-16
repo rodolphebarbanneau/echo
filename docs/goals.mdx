@@ -51,15 +51,21 @@ Choose a repository on the workspace host, called the **Master** in the command 
 
 ## Link the work
 
+A finished thread tells you the worker stopped running. Look at each check to see who decides if the result meets the Goal. An unavailable verifier leaves the last proof in place. The activity history shows what the latest verification attempt found.
+
 On a check, choose **Link thread**. Select **Works for** for a conversation doing the work or **Proof** for supporting context. From the thread you can also choose **Link to a goal**. Review any suggested association before accepting.
 
 Linking a thread alone cannot mark a check met. **Let orchestrator drive** separately permits the Orchestrator to follow up in that thread. A worker report can list a dependency under **Depends on**. Open the referenced decision or check first. For example, wait for the rollout plan to reach the worker before judging the first stage.
+
+Before removing a proof link, review the check and the effect on the Goal. Unlinking the proof can reopen an achieved Goal. If you remove a check by mistake, **Undo** restores the original check, its links and its proof while the change is still reversible.
 
 ## Control the loop
 
 A loop looks for unmet conditions and can ask the Orchestrator to advance them. **On events only** reacts to relevant changes. Set **Loop schedule** to add periodic checks. For **Custom…**, enter a five-field cron expression, read the preview and choose **Save schedule**. Use **Run now** for an immediate evaluation and inspect **What the loop did** afterward.
 
 An active worker, an open decision or a hold can explain why no new task started. **Pause goal** stops new scheduling for that Goal. Check already running threads separately. Choose **Resume goal** when ready. [Space budgets and permissions](/docs/automation) still apply.
+
+**Run now** asks Echo to evaluate this Goal. Verification may already have satisfied the last check, or a pause may prevent a run. Open **What the loop did** and expand a group to review individual attempts. A queued request or a finished turn alone cannot confirm success.
 
 ## Review a failure or reopen work
 

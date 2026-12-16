@@ -20,6 +20,7 @@ import { ReportHistory, ReportItemsDialog } from "./ActionReportItems";
 import { ActionImpactDetails } from "./ActionImpact";
 import { SnoozeMenu } from "./SnoozeMenu";
 import { initialStepDrafts, stepAnswers, type StepDrafts } from "./actionSteps";
+import type { QuestionFacts } from "./WorkerQuestionFacts";
 import { StepWizard } from "./StepWizard";
 import { useStepWizard } from "./useStepWizard";
 
@@ -531,9 +532,11 @@ it("routes a private request to the worker without exposing an Echo reply field"
 
 function StepWizardHarness({
   target,
+  facts,
   variant = "default",
 }: {
   readonly target: Action;
+  readonly facts?: QuestionFacts;
   readonly variant?: "default" | "orbit";
 }) {
   const [question, setQuestion] = useState("");
@@ -567,12 +570,79 @@ function StepWizardHarness({
   return (
     <StepWizard
       wizard={wizard}
+      facts={facts}
       variant={variant}
       environmentId={target.environmentId}
       threadId={target.threadId}
     />
   );
 }
+
+it.each(["default", "orbit"] as const)(
+  "associates only the current worker evidence and consequences with %s choices and preserves drafts",
+  async (variant) => {
+    const target: Action = {
+      ...action,
+      kind: "input",
+      ask: "Document formats",
+      options: [],
+      effect: null,
+      steps: ["Guide", "Glossary"].map((id, i) => ({
+        id,
+        kind: "choice",
+        heading: "Question " + (i + 1),
+        question: "Which format?",
+        workerContext: true,
+        allowCustomAnswer: false,
+        choices: [{ label: "HTML" }, { label: "PDF" }],
+      })),
+    };
+    const facts: QuestionFacts = {
+      byStep: new Map([
+        [
+          "Guide",
+          {
+            stepId: "Guide",
+            subject: "Guide",
+            facts: ["The examples need links."],
+            consequences: [{ label: "HTML", detail: "Keep live links." }],
+          },
+        ],
+        [
+          "Glossary",
+          {
+            stepId: "Glossary",
+            subject: "Glossary",
+            facts: ["The index needs page numbers."],
+            consequences: [{ label: "PDF", detail: "Keep fixed pages." }],
+          },
+        ],
+      ]),
+      status: "ready",
+      retry: vi.fn(),
+    };
+    await using screen = await render(
+      <div style={{ width: 320 }}>
+        <StepWizardHarness target={target} variant={variant} facts={facts} />
+      </div>,
+    );
+    const step = (name: RegExp) =>
+      screen.getByRole(variant === "orbit" ? "tab" : "button", { name });
+    const group = screen.getByRole("radiogroup", { name: "Which format?" });
+    await expect.element(group).toHaveAccessibleDescription(/The examples need links/);
+    await expect.element(screen.getByText(/Keep live links/)).toBeVisible();
+    await expect.element(screen.getByText(/index needs/)).not.toBeInTheDocument();
+    await screen.getByRole("radio", { name: /HTML/ }).click();
+    await step(/Glossary/).click();
+    await expect.element(group).toHaveAccessibleDescription(/The index needs page numbers/);
+    await expect.element(screen.getByText(/Keep fixed pages/)).toBeVisible();
+    await expect.element(screen.getByText(/examples need/)).not.toBeInTheDocument();
+    await step(/Guide/).click();
+    await expect
+      .element(screen.getByRole("radio", { name: /HTML/ }))
+      .toHaveAttribute("aria-checked", "true");
+  },
+);
 
 it("hides a duplicate single-step heading in Orbit while keeping distinct questions and help visible", async () => {
   const singleStepSameTitle: Action = {

@@ -27,7 +27,7 @@ const legacyReport = JSON.stringify({
 const versionOf = (db: DatabaseSync) =>
   db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value;
 
-function fixture(version: 13 | 14) {
+function fixture(version: 13 | 14 | 21) {
   const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-worker-upgrade-"));
   cleanup.push(() => Fs.rmSync(home, { recursive: true, force: true }));
   const file = Path.join(home, "echo.sqlite");
@@ -117,6 +117,79 @@ function open(file: string, check: (database: OrchestrationDatabase) => void) {
 }
 
 describe("Worker recovery upgrades", () => {
+  it("removes old recovery previews and replay copies without losing decisions or snoozes", () => {
+    const { file } = fixture(21);
+    const old = new DatabaseSync(file);
+    try {
+      old.exec(`
+        INSERT INTO goal(id, space_id, title, created_at) VALUES ('goal','a','Keep','now');
+        INSERT INTO goal_check(id, goal_id, text, position) VALUES ('check','goal','Keep',0);
+        INSERT INTO action(id,space_id,source,dedupe_key,kind,ask,status,created_at)
+          VALUES ('closed','a','engine','closed','failed','Old','dismissed','now'),
+            ('expired','a','engine','expired','failed','Old','expired','now'),
+            ('other','a','orchestrator','worker-recovery:other','input','Keep','open','now');
+        UPDATE action SET source='engine',kind='failed',dedupe_key='worker-recovery:'||id,
+          check_id='check',ask='Resume work on “Private title”?',summary='Showing 5 of 9 reports.',
+          evidence_json='[{"kind":"excerpt","title":"Private title","markdown":"Private excerpt"}]'
+          WHERE id<>'other';
+        INSERT INTO client_mutation
+          SELECT id,'echo.actions.snooze',json_object('id',id,'ask',ask),'now' FROM action;
+        INSERT INTO widget(id,kind,slug,manifest_digest,code_digest,updated_at)
+          VALUES ('widget','custom','board','hash','hash','now');
+        INSERT INTO widget_snapshot(widget_id,size,tree_json,data_json,refreshed_at) VALUES
+          ('widget','s','{"title":"Resume work on “Private title”?"}',NULL,'now'),
+          ('widget','m',NULL,'{"items":[{"text":"Private excerpt"}]}','now'),
+          ('widget','l','{"title":"Showing 5 of 9 reports."}',NULL,'now'),
+          ('widget','xl','{"title":"Keep"}','{"id":"other"}','now');
+      `);
+    } finally {
+      old.close();
+    }
+    for (let restart = 0; restart < 2; restart++)
+      open(file, (database) => {
+        const { db } = database;
+        expect(database.getRevision()).toBe(51);
+        const rows = db.prepare("SELECT * FROM action WHERE source='engine' ORDER BY id").all();
+        expect(rows).toMatchObject([
+          {
+            id: "answered",
+            status: "resolved",
+            resolved_by: "user",
+            resolution_json: '{"optionId":"yes"}',
+            resolved_at: "2026-01-02",
+          },
+          { id: "closed", status: "dismissed" },
+          { id: "expired", status: "expired" },
+          { id: "later", status: "snoozed", snoozed_until: "2026-12-30" },
+          { id: "pending", status: "open" },
+        ]);
+        for (const row of rows)
+          expect(row).toMatchObject({
+            ask: "Review unfinished worker reports?",
+            summary: "The Orchestrator left work unassigned after reviewing worker reports.",
+            evidence_json: "[]",
+            environment_id: null,
+            thread_id: null,
+            check_id: null,
+            source_ref: null,
+          });
+        expect(db.prepare("SELECT ask FROM action WHERE id='other'").get()?.ask).toBe("Keep");
+        expect(
+          db.prepare("SELECT count(*) n FROM client_mutation WHERE response_json='null'").get()?.n,
+        ).toBe(5);
+        expect(
+          db.prepare("SELECT response_json FROM client_mutation WHERE mutation_id='other'").get()
+            ?.response_json,
+        ).toBe('{"id":"other","ask":"Keep"}');
+        expect(db.prepare("SELECT size FROM widget_snapshot").all()).toEqual([{ size: "xl" }]);
+      });
+  });
+
+  it("keeps the existing revision when no recovery preview needs repair", () => {
+    const { file } = fixture(21);
+    open(file, (database) => expect(database.getRevision()).toBe(50));
+  });
+
   it("preserves v16 routes through a failed upgrade, retries and destination deletion", () => {
     const { file } = fixture(14);
     const old = new DatabaseSync(file);

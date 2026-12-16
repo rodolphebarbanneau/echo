@@ -3,6 +3,8 @@
  * Every other file under `overlay/web/src/echo/` imports from `./t3` or `../t3` — NEVER directly from `~/components/*` or `~/state/*`.
  */
 import { createElement, lazy, useEffect, useState, type ReactNode } from "react";
+import { useAtomValue } from "@effect/atom-react";
+import { threadFamilyRead } from "@t3tools/client-runtime/state/threads";
 import type { LucideIcon } from "lucide-react";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import {
@@ -15,7 +17,7 @@ export { getTriggerDisplayModelName } from "~/components/chat/providerIconUtils"
 import { preloadChunk, trackRequiredChunkLoad } from "~/lib/chunkReloadGuard";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { threadEnvironment, threadFamilies } from "~/state/threads";
-import { SidebarInset, useSidebarMobile } from "~/components/ui/sidebar";
+import { SidebarInset, SidebarProvider, useSidebarMobile } from "~/components/ui/sidebar";
 import { createLazyBoundary } from "./lazyBoundary";
 
 export function getLazyBoundaryOptions() {
@@ -27,7 +29,16 @@ export { appAtomRegistry };
 export { desktopLocalBackendId } from "~/connection/desktopLocal";
 export { threadEnvironment };
 export { scopeProjectRef, scopeThreadRef, scopedThreadKey };
-export { SidebarInset, useSidebarMobile };
+export { SidebarInset, SidebarProvider, useSidebarMobile };
+
+/** Observe an already requested family without starting a full transcript read. */
+export function useThreadFamilyRead({ environmentId, threadId }: ScopedThreadRef) {
+  const status = threadFamilyRead(useAtomValue(threadFamilies.familyAtom(environmentId, threadId)));
+  return {
+    status,
+    retry: () => threadFamilies.refresh(appAtomRegistry, environmentId, threadId),
+  };
+}
 
 /**
  * Keeps an open settled thread's family mounted in shell rows until the route leaves it.
@@ -297,7 +308,7 @@ export {
   type SideThreadOpenIntent,
 } from "@t3tools/client-runtime/side-thread";
 export { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
-export { useEnvironmentScope } from "~/state/session";
+export { useEnvironmentScope, useEnvironmentsWithScope } from "~/state/session";
 export { useEnvironment } from "~/state/environments";
 export { linkedThreadSurface, linkedThreadRouteParams } from "~/linkedThreadSurface";
 export { useDiffPanelStore } from "~/diffPanelStore";
@@ -569,7 +580,7 @@ export { isScratchProject } from "@t3tools/client-runtime/state/projects";
 export { ManagedRelay } from "@t3tools/client-runtime/relay";
 export type { PreparedConnection } from "@t3tools/client-runtime/connection";
 export { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "~/state/server";
-export { useAtomValue } from "@effect/atom-react";
+export { useAtomValue };
 export { environmentPresentations } from "~/state/presentation";
 export { useUsage } from "~/state/usage";
 export { readUsagePagePreferences } from "~/components/usage/usagePagePreferences";

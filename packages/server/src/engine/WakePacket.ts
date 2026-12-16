@@ -264,7 +264,7 @@ export function buildWakePacket(input: {
   }
   if (input.reports?.some(Boolean))
     lines.push(
-      "For EACH resultId inspect echo_read_worker_result. Handle outstanding items with echo_account_item, including review. Group related reviews or tasks waiting on the same Action with relatedItemIds. Use blocked with the pending Action ID for dependent work. Each effect ID covers only its original task. Fetch missing evidence with the exact runId.",
+      "For EACH resultId inspect echo_read_worker_result. Handle outstanding items with echo_account_item, including review. Group related reviews or tasks waiting on the same Action or active run with relatedItemIds. Use blocked with the pending Action ID for a pending decision, or waiting with the current revision and executed worker effect ID (or run) for an active independent run in this Space. Each effect ID covers only its original task. Fetch missing evidence with the exact runId.",
     );
   if (input.events.length > 0) {
     // Reserve room for all identities before including any bounded excerpts.

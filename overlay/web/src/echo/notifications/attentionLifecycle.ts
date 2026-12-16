@@ -358,6 +358,10 @@ export function createUnifiedNotificationTracker() {
       return mirrors.get(canonicalKey)?.actionId;
     },
 
+    hasNativeAnnouncement(canonicalKey: string): boolean {
+      return nativeAnnouncements.has(canonicalKey);
+    },
+
     isSuppressed(canonicalKey: string): boolean {
       return suppressed.has(canonicalKey);
     },
@@ -372,10 +376,10 @@ export function createUnifiedNotificationTracker() {
 
     recordNativePresented(
       record: NativePendingRecord,
-      options: { readonly trackPending: boolean },
+      options: { readonly trackPending: boolean; readonly announced?: boolean },
     ): { readonly badgeCount: number; readonly badgeChanged: boolean } {
       const { canonicalKey, environmentId, threadId, attention } = record;
-      if (isMirroredNativeKey(canonicalKey)) {
+      if (options.announced !== false && isMirroredNativeKey(canonicalKey)) {
         nativeAnnouncements.set(canonicalKey, { environmentId, threadId, attention });
       }
       if (options.trackPending) {
@@ -480,7 +484,7 @@ export function createUnifiedNotificationTracker() {
         });
         if (eligible && !eligibleByKey.has(key)) {
           eligibleByKey.set(key, action);
-        } else if (isMirroredNativeKey(key) && action.status !== "open") {
+        } else if (isMirroredNativeKey(key) && !eligible) {
           nextSuppressed.add(key);
         }
       }
@@ -491,7 +495,10 @@ export function createUnifiedNotificationTracker() {
         if (next?.eligible && next.canonicalKey === prev.canonicalKey) continue;
         closed.add(id);
         // Keep the OS handle for a replacement approval with the same request ID.
-        if (!eligibleByKey.has(prev.canonicalKey)) removeEntry(prev.canonicalKey);
+        if (!eligibleByKey.has(prev.canonicalKey)) {
+          removeEntry(prev.canonicalKey);
+          nativeAnnouncements.delete(prev.canonicalKey);
+        }
       }
 
       for (const [key, action] of eligibleByKey) {
@@ -675,6 +682,8 @@ export function createUnifiedNotificationTracker() {
         expiredActionIds.push(actionId);
         removeEntry(prev.canonicalKey);
         mirrors.delete(prev.canonicalKey);
+        nativeAnnouncements.delete(prev.canonicalKey);
+        if (isMirroredNativeKey(prev.canonicalKey)) suppressed.add(prev.canonicalKey);
       }
       for (const [key, entry] of pending) {
         if (
@@ -687,6 +696,8 @@ export function createUnifiedNotificationTracker() {
           }
           removeEntry(key);
           mirrors.delete(key);
+          nativeAnnouncements.delete(key);
+          if (isMirroredNativeKey(key)) suppressed.add(key);
         }
       }
       return {

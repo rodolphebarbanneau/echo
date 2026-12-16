@@ -80,6 +80,14 @@ function fixture(
     verify: () => verifier.verifyCheck(check.id),
     check: () => store.goals.getCheck(check.id)!,
     goal: () => store.goals.getGoal(goal.id)!.status,
+    lastCheckEvent: () => {
+      const event = database.db
+        .prepare(
+          "SELECT detail_json FROM activity WHERE verb='check.updated' AND subject_id=? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(check.id);
+      return JSON.parse(String(event?.detail_json)) as Record<string, unknown>;
+    },
     outages: () =>
       (
         database.db
@@ -93,6 +101,46 @@ function fixture(
 }
 
 describe("CheckVerifier outages", () => {
+  it("records the probe outcome separately from a standing reviewer attestation", async () => {
+    const checkFileExists = vi.fn<T3Gateway["checkFileExists"]>(async () => false);
+    const h = fixture(file, { checkFileExists }, "human");
+    h.store.goals.updateCheck("reviewer", "user", h.check().id, {
+      met: true,
+      proofKind: "attestation",
+      proofBy: "reviewer",
+      proofText: "Checked the draft.",
+    });
+    expect((await h.verify()).verified).toBe(false);
+    expect(h.lastCheckEvent()).toMatchObject({
+      verificationOutcome: "failed",
+      verified: false,
+      verificationFailed: true,
+      met: true,
+      previousMet: true,
+      proofKind: "attestation",
+    });
+    expect(h.check()).toMatchObject({ met: true, proofText: "Checked the draft." });
+    expect(h.check()).not.toHaveProperty("verificationOutcome");
+    checkFileExists.mockResolvedValueOnce(true);
+    expect((await h.verify()).verified).toBe(true);
+    expect(h.lastCheckEvent()).toMatchObject({ verificationOutcome: "passed", verified: true });
+    expect(h.check().proofKind).toBe("attestation");
+    expect(h.changed).not.toHaveBeenCalled();
+  });
+
+  it("discards a probe from before a remove and undo even if the check is identical again", async () => {
+    const pending = Promise.withResolvers<boolean>();
+    const h = fixture(file, { checkFileExists: () => pending.promise });
+    const verifying = h.verify();
+    const removed = h.store.goals.removeActiveCheck("user", h.check().id);
+    h.verifier.invalidatePending(removed.id);
+    h.store.goals.restoreCheck("user", removed.id, removed.restoreVersion);
+    pending.resolve(true);
+    await expect(verifying).resolves.toMatchObject({ skippedReason: "stale" });
+    expect(h.check().met).toBe(false);
+    expect(h.changed).not.toHaveBeenCalled();
+  });
+
   it("keeps a verifier proof and its achieved Goal while a file cannot be read", async () => {
     const checkFileExists = vi.fn<T3Gateway["checkFileExists"]>(async () => true);
     const h = fixture(file, { checkFileExists });
@@ -183,6 +231,13 @@ describe("CheckVerifier outages", () => {
     });
     runApprovedCommand.mockRejectedValueOnce(new Error("Project workspace not found on Master"));
     expect((await h.verify()).skippedReason).toBe("inconclusive");
+    expect(h.lastCheckEvent()).toMatchObject({
+      verificationOutcome: "inconclusive",
+      verified: false,
+      met: true,
+      previousMet: true,
+    });
+    expect(h.lastCheckEvent()).not.toHaveProperty("commandTimedOut");
     // Killed by a signal: an exit status without a verdict.
     runApprovedCommand.mockResolvedValueOnce({
       ...passed,

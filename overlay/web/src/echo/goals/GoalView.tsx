@@ -6,13 +6,7 @@ import {
   selectGoalChecks,
   selectGoalProgress,
 } from "@echo/client/state/goals";
-import {
-  ECHO_RPC_METHODS,
-  type SpaceId,
-  type Goal,
-  type GoalCloseMode,
-  type GoalId,
-} from "@echo/contracts";
+import { ECHO_RPC_METHODS, type SpaceId, type Goal, type GoalId } from "@echo/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   CheckCircle2Icon,
@@ -62,24 +56,19 @@ import {
   findSpaceGoal,
   formatActivityBreakdown,
   describeGoalLoop,
-  formatLoopScheduleLabel,
 } from "./GoalView.logic";
-import { GoalOptions } from "./GoalOptions";
+import { GoalCompletion } from "./GoalCompletion";
+import { useGoalDraft } from "./useGoalDraft";
+import { useGoalVisit } from "./goalVisits";
 import { buildCheckContext } from "./checkContext";
 import { useCheckDrafts, createCheckEditor } from "./checkEditor";
 import { CheckDialogs } from "./CheckForms";
-import { useLoopScheduleDraft, GoalLoop } from "./GoalLoop";
+import { GoalLoop } from "./GoalLoop";
 import { GoalChecks } from "./GoalChecks";
 import { useGoalMutations } from "./useGoalMutations";
 
-const CLOSE_MODES = [
-  { value: "all_checks", label: "When every check is met" },
-  { value: "manual", label: "When I say" },
-  { value: "standing", label: "Standing" },
-] as const satisfies readonly { value: GoalCloseMode; label: string }[];
-
 const GOAL_CONTENT_CLASS =
-  "@container/goal mx-auto max-w-[840px] space-y-7 px-4 pt-6 pb-20 wrap-anywhere sm:px-10 sm:pt-8";
+  "@container/goal mx-auto max-w-[1120px] min-w-0 space-y-6 px-4 pt-6 pb-20 wrap-anywhere sm:px-10 sm:pt-8";
 
 function GoalViewSkeleton() {
   return (
@@ -123,11 +112,13 @@ export function GoalView({
 
   const mutations = useGoalMutations();
   const { isPending, runWithPending, runMutation } = mutations;
-  const drafts = useCheckDrafts();
-  const scheduleDraft = useLoopScheduleDraft();
-  // Title inline rename state (scoped to current goalId)
-  const [editingGoalId, setEditingGoalId] = useState<GoalId | null>(null);
-  const [titleDraft, setTitleDraft] = useState("");
+  const drafts = useCheckDrafts(goalId);
+  const scheduleDraft = useGoalDraft(goalId, "schedule");
+  const title = useGoalDraft(goalId, "title");
+  const editingTitle = !!title.draft;
+  const titleDraft = title.draft?.value ?? "";
+  const titleKey = "goal:title:" + goalId;
+  const visit = useGoalVisit(goalId, !isLoading && state.goals.has(goalId));
 
   // Delete goal confirmation dialog state
   const [deleteGoalOpen, setDeleteGoalOpen] = useState(false);
@@ -157,6 +148,14 @@ export function GoalView({
   }
 
   if (!goal) {
+    // Removed remotely while editing. Only local text is available for recovery.
+    const recoverable = [
+      { label: "Title", value: title.draft?.value },
+      { label: "Schedule", value: scheduleDraft.draft?.value },
+      { label: "New check", value: drafts.adding.text },
+      { label: "Edited check", value: drafts.editing.check && drafts.editing.text },
+      { label: "Proof note", value: drafts.proofNotes.get(goalId)?.text },
+    ].filter((item) => !!item.value);
     return (
       <SidebarInset className="flex h-dvh min-h-0 w-auto flex-1 flex-col overflow-hidden [background-image:none]">
         <PageHeader
@@ -177,6 +176,27 @@ export function GoalView({
               This goal may have been removed or belongs to another space.
             </EmptyDescription>
           </EmptyHeader>
+          {recoverable.length > 0 && (
+            <section className="max-h-64 max-w-full space-y-2 overflow-auto text-left text-sm">
+              <p>Copy your unsaved text before discarding it.</p>
+              {recoverable.map(({ label, value }) => (
+                <p key={label} className="wrap-anywhere whitespace-pre-wrap">
+                  <strong>{label}</strong> · {value}
+                </p>
+              ))}
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  title.finish();
+                  scheduleDraft.finish();
+                  drafts.discard();
+                }}
+              >
+                Discard drafts
+              </Button>
+            </section>
+          )}
           <Button
             variant="outline"
             size="sm"
@@ -200,7 +220,7 @@ export function GoalView({
   const activeChecks = allChecks.filter((c) => c.status === "active");
   const proposedChecks = allChecks.filter((c) => c.status === "proposed");
   const progress = selectGoalProgress(state, goal.id);
-  const loop = describeGoalLoop(goal);
+  const loop = describeGoalLoop(goal, !!state.automationPause);
 
   const context = buildCheckContext(state, spaceId, t3Threads, t3Projects);
   const editor = createCheckEditor(goal, drafts, context, mutations);
@@ -208,34 +228,44 @@ export function GoalView({
     check,
     activity: deriveCheckActivity(state, check, context.threadStatusMap),
   }));
-  const activityBreakdown = formatActivityBreakdown(checks.map(({ activity }) => activity));
+  const activityBreakdown = formatActivityBreakdown(
+    checks.map(({ activity }) => activity),
+    activeChecks,
+  );
 
   const waitingActions = selectOpenActions(state).filter(
     (action) => action.checkId && state.checks.get(action.checkId)?.goalId === goal.id,
   );
 
+  const firstDecision = waitingActions.find((action) =>
+    activeChecks.some((check) => check.id === action.checkId),
+  );
+  const nextCheck =
+    activeChecks.find((check) => check.id === firstDecision?.checkId) ??
+    checks.find(
+      ({ check, activity }) =>
+        check.decider === "human" &&
+        !check.heldOpen &&
+        (activity === "open" || activity === "finished_unproven"),
+    )?.check;
+
   const loopRuns = deriveGoalLoopRuns({
     goal,
-    checks: allChecks,
+    // Historical records include removed checks. The editable checklist excludes them.
+    checks: Array.from(state.checks.values()).filter((check) => check.goalId === goal.id),
+    spaceGoals: state.goals.values(),
     wakes: state.wakes.values(),
     recentActivity: state.recentActivity,
   });
 
-  const editingTitle = editingGoalId === goal.id;
-
   const handleSaveTitle = async () => {
     const trimmed = titleDraft.trim();
-    if (!trimmed || trimmed === goal.title) {
-      setEditingGoalId(null);
-      return;
-    }
-    await runMutation("goal:title", "Goal renamed", () =>
-      mutate(ECHO_RPC_METHODS.goalsUpdate, {
-        goalId: goal.id,
-        title: trimmed,
-      }),
+    if (!trimmed || isPending(titleKey)) return;
+    if (trimmed === goal.title) return title.finish();
+    const saved = await runMutation(titleKey, "Goal renamed", () =>
+      mutate(ECHO_RPC_METHODS.goalsUpdate, { goalId: goal.id, title: trimmed }),
     );
-    setEditingGoalId(null);
+    if (saved !== undefined) title.finish(saved);
   };
 
   const handleSaveDueDate = async (dueAt: Goal["dueAt"]) => {
@@ -315,7 +345,7 @@ export function GoalView({
 
                 <Button
                   size="sm"
-                  disabled={isPending("goal:title") || !titleDraft.trim()}
+                  disabled={isPending(titleKey) || !titleDraft.trim()}
                   onClick={() => void handleSaveTitle()}
                 >
                   Done
@@ -330,18 +360,8 @@ export function GoalView({
                         variant="ghost-muted"
                         size="icon-sm"
                         aria-label={goal.status === "paused" ? "Resume goal" : "Pause goal"}
-                        disabled={isPending("goal:status")}
-                        onClick={() =>
-                          void runMutation(
-                            "goal:status",
-                            goal.status === "paused" ? "Goal resumed" : "Goal paused",
-                            () =>
-                              mutate(ECHO_RPC_METHODS.goalsUpdate, {
-                                goalId: goal.id,
-                                status: goal.status === "paused" ? "active" : "paused",
-                              }),
-                          )
-                        }
+                        disabled={isPending("goal:status:" + goal.id)}
+                        onClick={() => void mutations.toggleGoalPause(goal)}
                       />
                     }
                     label={goal.status === "paused" ? "Resume goal" : "Pause goal"}
@@ -361,10 +381,7 @@ export function GoalView({
                       variant="ghost-muted"
                       size="icon-sm"
                       aria-label="Edit goal"
-                      onClick={() => {
-                        setTitleDraft(goal.title);
-                        setEditingGoalId(goal.id);
-                      }}
+                      onClick={() => title.edit(goal.title)}
                     />
                   }
                   label="Edit goal"
@@ -379,10 +396,16 @@ export function GoalView({
       />
 
       <ScrollArea scrollFade focusRing={false} viewportTabIndex={-1} className="min-h-0 flex-1">
-        <div data-echo-goal-content="" className={GOAL_CONTENT_CLASS}>
+        <div
+          ref={visit.content}
+          onClickCapture={visit.capture}
+          data-echo-goal-content=""
+          className={GOAL_CONTENT_CLASS}
+        >
           {/* Header block: facts strip, editable H1 title, progress meter */}
           <header className="space-y-4">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+              {!goal.dueAt && <span>No due date</span>}
               <GoalDueDatePicker
                 key={goal.id}
                 variant="inline"
@@ -405,15 +428,7 @@ export function GoalView({
                 <RefreshCwIcon
                   className={cn("size-3.5", loop.active ? "text-info" : "text-muted-foreground/70")}
                 />
-                <span>
-                  {goal.status === "paused"
-                    ? "Paused"
-                    : loop.active
-                      ? goal.loopSchedule
-                        ? `Loop on · ${formatLoopScheduleLabel(goal.loopSchedule)}`
-                        : "Loop on"
-                      : "Loop off"}
-                </span>
+                <span>{loop.summary}</span>
               </span>
 
               {goal.status === "achieved" && goal.achievedAt ? (
@@ -433,36 +448,44 @@ export function GoalView({
 
             {/* Goal Title with subtle inline rename */}
             {editingTitle ? (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Input
+                  ref={title.inputRef}
+                  aria-label="Goal title"
                   autoFocus
                   size="sm"
                   value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onChange={(e) => title.edit(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void handleSaveTitle();
-                    if (e.key === "Escape") setEditingGoalId(null);
+                    if (e.key === "Escape" && !isPending(titleKey)) title.finish();
                   }}
                   className="text-lg font-semibold"
                 />
                 <Button
                   size="sm"
-                  disabled={isPending("goal:title") || !titleDraft.trim()}
+                  disabled={isPending(titleKey) || !titleDraft.trim()}
                   onClick={() => void handleSaveTitle()}
                 >
-                  Save
+                  {title.draft?.error ? "Retry" : "Save"}
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon-sm"
                   aria-label="Cancel rename"
-                  onClick={() => setEditingGoalId(null)}
+                  disabled={isPending(titleKey)}
+                  onClick={() => title.finish()}
                 >
                   <XIcon className="size-4" />
                 </Button>
+                {title.draft?.error && (
+                  <p role="alert" className="w-full text-xs text-destructive-foreground">
+                    {title.draft.error} Saved title · {goal.title}
+                  </p>
+                )}
               </div>
             ) : (
-              <h1 className="text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[30px]">
+              <h1 className="max-w-[44ch] text-2xl leading-[1.16] font-semibold tracking-[-0.024em] text-balance text-foreground sm:text-[30px]">
                 {goal.title}
               </h1>
             )}
@@ -478,11 +501,11 @@ export function GoalView({
                 <GoalMeter
                   met={progress.met}
                   total={progress.total}
-                  widthClass="w-56 sm:w-64"
+                  widthClass="max-w-full w-56 sm:w-64"
                   heightClass="h-1.5"
                 />
                 <span className="text-sm font-semibold text-foreground tabular-nums">
-                  {progress.met} of {progress.total}
+                  {progress.met} of {progress.total} checks met
                 </span>
                 <span
                   className={cn(
@@ -496,7 +519,59 @@ export function GoalView({
                 </span>
               </div>
             )}
+            <div className="flex flex-wrap items-center gap-2">
+              {nextCheck ? (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  className="max-w-full"
+                  onClick={() => visit.jump(nextCheck.id)}
+                >
+                  <span className="truncate">
+                    {firstDecision ? "Decision needed" : "Next review"} · {nextCheck.text}
+                  </span>
+                  <ChevronRightIcon className="size-3.5 shrink-0" />
+                </Button>
+              ) : progress.total > progress.met ? (
+                <span className="text-xs text-muted-foreground">No pending review.</span>
+              ) : null}
+              {firstDecision && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() =>
+                    openAction(firstDecision.id, { spaceId, collection: { kind: "goal", goalId } })
+                  }
+                >
+                  Open decision
+                </Button>
+              )}
+              {waitingActions.length > 0 && (
+                <span className="text-xs text-warning-foreground">
+                  {waitingActions.length} waiting
+                </span>
+              )}
+            </div>
+            {goal.status === "paused" && (
+              <p className="max-w-prose text-sm text-muted-foreground">
+                No new scheduling for this Goal. Running threads may continue.
+              </p>
+            )}
           </header>
+
+          <GoalChecks
+            key={goal.id}
+            goal={goal}
+            visit={visit}
+            navigation={{ navigate, openAction }}
+            checks={checks}
+            proposedChecks={proposedChecks}
+            context={context}
+            editor={editor}
+            mutations={mutations}
+          >
+            <GoalCompletion key={goal.id} goal={goal} />
+          </GoalChecks>
 
           {/* Waiting Actions Callout (neutral SettingsSection; kind badge carries color) */}
           {waitingActions.length > 0 ? (
@@ -525,69 +600,11 @@ export function GoalView({
             </SettingsSection>
           ) : null}
 
-          <GoalChecks
-            navigation={{ navigate, openAction }}
-            checks={checks}
-            proposedChecks={proposedChecks}
-            context={context}
-            editor={editor}
-            mutations={mutations}
-          >
-            {/* Achieved / Close Mode Row (includes Mark as achieved / Reopen action) */}
-            <div className="flex flex-wrap items-center justify-between gap-3 px-3 sm:px-4">
-              <div className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2 @min-[34rem]/goal:w-auto">
-                <span className="text-xs font-medium text-muted-foreground">Achieved</span>
-                <GoalOptions
-                  label="Goal completion"
-                  options={CLOSE_MODES}
-                  value={goal.closeMode}
-                  disabled={isPending("goal:closeMode")}
-                  onChange={(next) => {
-                    void runMutation("goal:closeMode", "Close mode updated", () =>
-                      mutate(ECHO_RPC_METHODS.goalsUpdate, {
-                        goalId: goal.id,
-                        closeMode: next,
-                      }),
-                    );
-                  }}
-                />
-              </div>
-
-              {goal.status === "achieved" ? (
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={isPending("goal:achieve")}
-                  onClick={() =>
-                    void runMutation("goal:achieve", "Goal reopened", () =>
-                      mutate(ECHO_RPC_METHODS.goalsReopen, { goalId: goal.id }),
-                    )
-                  }
-                >
-                  Reopen
-                </Button>
-              ) : goal.closeMode !== "standing" ? (
-                <Button
-                  variant={
-                    progress.total > 0 && progress.met === progress.total ? "default" : "outline"
-                  }
-                  size="xs"
-                  disabled={isPending("goal:achieve")}
-                  onClick={() =>
-                    void runMutation("goal:achieve", "Goal marked as achieved", () =>
-                      mutate(ECHO_RPC_METHODS.goalsAchieve, { goalId: goal.id }),
-                    )
-                  }
-                >
-                  Mark as achieved
-                </Button>
-              ) : null}
-            </div>
-          </GoalChecks>
           <GoalLoop
             goal={goal}
             loop={loop}
             loopRuns={loopRuns}
+            onViewCheck={visit.jump}
             draft={scheduleDraft}
             mutations={mutations}
           />

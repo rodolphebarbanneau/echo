@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import {
   ActionId,
+  EffectId,
   EnvironmentId,
   GoalCheckId,
   NonNegativeInt,
@@ -12,11 +13,24 @@ import {
   TrimmedNonEmptyString,
 } from "./ids.ts";
 
+export const ReportItemRunWait = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  runId: Schema.optionalKey(RunId),
+  effectId: Schema.optionalKey(EffectId),
+});
+export type ReportItemRunWait = typeof ReportItemRunWait.Type;
+
+export const ReportItemDecisionPhase = Schema.Literals(["initial", "later"]);
+export type ReportItemDecisionPhase = typeof ReportItemDecisionPhase.Type;
+
 export const ReportItemDecision = Schema.Struct({
   actionId: ActionId,
   optionId: Schema.String,
   label: Schema.String,
   operation: Schema.Literals(["stop", "restart"]),
+  /** Server-only origin: `initial` when applied with the answer, `later` from report history. Absent on older records. */
+  phase: Schema.optionalKey(ReportItemDecisionPhase),
   at: Schema.String,
 });
 export type ReportItemDecision = typeof ReportItemDecision.Type;
@@ -26,7 +40,7 @@ const ReportItem = Schema.Struct({
   kind: Schema.Literals(["review", "task", "decision", "blocker"]),
   text: Schema.String,
   canStop: Schema.optionalKey(Schema.Boolean),
-  /** Previously blocked on the saved decision being viewed and still actionable. */
+  /** Previously blocked on the saved decision being viewed, including after later progress. */
   linkedToDecision: Schema.optionalKey(Schema.Boolean),
   userDecisions: Schema.optionalKey(Schema.Array(ReportItemDecision)),
   origin: Schema.optionalKey(Schema.String),
@@ -49,6 +63,7 @@ const ReportItem = Schema.Struct({
       reference: Schema.optionalKey(Schema.String),
       at: Schema.String,
       until: Schema.optionalKey(Schema.String),
+      wait: Schema.optionalKey(ReportItemRunWait),
     }),
   ),
 });

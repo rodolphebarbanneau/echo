@@ -24,6 +24,7 @@ import { useQueueAnchor } from "./useQueueAnchor";
 import { managedThreadKey } from "@echo/client/sync";
 import {
   ECHO_RPC_METHODS,
+  matchesActionSearch,
   type Action,
   type Goal,
   type Space,
@@ -360,6 +361,7 @@ function SpaceRow({
 
 function GoalRow({
   goal,
+  automationPaused,
   parent,
   grouped,
   qualifier,
@@ -368,6 +370,7 @@ function GoalRow({
   layout,
 }: {
   readonly goal: Goal;
+  readonly automationPaused: boolean;
   readonly parent: string;
   readonly grouped: boolean;
   readonly qualifier: string | null;
@@ -393,7 +396,13 @@ function GoalRow({
         });
       }}
     >
-      <GoalFields layout={layout} goal={goal} progress={progress} qualifier={qualifier} />
+      <GoalFields
+        layout={layout}
+        automationPaused={automationPaused}
+        goal={goal}
+        progress={progress}
+        qualifier={qualifier}
+      />
     </button>
   );
 }
@@ -481,7 +490,7 @@ const ActionRow = memo(function ActionRow({
         className="max-w-sm wrap-anywhere"
         label={
           <>
-            <strong className="block">{action.ask}</strong>
+            <strong className="block">{actionQueueTitle(action, thread)}</strong>
             {context}
           </>
         }
@@ -637,15 +646,13 @@ export function SidebarSections({
   const pending = needle
     ? queue.actions.filter((action) => {
         const key = threadKey(action);
-        return matches(
-          action.ask,
-          ...action.steps.map((step) => step.question),
-          action.summary,
-          findGoalForAction(state, action)?.title,
-          key ? threadTitles.get(key) : undefined,
-          key ? threadProjects.get(key) : undefined,
-          action.spaceId ? state.spaces.get(action.spaceId)?.name : rootLabel,
-        );
+        const threadTitle = key ? threadTitles.get(key) : undefined;
+        return matchesActionSearch(action, needle, {
+          goalTitle: findGoalForAction(state, action)?.title,
+          threadTitle,
+          projectName: key ? threadProjects.get(key) : undefined,
+          spaceName: action.spaceId ? state.spaces.get(action.spaceId)?.name : rootLabel,
+        });
       })
     : queue.actions;
   const selected = extractActionIdFromPath(pathname);
@@ -660,6 +667,7 @@ export function SidebarSections({
     return (
       <GoalRow
         key={goal.id}
+        automationPaused={!!state.automationPause}
         goal={goal}
         grouped={row.parent !== null}
         parent={row.parent ?? "section:goals"}
@@ -803,7 +811,10 @@ export function SidebarSections({
                       aria-current={isSelected ? "page" : undefined}
                       onClick={() => handleOpenAction(action.id)}
                     >
-                      {actionQueueTitle(action)}
+                      {actionQueueTitle(
+                        action,
+                        threadKey(action) ? threadTitles.get(threadKey(action)) : undefined,
+                      )}
                     </button>
                   );
                 }

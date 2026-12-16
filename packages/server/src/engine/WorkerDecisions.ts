@@ -13,14 +13,19 @@ import { sha256Hex } from "../recordIdentity.ts";
 import { isPrivateSetup } from "../redaction.ts";
 import { nowIso } from "../time.ts";
 import { proposeAssistance } from "./ActionProposals.ts";
-import { replayedChoice } from "./WorkerDependencies.ts";
+import {
+  isAssistanceViewDiagnostic,
+  isSupervisedAssistanceThread,
+} from "./assistanceDiagnostics.ts";
+import { needsDisambiguation, questionHistory } from "./WorkerQuestionHistory.ts";
 import { explicitDecisionRequest, isDraftContext } from "./WorkerQuestions.ts";
-import { itemKey, unsafeCandidate, type ReportItem } from "./WorkerReport.ts";
+import { itemKey, unsafeCandidate, type ReportItem, type DecisionDetail } from "./WorkerReport.ts";
 
 type Report = {
   title: string;
   summary: string;
   actionContext?: string;
+  decisionDetails?: Record<string, DecisionDetail>;
   projectId?: string | null;
   checks?: Record<string, string>;
   checkIds: GoalCheckId[];
@@ -28,9 +33,10 @@ type Report = {
   nativeStatus?: string;
 };
 
-function stepFor(item: ReportItem, index: number): ActionStep {
+function stepFor(item: ReportItem, index: number, detail?: DecisionDetail): ActionStep {
   return {
     id: item.id,
+    ...(hasContext(detail) ? { workerContext: true } : {}),
     heading: "Question " + (index + 1),
     question: item.text,
     kind: item.options?.length ? "choice" : "text",
@@ -46,6 +52,16 @@ function stepFor(item: ReportItem, index: number): ActionStep {
         }
       : {}),
   };
+}
+
+function hasContext(detail: DecisionDetail | undefined) {
+  return !!(
+    detail?.redacted ||
+    detail?.subject ||
+    detail?.facts.length ||
+    detail?.consequences.length ||
+    detail?.previous
+  );
 }
 
 const STRIPPED_MARKER = "\uE000";
@@ -67,7 +83,9 @@ function questionPattern(text: string): RegExp | null {
   return new RegExp(`${boundary}${tokens.join("\\s+")}`, "gu");
 }
 
-function contextFor(report: Report, questions: readonly ReportItem[]) {
+type ReportContext = Pick<Report, "title" | "summary" | "actionContext" | "structured">;
+
+function contextFor(report: ReportContext, questions: readonly ReportItem[]) {
   // The thread link identifies the source. Keep its useful context once, with
   // no second copy as an evidence card or as part of the question.
   let context = (report.actionContext ?? report.summary)
@@ -107,6 +125,24 @@ function contextFor(report: Report, questions: readonly ReportItem[]) {
   return trimmed === report.title || isPrivateSetup(trimmed) ? "" : trimmed;
 }
 
+// Derive the same match context for current and historical reports. An Action's
+// summary can be clarified later and is not part of the worker's request.
+function replayContext(report: ReportContext, items: readonly ReportItem[]) {
+  const prompts = items.filter(
+    (i) =>
+      i.kind === "decision" || (i.origin === "prose" && i.kind === "task" && i.dependsOn?.length),
+  );
+  const summary = contextFor(report, prompts);
+  // A standalone prompt may be a genuine repeat. If a draft, example or
+  // private passage was stripped, an empty preview cannot identify its target.
+  const elided =
+    !report.structured &&
+    !summary &&
+    (!!contextFor({ ...report, actionContext: report.summary }, prompts) ||
+      isPrivateSetup(report.summary));
+  return { summary, elided };
+}
+
 // Each question still has its own identity and dependencies. A single form
 // delivers the answers to one run together without grouping private requests,
 // native permission cards or decisions already linked to another Action.
@@ -132,7 +168,10 @@ export function routeWorkerDecisions(
   const groupPrefix = "report-question:group:" + sha256Hex(JSON.stringify(scope)) + ":";
   const native = store.actions.pendingNativeRequests(environmentId, threadId);
   const links = new Map<string, ActionId>();
+  const steps = new Map<string, string>();
   const review = new Set<string>();
+  const supervisedHelper = isSupervisedAssistanceThread(store, spaceId, environmentId, threadId);
+  const diagnostics = new Set<string>();
   const questions: ReportItem[] = [];
   const base = {
     spaceId,
@@ -162,58 +201,9 @@ export function routeWorkerDecisions(
         item.allowCustom === false ? false : explicit ? true : null,
       ]),
     );
-  const prior = store.database.db.prepare(`
-      SELECT id,dedupe_key,steps_json,kind,status,ask,options_json FROM action
-      WHERE status <> 'expired' AND space_id=? AND environment_id=? AND thread_id=?
-        AND (dedupe_key GLOB ? OR dedupe_key GLOB ? OR dedupe_key GLOB ?
-          OR (? AND kind='input' AND dedupe_key GLOB 'report-question:[0-9a-f]*'
-            AND (steps_json <> '[]' OR options_json <> '[]')))
-      ORDER BY rowid DESC`);
-  function previousQuestion(item: ReportItem, inferred: boolean) {
-    const key = keyFor(item) + ":";
-    const explicitKey = keyFor(item, true) + ":";
-    const prose = inferred && item.kind === "decision" && !item.options?.length;
-    const matches = prior.iterate(
-      spaceId,
-      environmentId,
-      threadId,
-      key + "*",
-      explicitKey + "*",
-      groupPrefix + "*",
-      Number(prose),
-    );
-    for (const row of matches) {
-      const saved = String(row.dedupe_key);
-      if (saved.startsWith(key) || saved.startsWith(explicitKey)) return row;
-      if (!saved.startsWith(groupPrefix)) {
-        // A single choice uses either inline options or one closed step.
-        // Recreate its full scoped key before linking a replay without labels.
-        if (itemKey("decision", String(row.ask)) !== item.id) continue;
-        const [step] = JSON.parse(String(row.steps_json)) as ActionStep[];
-        const choices =
-          step?.choices ?? (JSON.parse(String(row.options_json)) as Action["options"]);
-        const original = {
-          ...item,
-          options: choices.map((choice) => choice.label),
-          allowCustom: !step,
-        };
-        if (
-          saved.startsWith(keyFor(original) + ":") ||
-          saved.startsWith(keyFor(original, true) + ":")
-        )
-          return row;
-        continue;
-      }
-      const steps = JSON.parse(String(row.steps_json)) as ActionStep[];
-      if (
-        steps.some(
-          (step) => step.id === item.id && step.allowCustomAnswer === (item.allowCustom !== false),
-        ) ||
-        (prose && replayedChoice(steps, item.id))
-      )
-        return row;
-    }
-  }
+  const history = questionHistory(store, owner, report, replayContext);
+  const context = replayContext(report, items);
+  const { summary } = context;
   // Capture, delayed analysis and corrections share one private step per
   // report. Browser proposals belong to a Project, not the originating
   // thread. Follow the stored link even after the helper prompt or title
@@ -259,6 +249,15 @@ export function routeWorkerDecisions(
       (a) =>
         a.spaceId === spaceId && (match(a.ask) || a.steps.some((step) => match(step.question))),
     );
+    if (
+      supervisedHelper &&
+      !privateStep &&
+      !pending &&
+      isAssistanceViewDiagnostic(item.text, item.options)
+    ) {
+      diagnostics.add(item.id);
+      continue;
+    }
     if (privateStep && !pending) {
       setup ??= linkedSetup();
       if (setup) {
@@ -267,19 +266,61 @@ export function routeWorkerDecisions(
       }
     }
     const inferred = item.origin === "prose" || item.origin === "analysis";
-    const existing = pending ?? previousQuestion(item, inferred);
-    if (existing) {
-      if (
-        privateStep &&
-        !pending &&
-        existing.kind === "review" &&
-        (existing.status === "open" || existing.status === "snoozed")
+    if (
+      !privateStep &&
+      candidates.some(
+        (other) =>
+          other.id !== item.id &&
+          other.kind === "decision" &&
+          needsDisambiguation(item, other, report),
       )
-        setup ??= existing.id as ActionId;
-      links.set(item.id, existing.id as ActionId);
+    ) {
+      // Equal visible prompts without a distinct subject need disambiguation.
+      review.add(item.id);
       continue;
     }
+    if (pending) {
+      // A native request never stands in for two different documents.
+      if (
+        !privateStep &&
+        (candidates.filter((i) => i.kind === "decision" && match(i.text)).length > 1 ||
+          hasContext(report.decisionDetails?.[item.id]))
+      )
+        review.add(item.id);
+      else links.set(item.id, pending.id);
+      continue;
+    }
+    if (privateStep) {
+      const previous = store.database.db
+        .prepare(
+          "SELECT id,status FROM action WHERE space_id=? AND environment_id=? AND thread_id=? AND kind='review' AND source='engine' AND status<>'expired' AND (dedupe_key GLOB ? OR dedupe_key GLOB ?) ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(spaceId, environmentId, threadId, keyFor(item) + ":*", keyFor(item, true) + ":*");
+      if (previous) {
+        if (previous.status === "open" || previous.status === "snoozed")
+          setup ??= previous.id as ActionId;
+        links.set(item.id, previous.id as ActionId);
+        continue;
+      }
+    }
     if (!privateStep) {
+      const match = history(item, context);
+      if (match?.kind === "reuse") {
+        links.set(item.id, match.actionId);
+        steps.set(item.id, match.stepId);
+        continue;
+      }
+      if (match?.kind === "review" && !corrected) {
+        review.add(item.id);
+        continue;
+      }
+      if (match?.kind === "changed") {
+        const details = (report.decisionDetails ??= {});
+        details[item.id] = {
+          ...(details[item.id] ?? { facts: [], consequences: [] }),
+          previous: match.previous,
+        };
+      }
       // An inferred question beside an explicit result, or in a partial
       // failure, needs coordinator review. Do not silently drop it and do
       // not hand it to the person as though the worker had asked them.
@@ -337,10 +378,13 @@ export function routeWorkerDecisions(
   const first = questions[0];
   if (first) {
     const grouped = questions.length > 1;
-    const form = grouped || (first.allowCustom === false && !!first.options?.length);
-    const key = grouped
-      ? groupPrefix + sha256Hex(JSON.stringify(questions.map((item) => keyFor(item)).sort()))
-      : keyFor(first);
+    const form =
+      grouped ||
+      hasContext(report.decisionDetails?.[first.id]) ||
+      (first.allowCustom === false && !!first.options?.length);
+    const key =
+      (grouped ? groupPrefix : "report-question:") +
+      sha256Hex(JSON.stringify([scope, questions.map((i) => i.id).sort(), summary]));
     const action: Action = store.actions.upsertAction("system:worker_report", {
       ...base,
       dedupeKey: key + ":" + resultId,
@@ -350,10 +394,12 @@ export function routeWorkerDecisions(
       // for this one. Keep only the report's explanation of the new decision.
       summary: contextFor(report, [
         ...questions,
-        ...candidates.filter((item) => links.has(item.id)),
+        ...candidates.filter((item) => links.has(item.id) || diagnostics.has(item.id)),
       ]),
       options: form ? [] : (first.options ?? []).map((label, i) => ({ id: "choice-" + i, label })),
-      steps: form ? questions.map(stepFor) : [],
+      steps: form
+        ? questions.map((item, index) => stepFor(item, index, report.decisionDetails?.[item.id]))
+        : [],
       recommendation:
         !form && first.recommendation
           ? {
@@ -365,12 +411,19 @@ export function routeWorkerDecisions(
     for (const item of questions) links.set(item.id, action.id);
   }
   return items.map((item): ReportItem => {
+    if (diagnostics.has(item.id)) return { ...item, kind: "blocker" };
     if (review.has(item.id)) return { ...item, kind: "review", suggestedKind: "decision" };
     const reference = links.get(item.id);
     return reference
       ? {
           ...item,
-          disposition: { kind: "action", reference, reason: "Linked decision", at: nowIso() },
+          disposition: {
+            kind: "action",
+            reference,
+            ...(steps.has(item.id) ? { stepId: steps.get(item.id)! } : {}),
+            reason: "Linked decision",
+            at: nowIso(),
+          },
         }
       : item;
   });

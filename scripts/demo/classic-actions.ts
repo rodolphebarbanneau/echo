@@ -86,7 +86,11 @@ export async function seedClassicActions(
     options: [
       { id: "merge", label: "Squash merge PR #48", hint: "Merge into main now", recommended: true },
       { id: "revise", label: "Request changes", hint: "Send follow-up notes to worker" },
-      { id: "defer", label: "Leave open for now" },
+      {
+        id: "defer",
+        label: "Leave open for now",
+        hint: "Keep PR #48 open without merging or requesting edits",
+      },
     ],
     recommendation: {
       optionId: "merge",
@@ -167,7 +171,11 @@ export async function seedClassicActions(
         label: "Lower staging target to 3k req/s",
         hint: "Keep current pool limits and re-verify",
       },
-      { id: "investigate", label: "Pause and inspect traces manually" },
+      {
+        id: "investigate",
+        label: "Pause and inspect traces manually",
+        hint: "Leave Redis config unchanged while you review soak traces",
+      },
     ],
     recommendation: {
       optionId: "apply_fix",
@@ -222,8 +230,17 @@ export async function seedClassicActions(
     ask: "Review Q4 tax export CSV column ordering before month-end close?",
     summary: "Finance requested moving invoice_currency ahead of tax_amount_cents.",
     options: [
-      { id: "ship", label: "Approve CSV column update", recommended: true },
-      { id: "keep", label: "Keep existing format" },
+      {
+        id: "ship",
+        label: "Approve CSV column update",
+        hint: "Move invoice_currency ahead of tax_amount_cents for Q4 export",
+        recommended: true,
+      },
+      {
+        id: "keep",
+        label: "Keep existing format",
+        hint: "Leave Q4 CSV column order unchanged",
+      },
     ],
   });
   await rpc("echo.actions.snooze", {
@@ -250,8 +267,17 @@ export async function seedClassicActions(
     summary:
       "Hashes vertex + fragment source with WebGL2 driver renderer string to prevent stale compiled programs across GPU updates.",
     options: [
-      { id: "approve", label: "Approve & merge PR #51", recommended: true },
-      { id: "comment", label: "Leave review comments" },
+      {
+        id: "approve",
+        label: "Approve & merge PR #51",
+        hint: "Merge renderer-keyed shader cache invalidation into main",
+        recommended: true,
+      },
+      {
+        id: "comment",
+        label: "Leave review comments",
+        hint: "Keep PR #51 open and send review feedback to the worker",
+      },
     ],
   });
 
@@ -261,8 +287,17 @@ export async function seedClassicActions(
     summary:
       "Lower-tier laptops drop from 60fps to 48fps on 2048px shadow maps; switching default to 1024px restores 60fps with minimal visual softness.",
     options: [
-      { id: "use_1024", label: "Default to 1024px on integrated GPUs", recommended: true },
-      { id: "keep_2048", label: "Keep 2048px everywhere" },
+      {
+        id: "use_1024",
+        label: "Default to 1024px on integrated GPUs",
+        hint: "Restore 60fps on lower-tier laptops with slightly softer shadows",
+        recommended: true,
+      },
+      {
+        id: "keep_2048",
+        label: "Keep 2048px everywhere",
+        hint: "Preserve sharper shadows while keeping 48fps on integrated GPUs",
+      },
     ],
   });
   await rpc("echo.actions.snooze", {
@@ -278,8 +313,17 @@ export async function seedClassicActions(
     summary:
       "Replaced WeakRef cleanup with explicit buffer recycling on scene teardown so 500-frame leak audits stay deterministic.",
     options: [
-      { id: "pool_explicit", label: "Approve explicit buffer recycling", recommended: true },
-      { id: "keep_weakref", label: "Keep WeakRef finalizers" },
+      {
+        id: "pool_explicit",
+        label: "Approve explicit buffer recycling",
+        hint: "Ship deterministic dispose hooks in 2.4.0 instead of WeakRef",
+        recommended: true,
+      },
+      {
+        id: "keep_weakref",
+        label: "Keep WeakRef finalizers",
+        hint: "Retain GC-driven buffer cleanup and accept non-deterministic leak timing",
+      },
     ],
     recommendation: {
       optionId: "pool_explicit",
@@ -305,8 +349,17 @@ export async function seedClassicActions(
     summary:
       "Adds weighted target groups with zero-downtime health-check draining and outputs ARN bindings for the canary workflow.",
     options: [
-      { id: "approve_tf", label: "Approve Terraform plan", recommended: true },
-      { id: "eu_only", label: "Apply eu-west-1 first" },
+      {
+        id: "approve_tf",
+        label: "Approve Terraform plan",
+        hint: "Apply weighted target groups to both eu-west-1 and us-east-1",
+        recommended: true,
+      },
+      {
+        id: "eu_only",
+        label: "Apply eu-west-1 first",
+        hint: "Roll out eu-west-1 before provisioning us-east-1",
+      },
     ],
   });
   await rpc("echo.actions.resolve", {
@@ -323,8 +376,17 @@ export async function seedClassicActions(
     ask: "Backport GraphQL v3 rate-limit headers to legacy v1 REST gateway?",
     summary: "Legacy v1 gateway is scheduled for retirement next month.",
     options: [
-      { id: "backport", label: "Backport headers" },
-      { id: "skip", label: "Skip legacy v1", recommended: true },
+      {
+        id: "backport",
+        label: "Backport headers",
+        hint: "Add GraphQL v3 rate-limit headers to the retiring v1 REST gateway",
+      },
+      {
+        id: "skip",
+        label: "Skip legacy v1",
+        hint: "Keep v1 unchanged until its retirement next month",
+        recommended: true,
+      },
     ],
   });
   await rpc("echo.actions.dismiss", {

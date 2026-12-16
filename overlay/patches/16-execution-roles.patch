@@ -115,7 +115,15 @@ diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/
                ),
              ),
              withAppServerDeadline("config/read"),
-@@ -8868,7 +8880,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+@@ -5716,6 +5728,7 @@
+           const questions = input.questions.map((question, index) => ({
+             id: nonEmptyText(question.id, `question-${index + 1}`),
+             header: nonEmptyText(question.header, "Question"),
++            ...(question.isSecret === true ? { isSecret: true } : {}),
+             question: nonEmptyText(question.question, "Choose an answer."),
+             options:
+               question.options?.map((option, optionIndex) => ({
+@@ -8868,7 +8881,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                codexInput,
                runtimePolicy: turnInput.runtimePolicy,
                modelSelection: turnInput.modelSelection,
@@ -410,7 +418,15 @@ diff --git a/apps/web/src/components/chat/useApplyThreadModelPick.ts b/apps/web/
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -4670,6 +4670,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
+@@ -1700,6 +1700,7 @@
+ export const OrchestrationV2UserInputQuestion = Schema.Struct({
+   id: TrimmedNonEmptyString,
+   header: TrimmedNonEmptyString,
++  isSecret: Schema.optionalKey(Schema.Boolean),
+   question: TrimmedNonEmptyString,
+   options: Schema.Array(
+     Schema.Struct({
+@@ -4670,6 +4671,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
        text: Schema.String,
        context: Schema.optional(OrchestrationMessageContext),
        attachments: Schema.Array(ChatAttachment),
@@ -418,7 +434,7 @@ diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/
      }),
    ),
  });
-@@ -4686,6 +4687,7 @@ export type OrchestrationV2ThreadLaunchResult = typeof OrchestrationV2ThreadLaun
+@@ -4686,6 +4688,7 @@ export type OrchestrationV2ThreadLaunchResult = typeof OrchestrationV2ThreadLaun
 
  export const OrchestrationV2DispatchCommandResult = Schema.Struct({
    sequence: NonNegativeInt,

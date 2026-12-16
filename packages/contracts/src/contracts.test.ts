@@ -14,6 +14,7 @@ import {
   OrchestratorProfile,
   OrchestratorWork,
   ProjectAccess,
+  ReportItemDecision,
   RootBudgets,
   SafeHttpUrl,
   SpaceBudgets,
@@ -36,6 +37,7 @@ const decodeSpaceBudgets = Schema.decodeUnknownSync(SpaceBudgets);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 const decodeSpacePolicyPatch = Schema.decodeUnknownSync(SpacePolicyPatch);
 const decodeOrchestratorWork = Schema.decodeUnknownSync(OrchestratorWork);
+const decodeReportItemDecision = Schema.decodeUnknownSync(ReportItemDecision);
 
 describe("@echo/contracts schemas & policy helpers", () => {
   it("recognizes intentional Echo device grants without widening permissions", () => {
@@ -316,7 +318,53 @@ describe("@echo/contracts schemas & policy helpers", () => {
     expect(
       decodeOrchestratorWork({
         workers: [],
-        results: [],
+        results: [
+          {
+            id: "ev_wait_1",
+            spaceId: "spc_1",
+            environmentId: "env_1",
+            threadId: "thr_1",
+            runId: "run_1",
+            title: "Parser",
+            summary: "Needs encoding check.",
+            completedAt: "2026-01-01T00:00:00.000Z",
+            nativeStatus: "completed",
+            coverage: "complete",
+            analysis: "not_required",
+            outstanding: 0,
+            waiting: 0,
+            handledAt: null,
+            attempts: 0,
+            outcome: "completed",
+            truncated: false,
+            checkIds: [],
+            itemCount: 1,
+            revision: 2,
+            items: [
+              {
+                id: "item_1",
+                kind: "task",
+                text: "Choose a parser.",
+                deferrals: 2,
+                disposition: {
+                  kind: "waiting",
+                  reason: "Waiting on independent encoding investigation run.",
+                  at: "2026-01-01T00:05:00.000Z",
+                  reference: "eff_enc_1",
+                  wait: {
+                    environmentId: "env_1",
+                    threadId: "thr_enc",
+                    runId: "run_enc",
+                    effectId: "eff_enc_1",
+                  },
+                },
+              },
+            ],
+            verification: [],
+            changes: [],
+            evidence: [],
+          },
+        ],
         budget: {
           orchestratorRunsRemainingThisHour: null,
           orchestratorRunsRemainingToday: 5000,
@@ -324,14 +372,37 @@ describe("@echo/contracts schemas & policy helpers", () => {
           maxToolCallsPerRun: null,
         },
         pendingOperations: 0,
-        pendingReports: 0,
+        pendingReports: 1,
         pendingReviews: 0,
-      }).budget,
+      }).results[0]?.items[0]?.disposition,
     ).toEqual({
-      orchestratorRunsRemainingThisHour: null,
-      orchestratorRunsRemainingToday: 5000,
-      maxAutoFollowUpsWithoutProgress: null,
-      maxToolCallsPerRun: null,
+      kind: "waiting",
+      reason: "Waiting on independent encoding investigation run.",
+      at: "2026-01-01T00:05:00.000Z",
+      reference: "eff_enc_1",
+      wait: {
+        environmentId: "env_1",
+        threadId: "thr_enc",
+        runId: "run_enc",
+        effectId: "eff_enc_1",
+      },
     });
+  });
+
+  it("decodes ReportItemDecision with optional initial or later phase for older records", () => {
+    const base = {
+      actionId: "act_1",
+      optionId: "internal",
+      label: "Keep internal",
+      operation: "stop",
+      at: "2026-12-16T10:05:00.000Z",
+    };
+    expect(decodeReportItemDecision(base)).toEqual(base);
+    expect(decodeReportItemDecision({ ...base, phase: "initial" }).phase).toBe("initial");
+    expect(decodeReportItemDecision({ ...base, phase: "later" }).phase).toBe("later");
+    expect(decodeReportItemDecision({ ...base, operation: "restart", phase: "later" }).phase).toBe(
+      "later",
+    );
+    expect(() => decodeReportItemDecision({ ...base, phase: "unknown" })).toThrow();
   });
 });

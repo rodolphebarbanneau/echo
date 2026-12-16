@@ -194,9 +194,10 @@ export function proposeAssistance(
     prompt: [
       "Help the user with this one task on this machine through the native, visible browser tools, if available.",
       "Open one blank shared tab in this helper thread with preview_open, open: true and no URL. Use preview_status with its tab ID to confirm visibility and agent control before using preview_navigate or reading the page.",
-      "If no display is attached, give these directions once in the user's language. " +
+      "If no display is attached, check preview_status for this helper first and give directions once in the user's language matching only the controls available for that state. " +
         SHARED_BROWSER_GUIDANCE,
-      "After prompting, check preview_status once for that same tab. If still hidden, report the display blocker and finish the turn. Do not create a question asking for confirmation or poll. If the person returns later, check the existing tab first.",
+      "After prompting, check preview_status once for that same tab. If still hidden or unavailable, record the display issue under blockers (never decisions) naming the affected task, last verified state and one available next step, then finish the turn. Never ask the user to confirm visibility or diagnose viewer controls such as whether a reconnect button or shared tab is shown, and never poll. If the person returns later, check the existing tab first.",
+      "Reserve decisions for genuine user choices (such as completing the task manually or keeping it on hold, with their consequences) or user-only facts outside the shared view.",
       "A chat reply, a different browser tab or a change of control is not proof of visibility. Recheck the same tab before reading or acting. Do not retry in a loop, launch another browser or request a handoff to fix visibility.",
       "Ask for approval before any external change. Never request, read or report secrets, cookies or authentication codes.",
       "For sign-in, tokens or two-factor authentication, hand control to the user in the browser. Wait for them to finish.",

@@ -377,4 +377,151 @@ describe("GoalLoop cron matcher & scheduling", () => {
 
     db.close();
   });
+
+  it("emits one stable target ID per manual/batched wake and records before-and-after GoalStore transitions (#27, #30)", () => {
+    const db = new OrchestrationDatabase(":memory:");
+    const feed = new ChangeFeed();
+    const store = new OrchestrationStore(db, feed);
+    const enqueued: Array<{ spaceId: SpaceId | null; reason: string; immediate?: boolean }> = [];
+
+    const fakeHost: EchoHost = {
+      echoHome: "/tmp/echo-goalloop-attribution-test",
+      masterEnvironmentId: "env_master" as EnvironmentId,
+      masterLoopbackUrl: "http://127.0.0.1:3773",
+      getMasterLoopbackToken: async () => "tok",
+      getSecret: async () => null,
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+      registerOrchestratorMcp: async () => undefined,
+      revokeMasterSession: async () => true,
+    };
+    const fakeGateway = {
+      sendMasterOrchestratorWake: async () => ({
+        threadId: "thr_orch" as ThreadId,
+        runId: "run_1" as RunId,
+      }),
+    } as unknown as T3Gateway;
+
+    const mirror = new FleetMirror(store, fakeGateway);
+    const budgets = new Budgets(store);
+    const threads = new OrchestratorThreads(fakeHost, store);
+    const dispatcher = new WakeDispatcher(store, mirror, fakeGateway, budgets, threads);
+    dispatcher.enqueueWake = (input) => {
+      enqueued.push({
+        spaceId: input.spaceId,
+        reason: input.reason,
+        ...(input.immediate === undefined ? {} : { immediate: input.immediate }),
+      });
+    };
+
+    const goalLoop = new GoalLoop(store, mirror, dispatcher);
+    const space = store.createSpace({ actor: "test", name: "Docs", color: "#0ea5e9" });
+
+    const glossaryGoal = store.goals.createGoal({
+      actor: "user:1",
+      spaceId: space.id,
+      title: "Review the guide",
+      loopEnabled: true,
+      loopSchedule: null,
+    });
+    const examplesGoal = store.goals.createGoal({
+      actor: "user:1",
+      spaceId: space.id,
+      title: "Review the guide",
+      loopEnabled: true,
+      loopSchedule: null,
+    });
+    const adversarialGoal = store.goals.createGoal({
+      actor: "user:1",
+      spaceId: space.id,
+      title: `Check "quotes" Goal [${examplesGoal.id}]; ${"a".repeat(120)}`,
+      loopEnabled: true,
+      loopSchedule: null,
+    });
+
+    const glossaryCheck = store.goals.createCheck({
+      actor: "user:1",
+      goalId: glossaryGoal.id,
+      text: "Glossary",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    });
+    store.goals.createCheck({
+      actor: "user:1",
+      goalId: adversarialGoal.id,
+      text: "Adversarial check",
+      decider: "human",
+      verifierConfig: { kind: "none" },
+    });
+
+    // 1. Manual run emits one canonical `Goal [<id>]` target without redundant `for goal "..."`.
+    expect(goalLoop.runGoalNow(glossaryGoal.id)).toEqual({ triggered: true });
+    expect(enqueued[0]?.reason).toBe(
+      `goal_loop_manual: Goal [${glossaryGoal.id}] "Review the guide"`,
+    );
+
+    // 2. Adversarial title with quotes, bracketed sibling ID, semicolon, and >120 chars cannot inject another Goal ID.
+    expect(goalLoop.runGoalNow(adversarialGoal.id)).toEqual({ triggered: true });
+    expect(enqueued[1]?.reason).toContain(`Goal [${adversarialGoal.id}]`);
+    expect(enqueued[1]?.reason).not.toContain(`Goal [${examplesGoal.id}]`);
+    expect(enqueued[1]?.reason).not.toContain(";");
+    expect(enqueued[1]?.reason.length).toBeLessThan(150);
+
+    // 3. evaluateSpaceGoals also sanitizes adversarial titles in batched wakes.
+    goalLoop.evaluateSpaceGoals(space.id, `goal_updated:${glossaryGoal.id}`);
+    const batchReason = enqueued[2]?.reason ?? "";
+    expect(batchReason).toContain(`Goal [${adversarialGoal.id}]`);
+    expect(batchReason).not.toContain(`Goal [${examplesGoal.id}]`);
+
+    // 4. Persisted GoalStore transitions record before-and-after state accurately.
+    store.goals.updateGoal("user:1", glossaryGoal.id, { title: "Review the glossary" });
+    store.goals.updateGoal("user:1", glossaryGoal.id, { status: "paused" });
+    store.goals.updateCheck("user:1", "user", glossaryCheck.id, {
+      met: true,
+      proofKind: "attestation",
+      proofText: "Reviewed",
+      proofBy: "user:1",
+      proofAt: nowIso(),
+    });
+    // Editing an already-met check must preserve previousMet: true, met: true.
+    store.goals.updateCheck("user:1", "user", glossaryCheck.id, { text: "Glossary updated" });
+    // Resuming paused Goal with all checks met reconciles directly to achieved.
+    const resumed = store.goals.updateGoal("user:1", glossaryGoal.id, { status: "active" });
+    expect(resumed.status).toBe("achieved");
+
+    const activity = store.getSnapshot().recentActivity;
+    const goalUpdates = activity.filter(
+      (a) => a.verb === "goal.updated" && a.subjectId === glossaryGoal.id,
+    );
+    const renameEntry = goalUpdates.find((a) => a.detail.title === "Review the glossary");
+    expect(renameEntry?.detail).toMatchObject({
+      previousTitle: "Review the guide",
+      title: "Review the glossary",
+      changedFields: ["title"],
+    });
+    expect(renameEntry?.detail.status).toBeUndefined();
+
+    const resumeAchievedEntry = goalUpdates.find(
+      (a) => a.detail.previousStatus === "paused" && a.detail.status === "achieved",
+    );
+    expect(resumeAchievedEntry).toBeDefined();
+
+    const checkUpdates = activity.filter(
+      (a) => a.verb === "check.updated" && a.subjectId === glossaryCheck.id,
+    );
+    expect(checkUpdates.some((a) => a.detail.previousMet === false && a.detail.met === true)).toBe(
+      true,
+    );
+    expect(
+      checkUpdates.some(
+        (a) =>
+          a.detail.previousMet === true &&
+          a.detail.met === true &&
+          Array.isArray(a.detail.changedFields) &&
+          a.detail.changedFields.includes("text"),
+      ),
+    ).toBe(true);
+
+    db.close();
+  });
 });

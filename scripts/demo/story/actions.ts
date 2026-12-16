@@ -149,7 +149,11 @@ export async function morningActions(
           label: "Lower the target to 4,000",
           hint: "Keep the current pool for this release",
         },
-        { id: "inspect", label: "Stop and inspect the traces" },
+        {
+          id: "inspect",
+          label: "Stop and inspect the traces",
+          hint: "Leave Redis pool settings unchanged while you inspect traces",
+        },
       ],
       recommendation: {
         optionId: "fix",
@@ -179,7 +183,11 @@ export async function morningActions(
           hint: "Staging today, production with 2.4",
           recommended: true,
         },
-        { id: "staging", label: "Staging only for now" },
+        {
+          id: "staging",
+          label: "Staging only for now",
+          hint: "Apply backoff on staging while keeping production on fixed 60s retries",
+        },
       ],
       recommendation: {
         optionId: "approve",
@@ -196,8 +204,17 @@ export async function morningActions(
     summary:
       "Laptops with integrated GPUs drop from 60 to 48 fps with 2048 px shadow maps. 1024 px restores 60 fps and softens shadow edges slightly.",
     options: [
-      { id: "lower", label: "Use 1024 px on integrated GPUs", recommended: true },
-      { id: "keep", label: "Keep 2048 px everywhere" },
+      {
+        id: "lower",
+        label: "Use 1024 px on integrated GPUs",
+        hint: "Restore 60 fps on integrated GPUs with slightly softer shadow edges",
+        recommended: true,
+      },
+      {
+        id: "keep",
+        label: "Keep 2048 px everywhere",
+        hint: "Preserve full shadow resolution while staying at 48 fps on integrated GPUs",
+      },
     ],
   });
   await rpc("echo.actions.snooze", {
@@ -210,8 +227,17 @@ export async function morningActions(
     ask: "Review the column order of the tax export before month end?",
     summary: "Finance asked for invoice_currency to come before tax_amount_cents.",
     options: [
-      { id: "ship", label: "Approve the new order", recommended: true },
-      { id: "keep", label: "Keep the current format" },
+      {
+        id: "ship",
+        label: "Approve the new order",
+        hint: "Place invoice_currency before tax_amount_cents in the month-end export",
+        recommended: true,
+      },
+      {
+        id: "keep",
+        label: "Keep the current format",
+        hint: "Leave the month-end tax export columns unchanged",
+      },
     ],
   });
   await rpc("echo.actions.snooze", {

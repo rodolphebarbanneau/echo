@@ -42,7 +42,9 @@ import {
   actionKindBadgeVariant,
   actionKindLabel,
   actionDetailSummary,
+  actionSavedToast,
   actionSettingsLink,
+  actionTitleLookup,
   actionKindPillClass,
   buildSnoozePresets,
   canSnoozeAction,
@@ -52,6 +54,8 @@ import {
   formatSnoozedUntilLabel,
   getAdjacentActionId,
   getNextActionAfterRemoval,
+  missingActionContextNote,
+  optionDetailLines,
   resolveAttachedExchangeId,
   resolveRecommendedOptionId,
   truncateMarkdownSafely,
@@ -266,7 +270,9 @@ describe("human decisions on worker reports", () => {
         dedupeKey,
       });
       expect(canReopenAction(recovery)).toBe(false);
-      expect(canReopenAction({ ...recovery, status: "dismissed" })).toBe(true);
+      expect(canReopenAction({ ...recovery, status: "dismissed" })).toBe(
+        dedupeKey === "worker-recovery:run",
+      );
       expect(canReopenAction({ ...recovery, source: "orchestrator" })).toBe(true);
     }
   });
@@ -287,9 +293,12 @@ describe("human decisions on worker reports", () => {
     expect(decisionReports(state, { ...resolved, resolvedBy: "echo" }, [report])).toEqual([]);
   });
 
-  it("distinguishes an explicit answer-only decision from an ordinary reply and an exact stop count", () => {
-    expect(reportStopNotice(resolved)).toBeNull();
-    expect(reportStopNotice(resolved, { reportVersion: "empty", answerOnly: false })).toBeNull();
+  it("shows the confirmed stop count for both implicit and explicit answer-only decisions", () => {
+    const title = "Answer saved · No follow-ups stopped";
+    expect(reportStopNotice(resolved)?.title).toBe(title);
+    expect(reportStopNotice(resolved, { reportVersion: "empty", answerOnly: false })?.title).toBe(
+      title,
+    );
     expect(reportStopNotice(resolved, { reportVersion: undefined, answerOnly: true })?.title).toBe(
       "Answer saved · No follow-ups stopped",
     );
@@ -987,9 +996,16 @@ describe("ActionView.logic", () => {
       "Contacts subscribers.",
       "The release is ready.",
     ]);
+    expect(optionDetailLines(action, action.options[0]!)).toEqual([
+      { kind: "consequence", text: "Contacts subscribers." },
+      { kind: "recommendation", text: "The release is ready." },
+    ]);
     expect(
       optionDescription(action, { ...action.options[0]!, hint: " The release   is ready." }),
     ).toEqual(["The release   is ready."]);
+    expect(
+      optionDetailLines(action, { ...action.options[0]!, hint: " The release   is ready." }),
+    ).toEqual([{ kind: "consequence", text: "The release   is ready." }]);
     expect(keyboardDefault(action)).toBeNull();
     const input = { ...action, kind: "input" as const };
     expect(keyboardDefault(input)).toBe("go");
@@ -1191,6 +1207,20 @@ describe("ActionView.logic", () => {
   });
 
   describe("formatResolvedAnswers", () => {
+    it("uses a subject from the right environment and keeps the saved one after unload", () => {
+      const action = makeAction("day", {
+        environmentId: "personal" as EnvironmentId,
+        threadId: "thread" as ThreadId,
+        source: "t3_request",
+        kind: "input",
+        ask: "Guide · Which day?",
+        steps: [{ id: "day", kind: "text", heading: "Question", question: "Which day?" }],
+      });
+      const first = { id: "thread", environmentId: "personal", title: "Guide review" };
+      const second = { id: "thread", environmentId: "machine", title: "Glossary" };
+      expect(actionTitleLookup([first, second])(action)).toBe("Guide review · Which day?");
+      expect(actionTitleLookup([second])(action)).toBe("Guide · Which day?");
+    });
     it("formats multi-step answers in step order with friendly confirm labels", () => {
       const action = makeAction("a_multi", {
         steps: [
@@ -1227,7 +1257,6 @@ describe("ActionView.logic", () => {
         { id: "s_branch", heading: "Target branch", answer: "release/v2" },
         { id: "s_deploy", heading: "Deploy staging", answer: "Confirmed" },
         { id: "s_canary", heading: "Run canary", answer: "Declined" },
-        { id: "extra_key", heading: "extra_key", answer: "custom" },
       ]);
     });
 
@@ -1240,9 +1269,157 @@ describe("ActionView.logic", () => {
         steps: [{ id: "key", kind: "secret", heading: "Key", question: "Enter in thread" }],
         resolution: { answers: { key: "hidden", note: "done" } },
       });
-      expect(formatResolvedAnswers(action)).toEqual([
-        { id: "note", heading: "note", answer: "done" },
-      ]);
+      expect(formatResolvedAnswers(action)).toEqual([]);
+      expect(
+        formatResolvedAnswers({
+          ...action,
+          steps: [
+            { id: "native", kind: "native", heading: "Worker question", question: "Open thread" },
+          ],
+        }),
+      ).toEqual([]);
+    });
+  });
+
+  describe("missing context fallback and save receipts", () => {
+    it("renders a calm missing-context note only when an ordinary question has no context or evidence", () => {
+      const bare = makeAction("legacy", {
+        kind: "input",
+        ask: "Which day?",
+        summary: "",
+        options: [
+          { id: "mon", label: "Monday" },
+          { id: "thu", label: "Thursday" },
+        ],
+      });
+      expect(missingActionContextNote(bare, { canOpenThread: true, canAsk: true })).toContain(
+        "Open the linked thread or use Ask first",
+      );
+      expect(missingActionContextNote(bare, { canOpenThread: true, canAsk: false })).toContain(
+        "Open the linked thread before answering",
+      );
+      expect(missingActionContextNote(bare, { canOpenThread: false, canAsk: true })).toContain(
+        "Use Ask first",
+      );
+      expect(missingActionContextNote(bare, { canOpenThread: false, canAsk: false })).toBe(
+        "No extra context was included with this question.",
+      );
+      // Repeated summary stripped by actionSummaryContext also falls back cleanly.
+      expect(
+        missingActionContextNote(
+          { ...bare, summary: "Which day?" },
+          { canOpenThread: false, canAsk: true },
+        ),
+      ).toContain("No extra context was included");
+      // Resolved pre-existing records get truthful historical wording.
+      expect(
+        missingActionContextNote(
+          { ...bare, status: "resolved", resolvedBy: "user" },
+          { canOpenThread: false, canAsk: false },
+        ),
+      ).toBe("No extra context was recorded with this decision.");
+
+      // Never show fallback when context, evidence, step help, worker context, or system panels exist.
+      expect(
+        missingActionContextNote(
+          { ...bare, summary: "Draft approved; team needs a target date." },
+          { canOpenThread: true, canAsk: true },
+        ),
+      ).toBeNull();
+      expect(
+        missingActionContextNote(
+          {
+            ...bare,
+            evidence: [
+              {
+                kind: "note",
+                tone: "info",
+                title: "Status",
+                body: "Review complete.",
+                provenance: { source: "orchestrator", readAt: bare.createdAt },
+              },
+            ],
+          },
+          { canOpenThread: true, canAsk: true },
+        ),
+      ).toBeNull();
+      expect(
+        missingActionContextNote(
+          {
+            ...bare,
+            steps: [
+              {
+                id: "s1",
+                kind: "choice",
+                heading: "Date",
+                question: "Which day?",
+                help: "Team needs a date for the release plan.",
+              },
+            ],
+          },
+          { canOpenThread: true, canAsk: true },
+        ),
+      ).toBeNull();
+      expect(
+        missingActionContextNote(
+          {
+            ...bare,
+            steps: [
+              {
+                id: "s1",
+                kind: "choice",
+                heading: "Date",
+                question: "Which day?",
+                workerContext: true,
+              },
+            ],
+          },
+          { canOpenThread: true, canAsk: true },
+        ),
+      ).toBeNull();
+      // Native permission approvals stay faithful without extra fallback copy.
+      expect(
+        missingActionContextNote(
+          makeAction("perm", {
+            source: "t3_request",
+            kind: "approval",
+            summary: "",
+            options: [{ id: "approve", label: "Approve" }],
+          }),
+          { canOpenThread: true, canAsk: false },
+        ),
+      ).toBeNull();
+    });
+
+    it("shows Answer saved without claiming unconfirmed delivery or publication", () => {
+      const savedInput = makeAction("guide", {
+        kind: "input",
+        ask: "When should the team publish the guide?",
+        status: "resolved",
+        resolvedBy: "user",
+      });
+      expect(actionSavedToast(savedInput, savedInput.ask, null)).toEqual({
+        title: "Answer saved",
+        description: savedInput.ask,
+        type: "success",
+      });
+      expect(
+        actionSavedToast({ ...savedInput, deliveryId: "del_1" }, savedInput.ask, null),
+      ).toEqual({
+        title: "Answer saved",
+        description: "Echo is tracking delivery to the worker.",
+      });
+      expect(actionSavedToast({ ...savedInput, kind: "approval" }, savedInput.ask, null)).toEqual({
+        title: "Decision recorded",
+        description: savedInput.ask,
+        type: "success",
+      });
+      const reportNotice = {
+        title: "Answer saved · No follow-ups stopped",
+        description: "Manage pending items in Actions → By you.",
+        type: "success" as const,
+      };
+      expect(actionSavedToast(savedInput, savedInput.ask, reportNotice)).toBe(reportNotice);
     });
   });
 
@@ -1275,5 +1452,54 @@ describe("ActionView.logic", () => {
       expect(result.truncated).toBe(true);
       expect(result.text).not.toContain("```");
     });
+  });
+
+  it("formats multi-step saved answers by question label instead of repeated Question headings", () => {
+    const resolved = makeAction("guide-saved", {
+      source: "t3_request",
+      kind: "input",
+      status: "resolved",
+      resolvedBy: "user",
+      steps: [
+        {
+          id: "examples",
+          kind: "choice",
+          heading: "Question",
+          question: "Include guide examples?",
+          choices: [
+            { label: "Yes", value: "opt_yes" },
+            { label: "No", value: "opt_no" },
+          ],
+        },
+        {
+          id: "preview",
+          kind: "choice",
+          heading: "Question",
+          question: "Share a preview?",
+          choices: [
+            { label: "Yes", value: "prev_yes" },
+            { label: "No", value: "prev_no" },
+          ],
+        },
+        {
+          id: "token",
+          kind: "secret",
+          heading: "Question",
+          question: "Enter secret token",
+        },
+      ],
+      resolution: {
+        answers: {
+          examples: "opt_yes",
+          preview: "prev_no",
+          token: "hidden-secret",
+        },
+      },
+    });
+
+    expect(formatResolvedAnswers(resolved)).toEqual([
+      { id: "examples", heading: "Include guide examples?", answer: "Yes" },
+      { id: "preview", heading: "Share a preview?", answer: "No" },
+    ]);
   });
 });

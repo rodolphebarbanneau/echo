@@ -15,12 +15,16 @@ import {
 import * as Schema from "effect/Schema";
 import {
   ActionResolution,
+  acceptsRecoveryChoice,
+  isRecoveryChoice,
+  isRouteRecovery,
+  isWorkerRecovery,
   assistanceExpiresAt,
   effectClassOf,
   isManualSetupAction,
   isReportDecision,
   reportDecisionContext,
-  isResolvedRecovery,
+  isTerminalRecovery,
   ECHO_RPC_METHODS,
   EchoRpcError,
   acceptsStepAnswer,
@@ -42,6 +46,7 @@ import type { EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { canonicalJson, sha256Hex, newId } from "../recordIdentity.ts";
+import { workerAnswerTargets, workerQuestionContext } from "../engine/WorkerQuestionHistory.ts";
 import {
   requireGoal,
   requireCheck,
@@ -68,6 +73,7 @@ function proposedGoalIdForAction(action: Action): GoalId | null {
 function formatResolutionForForwarding(
   action: Action,
   resolution: ActionResolution,
+  targets: ReadonlyMap<string, string>,
 ): string | null {
   const parts: Array<string> = [];
   if (resolution.optionId) {
@@ -87,7 +93,8 @@ function formatResolutionForForwarding(
       .map((step) => {
         const value = answers[step.id];
         const choice = step.choices?.find((option) => (option.value ?? option.label) === value);
-        return `- ${step.question} ${choice?.label ?? value}`;
+        const key = targets.get(step.id);
+        return `- ${key ? "[" + key + "] " : ""}${step.question} ${choice?.label ?? value}`;
       })
       .join("\n");
     parts.push(`Answers:\n${formattedAnswers}`);
@@ -144,6 +151,62 @@ export function createActionHandlers({
     if (action.status === "expired" && assistanceExpiresAt(action) !== null)
       throw expiredAssistance();
     return action;
+  }
+
+  // Recheck the report link on the same connection and in the same transaction
+  // as the mutation, even when the question has no additional context.
+  function requireQuestionReport(action: Action) {
+    const { environmentId, threadId, spaceId, sourceRef } = action;
+    if (!environmentId || !threadId || !spaceId || !sourceRef)
+      throw new EchoRpcError({ code: "conflict", reason: "The worker request changed." });
+    // The persisted steps above define the form. Look up only the original
+    // ownership and the choice restriction on older, step-less Actions.
+    const report = database.db
+      .prepare(`SELECT r.assignment_revision, r.run_id,
+              max(json_extract(item.value,'$.allowCustom') = 0) AS closed
+              FROM worker_result r, json_each(r.items_json) item
+              WHERE r.id=? AND r.space_id=? AND r.environment_id=? AND r.thread_id=?
+                AND json_extract(item.value,'$.disposition.reference')=?
+              GROUP BY r.id`)
+      .get(sourceRef, spaceId, environmentId, threadId, action.id);
+    if (store.fleet.getEnvironment(environmentId)?.status === "retrying")
+      throw new EchoRpcError({
+        code: "unavailable",
+        reason: "The worker machine is offline. Nothing was sent. Reconnect and try again.",
+      });
+    if (
+      !report ||
+      !store.canAccessWorkerResult(
+        environmentId,
+        threadId,
+        spaceId,
+        Number(report.assignment_revision),
+        report.run_id as RunId,
+      )
+    )
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "The worker or its access changed. Check the original request before retrying.",
+      });
+
+    return report;
+  }
+
+  function requireReopenAccess(action: Action) {
+    if (action.spaceId && store.getSpace(action.spaceId)?.status !== "active")
+      throw new EchoRpcError({ code: "conflict", reason: "This Space is no longer active." });
+    const question = action.source === "engine" && action.dedupeKey.startsWith("report-question:");
+    const sent = database.db
+      .prepare("SELECT state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1")
+      .get(action.id);
+    // Retired can mean the worker moved after accepting an answer.
+    if (sent && (question || sent.state !== "retired"))
+      throw new EchoRpcError({
+        code: "conflict",
+        reason:
+          "An answer has been saved for delivery. Check its outcome before requesting a new decision.",
+      });
+    if (question) requireQuestionReport(action);
   }
 
   function guardActionCommit(action: Action, commit: RpcRequest["commit"]): RpcRequest["commit"] {
@@ -351,6 +414,22 @@ export function createActionHandlers({
   }
 
   return {
+    [ECHO_RPC_METHODS.actionsRecovery]({ payload }) {
+      const action = readAction(requireRpcString(payload, "actionId") as ActionId);
+      const offset = payload.offset ?? 0;
+      if (
+        !isWorkerRecovery(action) ||
+        typeof offset !== "number" ||
+        !Number.isSafeInteger(offset) ||
+        offset < 0
+      )
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose a worker recovery request and a valid page.",
+        });
+      return wakeDispatcher.inbox.recoveryPage(action, offset);
+    },
+
     async [ECHO_RPC_METHODS.actionsResolve]({ actor, method, payload, user }) {
       const actionId = requireRpcString(payload, "actionId") as ActionId;
       const resolution = payload.resolution;
@@ -391,6 +470,16 @@ export function createActionHandlers({
         throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
       }
       const coordinatorChoice = isReportDecision(action);
+      if (isRecoveryChoice(action) && (saveRuleText || !acceptsRecoveryChoice(action, resolution)))
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose whether to return the work for review or close the request.",
+        });
+      if (payload.recoveryVersion !== undefined && !isWorkerRecovery(action))
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Only worker recoveries have a recovery version.",
+        });
       const reportVersion = payload.reportVersion;
       if (
         reportVersion !== undefined &&
@@ -623,53 +712,6 @@ export function createActionHandlers({
           code: "unavailable",
           reason: "The target Project is no longer linked to this Space.",
         });
-      if (action.source === "engine" && action.dedupeKey.startsWith("report-question:")) {
-        const { environmentId, threadId, spaceId, sourceRef } = action;
-        if (!selectedOption && action.kind !== "input")
-          throw new EchoRpcError({
-            code: "invalid_input",
-            reason: "Choose one of the listed options.",
-          });
-        if (action.kind === "input") {
-          if (!environmentId || !threadId || !spaceId || !sourceRef)
-            throw new EchoRpcError({ code: "conflict", reason: "The worker request changed." });
-          // The persisted steps above define the form. Look up only the original
-          // ownership and the choice restriction on older, step-less Actions.
-          const report = database.db
-            .prepare(`SELECT r.assignment_revision, r.run_id,
-              max(json_extract(item.value,'$.allowCustom') = 0) AS closed
-              FROM worker_result r, json_each(r.items_json) item
-              WHERE r.id=? AND r.space_id=? AND r.environment_id=? AND r.thread_id=?
-                AND json_extract(item.value,'$.disposition.reference')=?
-              GROUP BY r.id`)
-            .get(sourceRef, spaceId, environmentId, threadId, action.id);
-          if (!action.steps.length && (hasAnswers || (!selectedOption && report?.closed === 1)))
-            throw new EchoRpcError({
-              code: "invalid_input",
-              reason: "Choose one of the listed options.",
-            });
-          if (store.fleet.getEnvironment(environmentId)?.status === "retrying")
-            throw new EchoRpcError({
-              code: "unavailable",
-              reason: "The worker machine is offline. Nothing was sent. Reconnect and try again.",
-            });
-          if (
-            !report ||
-            !store.canAccessWorkerResult(
-              environmentId,
-              threadId,
-              spaceId,
-              Number(report.assignment_revision),
-              report.run_id as RunId,
-            )
-          )
-            throw new EchoRpcError({
-              code: "conflict",
-              reason:
-                "The worker or its access changed. Check the original request before retrying.",
-            });
-        }
-      }
       // Validate consequential targets before recording consent. Recheck at dispatch.
       if (effectToRun && effectClassOf(effectToRun.kind) !== "steer") {
         if (effectToRun.kind === "open_pr" && !user.scopes.includes(AuthOrchestrationReadScope))
@@ -727,6 +769,9 @@ export function createActionHandlers({
               canonicalJson(payload.expectedDecision) !==
                 canonicalJson(reportDecisionContext(current)))) ||
           current.status !== action.status ||
+          current.source !== action.source ||
+          current.sourceRef !== action.sourceRef ||
+          current.dedupeKey !== action.dedupeKey ||
           current.payloadDigest !== action.payloadDigest ||
           canonicalJson(current.proposal) !== canonicalJson(action.proposal) ||
           canonicalJson(current.steps) !== canonicalJson(action.steps) ||
@@ -736,6 +781,24 @@ export function createActionHandlers({
             code: "conflict",
             reason: "The request changed. Refresh before answering.",
           });
+        if (current.source === "engine" && current.dedupeKey.startsWith("report-question:")) {
+          const report = requireQuestionReport(current);
+          if (
+            (current.kind !== "input" && !selectedOption) ||
+            (current.kind === "input" &&
+              !current.steps.length &&
+              (hasAnswers || (!selectedOption && report.closed === 1)))
+          ) {
+            throw new EchoRpcError({
+              code: "invalid_input",
+              reason: "Choose one of the listed options.",
+            });
+          }
+        }
+        // The user may be answering an older projection. Record precisely what
+        // they reviewed in the same transaction that changes the report queue.
+        if (isWorkerRecovery(current))
+          wakeDispatcher.inbox.recordRecoveryDecision(current, payload.recoveryVersion);
         // Check the whole set before saving a rule, answer, stop or wake. Per-row
         // checks below still guard every selected item, including on older clients.
         const reports =
@@ -891,10 +954,16 @@ export function createActionHandlers({
           !action.proposal &&
           !proposedGoalId &&
           !action.dedupeKey.startsWith("delivery:") &&
-          !action.dedupeKey.startsWith("worker-recovery:") &&
-          !action.dedupeKey.startsWith("route-recovery:")
+          !isRecoveryChoice(action)
         ) {
-          const forwardedMessage = formatResolutionForForwarding(action, resolution);
+          const targets = workerAnswerTargets(store, action);
+          if (!targets)
+            throw new EchoRpcError({
+              code: "conflict",
+              reason:
+                "The source report is unavailable or has changed. Nothing was sent. Refresh the Action before trying again.",
+            });
+          const forwardedMessage = formatResolutionForForwarding(action, resolution, targets);
           if (forwardedMessage) {
             if (!waitForWorker && action.environmentId && action.threadId) {
               const managed = store.getManagedThread(action.environmentId, action.threadId);
@@ -946,11 +1015,11 @@ export function createActionHandlers({
         const delivery = effectToRun
           ? deliveries.reserve(actor, updated, effectToRun, expectedDigest)
           : null;
-        if (action.dedupeKey.startsWith("route-recovery:") && action.sourceRef) {
-          if (selectedOption?.id === "retry") wakeDispatcher.inbox.resumeRoute(action.sourceRef);
+        if (isRouteRecovery(current)) {
+          if (selectedOption?.id === "retry") wakeDispatcher.inbox.routes.resumeRoute(current);
           else if (selectedOption?.id === "dismiss")
-            wakeDispatcher.inbox.acknowledge(
-              action.sourceRef,
+            wakeDispatcher.inbox.routes.acknowledge(
+              current,
               "User elected to stop coordination here.",
             );
           else
@@ -958,7 +1027,7 @@ export function createActionHandlers({
               code: "invalid_input",
               reason: "Choose how to handle the response.",
             });
-        } else if (action.dedupeKey.startsWith("worker-recovery:")) {
+        } else if (isWorkerRecovery(action)) {
           if (selectedOption?.id === "retry") wakeDispatcher.inbox.resume(action);
           else if (selectedOption?.id !== "dismiss")
             throw new EchoRpcError({
@@ -1041,11 +1110,7 @@ export function createActionHandlers({
           saved: receipt,
           delivery,
           pending: continuation,
-          resume:
-            unblocked ||
-            ((action.dedupeKey.startsWith("worker-recovery:") ||
-              action.dedupeKey.startsWith("route-recovery:")) &&
-              shouldContinue),
+          resume: unblocked || (isRecoveryChoice(action) && shouldContinue),
         };
       });
       if (delivery) void deliveries.dispatch(delivery);
@@ -1114,6 +1179,11 @@ export function createActionHandlers({
 
     [ECHO_RPC_METHODS.actionsDismiss]({ commit, actor, payload }) {
       const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (isRecoveryChoice(action))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Review the outstanding work and choose an option, or snooze this request.",
+        });
       if (action.status !== "open" && action.status !== "snoozed") {
         throw new EchoRpcError({
           code: "conflict",
@@ -1143,7 +1213,7 @@ export function createActionHandlers({
 
     async [ECHO_RPC_METHODS.actionsReopen]({ commit, actor, payload }) {
       const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
-      if (isResolvedRecovery(action))
+      if (isTerminalRecovery(action))
         throw new EchoRpcError({
           code: "conflict",
           reason: "This recovery decision already took effect.",
@@ -1184,15 +1254,7 @@ export function createActionHandlers({
           reason: "This delivery decision already took effect.",
         });
       }
-      const sent = database.db
-        .prepare("SELECT state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1")
-        .get(action.id);
-      if (sent && sent.state !== "retired")
-        throw new EchoRpcError({
-          code: "conflict",
-          reason:
-            "An answer has been saved for delivery. Check its outcome before requesting a new decision.",
-        });
+      requireReopenAccess(action);
       const goalId = proposedGoalIdForAction(action);
       if (
         goalId &&
@@ -1268,10 +1330,34 @@ export function createActionHandlers({
         }
       }
       return commit(() => {
+        const current = requireAction(action.id);
+        if (
+          current.status !== action.status ||
+          current.resolvedAt !== action.resolvedAt ||
+          current.deliveryId !== action.deliveryId ||
+          current.resolution?.stopItems?.length
+        )
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "The decision changed. Refresh before reopening.",
+          });
+        requireReopenAccess(current);
+        // Older versions allowed dismissing a recovery without a decision.
+        // Reopen only when this notice still owns at least one report.
+        if (
+          isTerminalRecovery(current) ||
+          (isWorkerRecovery(current) &&
+            (current.status !== "dismissed" ||
+              !wakeDispatcher.inbox.recoveryPage({ ...current, status: "open" }).reportCount))
+        )
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "This recovery request no longer has outstanding work.",
+          });
         const reopened = store.actions.updateAction(
           actor,
           {
-            ...requireAction(action.id),
+            ...current,
             status: "open",
             snoozedUntil: null,
             resolvedBy: null,
@@ -1288,6 +1374,12 @@ export function createActionHandlers({
 
     [ECHO_RPC_METHODS.actionsAttachSideChat]: clarifyAction,
 
+    [ECHO_RPC_METHODS.actionsWorkerContext]({ payload }) {
+      return workerQuestionContext(
+        store,
+        readAction(requireRpcString(payload, "actionId") as ActionId),
+      );
+    },
     [ECHO_RPC_METHODS.actionsAskFirst]: clarifyAction,
   } satisfies Partial<RpcHandlers>;
 }

@@ -3643,7 +3643,7 @@ describe("Orchestrator handoffs", () => {
       kind: "input",
       ask: "When to deploy?",
       summary: "Choose timing",
-      options: [{ id: "now", label: "Ship now" }],
+      options: [{ id: "now", label: "Ship now", hint: "Proceed with immediate deployment." }],
     })) as { actionId: string };
     await answer(actionId, "now");
     await engine.wakeDispatcher.flushScope(space.id);

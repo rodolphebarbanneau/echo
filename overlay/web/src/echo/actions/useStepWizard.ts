@@ -1,4 +1,4 @@
-import type { Action } from "@echo/contracts";
+import { collapseActionWhitespace, isPublicActionStep, type Action } from "@echo/contracts";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import type { useActionDrafts } from "./ActionReply";
 import { acceptsStepText, isStepDone, nextUnanswered } from "./actionSteps";
@@ -8,9 +8,11 @@ import { acceptsStepText, isStepDone, nextUnanswered } from "./actionSteps";
 export function useStepWizard(
   action: Action | null,
   drafts: ReturnType<typeof useActionDrafts>,
-  disabled: boolean,
+  navigationDisabled: boolean,
   onSubmit: (action: Action, answers: Record<string, string>) => Promise<void>,
+  waitingForFacts = false,
 ) {
+  const disabled = navigationDisabled || waitingForFacts;
   const steps = action?.steps ?? [];
   const { setStepIndex, steps: answers, stepDrafts, setStepDrafts } = drafts;
   // Enrichment can replace a multi-step request with a shorter form.
@@ -68,6 +70,7 @@ export function useStepWizard(
     current && acceptsStepText(current)
       ? {
           id: current.id,
+          waitingForFacts,
           questionId,
           text: draft?.text ?? "",
           placeholder:
@@ -97,7 +100,15 @@ export function useStepWizard(
     steps,
     questionId,
     questionRef,
-    questionIsTitle: steps.length === 1 && current?.question.trim() === action?.ask.trim(),
+    questionIsTitle:
+      steps.length === 1 &&
+      current !== undefined &&
+      isPublicActionStep(current) &&
+      (collapseActionWhitespace(current.question) === collapseActionWhitespace(action?.ask ?? "") ||
+        ((action?.source === "t3_request" || action?.source === "t3_workflow") &&
+          collapseActionWhitespace(action.ask).endsWith(
+            ` · ${collapseActionWhitespace(current.question)}`,
+          ))),
     stepIndex,
     current,
     answers,
@@ -105,6 +116,7 @@ export function useStepWizard(
     isLast,
     allStepsComplete,
     disabled,
+    navigationDisabled,
     secretConfirmed,
     setSecretConfirmed,
     pickWithFeedback,

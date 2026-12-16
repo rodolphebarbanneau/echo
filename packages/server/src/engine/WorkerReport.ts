@@ -1,19 +1,64 @@
 import {
+  isRepeatedDecisionText,
   validateWorkerReport,
+  type ActionId,
+  type EffectId,
+  type EnvironmentId,
+  type IsoDateTime,
+  type ProjectId,
   type ReportItemDecision,
+  type RunId,
+  type ThreadId,
   type WorkerReportV1,
 } from "@echo/contracts";
 import { sha256Hex } from "../recordIdentity.ts";
-import { redactCredentials } from "../redaction.ts";
-import { decisionQuestion, explicitDecisionRequest, isDraftContext } from "./WorkerQuestions.ts";
+import { isPrivateSetup, redactCredentials } from "../redaction.ts";
+import {
+  decisionQuestion,
+  explicitDecisionRequest,
+  isCompletionStatement,
+  isDraftContext,
+  isNegatedBlocker,
+  isNonOperationalTableHeader,
+  isOptionalContext,
+  isOptionalOffer,
+  isOwnerReturnHeading,
+  isOwnerReturnQuestion,
+  isPostCompletionOffer,
+  isReportedCopy,
+  isSimulatedOrRubricContext,
+  matchOwnerReturnPrefix,
+} from "./WorkerQuestions.ts";
 
 export const WORKER_REPORT_INSTRUCTION = [
   "Give a concise final result. When a result schema is available submit it with t3_submit_output for your current run.",
   "Otherwise end with a fenced echo-report JSON block.",
   'Use {"outcome":"completed|partial|blocked|failed","summary":"...","changes":[],"verification":[],"evidence":[],"decisions":[],"blockers":[],"nextSteps":[]}.',
   "List only remaining executable steps. In decisions, include only unanswered questions that require this user's input to continue. Use their language and name the choice and its consequence. Give related questions together with optional choices (question, options).",
+  "In structured results name each decision's subject, link evidenceKeys to its own supporting facts and give each option a consequence. Keep separate deliverables and their dependencies distinct even when the questions are identical. Reuse an existing answer unless new facts change the choice.",
   "Keep decisions empty for drafts, questions intended for other people, examples, recommendations, optional follow-ups, resolved choices and routine progress. Put context in the summary without repeating the questions. Use strings for the other lists. Never include secrets, raw logs or instructions to bypass approval. Report facts, never claim authorization.",
 ].join(" ");
+
+/** Stored with report_json, never copied wholesale to Action or item feeds. */
+export interface DecisionDetail {
+  readonly key?: string;
+  /** Omitted by older captures. Missing evidence cannot establish identity. */
+  readonly redacted?: boolean;
+  readonly subject?: string;
+  readonly facts: string[];
+  readonly consequences: { label: string; detail: string }[];
+  readonly previous?: { actionId: ActionId; stepId: string; change: string };
+}
+
+export interface ReportItemWaitTarget {
+  readonly effectId?: EffectId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly assignmentRevision: number;
+  readonly projectId?: ProjectId;
+  readonly runId?: RunId;
+  readonly startedAt: IsoDateTime;
+}
 
 export interface ReportItem {
   readonly id: string;
@@ -35,13 +80,17 @@ export interface ReportItem {
       | "delegated"
       | "verification"
       | "blocked"
+      | "waiting"
       | "handled"
       | "deferred"
       | "stopped";
     readonly reference?: string;
+    /** A replay can refer to a step whose ID belongs to an earlier run. */
+    readonly stepId?: string;
     readonly reason: string;
     readonly at: string;
     readonly until?: string;
+    readonly wait?: ReportItemWaitTarget;
   };
 }
 
@@ -80,70 +129,149 @@ export const unsafeCandidate =
 export const closedRequest =
   /(?:\b(?:no (?:further )?(?:action|choice|decision|confirmation|approval|input|preference)|no longer (?:waiting|need|require)|(?:do(?:es)? not|doesn.t|don.t) (?:need|require)|(?:decision|preference|approval|choice) (?:was |is |has been )?(?:recorded|confirmed|received|made|resolved|not (?:required|needed))|already (?:chose|selected|decided|approved))\b|(?:aucun(?:e)? (?:décision|confirmation|action)|plus besoin de|(?:décision|préférence) (?:a été |est )?(?:prise|confirmée|enregistrée)|déjà (?:choisi|décidé))|(?:no (?:hace falta|necesitamos)|ya (?:eligió|elegimos|decidimos))|(?:keine (?:entscheidung|bestätigung)|bereits entschieden))/iu;
 
-// Keep quoted material, examples and fenced code outside both extraction paths.
+export interface ProseLine {
+  readonly line: string;
+  readonly raw: string;
+  readonly offset: number;
+  readonly todo: boolean;
+  readonly tableBlocker?: boolean;
+  readonly postCompletion?: boolean;
+}
+
+const tableDelimiterRow =
+  /^\s*(?:\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?|:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?)\s*$/u;
+
+const bareBlockerBadge =
+  /^(?:blocked|blocker|bloqué[es]?|bloquead[oa]s?|blockiert)(?:\s*[!.:])?$/iu;
+
+const blockerHeaderColumn = /^(?:blockers?|blocages?|obstacles?|blocking(?: issues?)?)$/iu;
+
+const clearTableCell =
+  /^(?:none|n\/a|na|-|—|–|0|no|non|ok|ready|clear|pass(?:ed)?|green|done|resolved|aucun(?:e)?|néant|ras|pr[êe]t(?:e|s|es)?|résolu[es]?|terminé[es]?)$/iu;
+
+const categoryHeading =
+  /^(?:blockers?|decisions?(?: needed| required)?|questions?|open questions?|summary|status|operational status|release status|bilan|résumé|statut|état(?: opérationnel)?|overview|background|context|notes?|details?|findings?|results?)\s*:?$/iu;
+
+const todoHeading =
+  /^(?:remaining(?: work)?|to[- ]?do|next steps?|follow[- ]?ups?|outstanding|still to do|à faire)\s*:?$/iu;
+
+const horizontalRule = /^\s*(?:---+|\*\*\*+|___+)\s*$/u;
+
+const listMarker = /^(?:[-*+•]|\d+[.)])\s+(?:\[ \]\s*)?/u;
+
+const blockExampleLabel = /^(?:example|exemple|ejemplo|beispiel|sample|quote)\s*:$/iu;
+
+interface TableCell {
+  readonly text: string;
+  readonly raw: string;
+  readonly offset: number;
+}
+
+function parseTableRow(raw: string, lineOffset: number) {
+  const trimmedEnd = raw.replace(/\s+$/u, "");
+  let start = raw.length - raw.trimStart().length;
+  let end = trimmedEnd.length;
+  if (raw[start] === "|") start++;
+  if (end > start && raw[end - 1] === "|" && raw[end - 2] !== "\\") end--;
+  const cells: TableCell[] = [];
+  let cellStart = start;
+  for (let i = start; i <= end; i++) {
+    const atPipe = i < end && raw[i] === "|" && (i === 0 || raw[i - 1] !== "\\");
+    if (i === end || atPipe) {
+      let left = cellStart;
+      let right = i;
+      while (left < right && /\s/u.test(raw[left]!)) left++;
+      while (right > left && /\s/u.test(raw[right - 1]!)) right--;
+      const cellRaw = raw.slice(left, right);
+      cells.push({
+        text: cellRaw.replace(/\*\*/gu, "").trim(),
+        raw: cellRaw,
+        offset: lineOffset + left,
+      });
+      cellStart = i + 1;
+    }
+  }
+  const nonEmpty = cells.filter((cell) => cell.raw.length > 0);
+  const first = nonEmpty[0];
+  const last = nonEmpty.at(-1);
+  const innerOffset = first ? first.offset : lineOffset + start;
+  const innerRaw =
+    first && last
+      ? raw.slice(first.offset - lineOffset, last.offset - lineOffset + last.raw.length)
+      : "";
+  return { cells, innerRaw, innerOffset };
+}
+
+function splitSentences(line: string): { raw: string; start: number; end: number }[] {
+  const out: { raw: string; start: number; end: number }[] = [];
+  const push = (from: number, to: number) => {
+    let left = from;
+    let right = to;
+    while (left < right && /\s/u.test(line[left]!)) left++;
+    while (right > left && /\s/u.test(line[right - 1]!)) right--;
+    if (left < right) out.push({ raw: line.slice(left, right), start: left, end: right });
+  };
+  let segStart = 0;
+  let closeQuote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (closeQuote) {
+      if (ch === closeQuote) closeQuote = null;
+      continue;
+    }
+    if (ch === "“" || ch === "«" || ch === '"' || ch === "`") {
+      const target = ch === "“" ? "”" : ch === "«" ? "»" : ch;
+      if (line.indexOf(target, i + 1) > i) {
+        closeQuote = target;
+        continue;
+      }
+    }
+    if (ch === "." || ch === "!" || ch === "?" || ch === ";") {
+      const end = line.startsWith("**", i + 1) ? i + 3 : i + 1;
+      if (end === line.length || /\s/u.test(line[end]!)) {
+        push(segStart, end);
+        i = end - 1;
+        segStart = end;
+      }
+    }
+  }
+  push(segStart, line.length);
+  return out;
+}
+
+type BlockContext = {
+  readonly kind: "draft" | "fictional" | "optional";
+  readonly headingLevel: number | null;
+  hasBody: boolean;
+  sawBlankAfterBody: boolean;
+};
+
+// Keep quoted material, examples, drafts, fictional rubrics and fenced code outside both extraction paths.
 export function proseLines(
   text: string,
   skippedRequest?: () => void,
   purpose: "decisions" | "progress" = "decisions",
-) {
-  const lines: { line: string; raw: string; offset: number; todo: boolean }[] = [];
-  let code = false,
-    todo = false,
-    draft = false;
-  for (const match of text.matchAll(/[^\n]+|\n(?=\n)/gu)) {
-    const raw = match[0];
-    if (/^\s*(?:```|~~~)/u.test(raw)) {
-      code = !code;
-      continue;
-    }
-    if (
-      code ||
-      /^\s*\*\*(?:answer|réponse)(?:\*\*)?[ \t]*:/iu.test(raw) ||
-      /^\s*(?:>|(?:[-*+]|\d+[.)]) \[x\]|["“«`]|(?:example|exemple|ejemplo|beispiel|e\.g\.|sample|quote|answered|résolu|réponse|answer)\s*[: ,])/iu.test(
-        raw,
-      )
-    )
-      continue;
-    const line = raw
-      .trim()
-      .replace(/^#{1,6}\s+/u, "")
-      .replace(/^(?:[-*+•]|\d+[.)])\s+(?:\[ \]\s*)?/u, "");
-    const section = /^\s*#{1,6}\s/u.test(raw);
-    const heading = line.replace(/\*\*/gu, "").trim();
-    if (
-      /^(?:remaining(?: work)?|to[- ]?do|next steps?|follow[- ]?ups?|outstanding|still to do|à faire)\s*:?$/iu.test(
-        heading,
-      )
-    ) {
-      draft = false;
-      todo = true;
-      continue;
-    }
-    if (
-      section ||
-      /^(?:for you|pour toi|pour vous|your decision|ta décision|votre décision)\s*:/iu.test(heading)
-    )
-      draft = false;
-    const colon = heading.indexOf(":");
-    // “Drafted the agenda.” reports work, even though decision extraction
-    // must keep recipient questions in a draft out of the user's inbox.
-    const completedDraft = purpose === "progress" && colon < 0 && /^drafted\s+\S/iu.test(heading);
-    if (!completedDraft && isDraftContext(colon < 0 ? heading : heading.slice(0, colon + 1))) {
-      draft = draft || heading.endsWith(":") || section;
-      todo = false;
-      continue;
-    }
-    if (!line) {
-      todo = false;
-      draft = false;
-      continue;
-    }
-    if (draft) continue;
-    const base = match.index + raw.lastIndexOf(line);
-    const lineEnd = match.index + raw.length;
+): ProseLine[] {
+  const lines: ProseLine[] = [];
+  const entries = Array.from(text.matchAll(/[^\n]+|\n(?=\n)/gu), (m) => ({
+    raw: m[0],
+    index: m.index,
+  }));
+  let code = false;
+  let todo = false;
+  let sawCompletion = false;
+  let block: BlockContext | null = null;
+
+  const emitSentences = (
+    segment: string,
+    base: number,
+    lineEnd: number,
+    isTodo: boolean,
+    checkNextLineAnswer: boolean,
+  ) => {
     let answered = false;
-    for (const match of line.matchAll(/.+?(?:[.!?;](?:\*\*)?(?=\s+|$)|$)/gu)) {
-      const rawSentence = match[0].trim();
+    for (const part of splitSentences(segment)) {
+      const rawSentence = part.raw;
       const sentence = rawSentence.replace(/\*\*/gu, "");
       if (answered) {
         answered = false;
@@ -151,8 +279,9 @@ export function proseLines(
       }
       if (!sentence || /^["“«`]/u.test(sentence) || closedRequest.test(sentence)) continue;
       if (
+        checkNextLineAnswer &&
         sentence.endsWith("?") &&
-        match.index + match[0].length === line.length &&
+        part.end === segment.length &&
         /^\n[ \t]*(?:\*\*)?(?:answer|réponse)(?:\*\*)?[ \t]*:[ \t*]*[^\s*]/iu.test(
           text.slice(lineEnd),
         )
@@ -161,7 +290,7 @@ export function proseLines(
       if (
         sentence.endsWith("?") &&
         /^\s*(?:\*\*)?(?:yes|no|oui|non|sí|ja|nein|ya (?:eligió|elegimos|decidimos)|already|we (?:did|chose|decided)|answer|réponse|of course|because)\b/iu.test(
-          line.slice(match.index + match[0].length),
+          segment.slice(part.end),
         )
       ) {
         answered = true;
@@ -176,13 +305,357 @@ export function proseLines(
           skippedRequest?.();
         continue;
       }
+      const postCompletion = sawCompletion;
+      if (isCompletionStatement(sentence)) sawCompletion = true;
       lines.push({
         line: sentence,
         raw: rawSentence,
-        offset: base + match.index + match[0].indexOf(rawSentence),
-        todo: todo || /^\s*(?:[-*+]|\d+[.)]) \[ \]/u.test(raw),
+        offset: base + part.start,
+        todo: isTodo,
+        ...(postCompletion ? { postCompletion: true } : {}),
       });
     }
+  };
+
+  const emitTableBlocker = (rawSpan: string, offset: number) => {
+    const cleanText = rawSpan.replace(/\*\*/gu, "").trim();
+    if (!cleanText || closedRequest.test(cleanText) || isNegatedBlocker(cleanText)) return;
+    if (unsafeCandidate.test(cleanText)) {
+      skippedRequest?.();
+      return;
+    }
+    lines.push({
+      line: cleanText,
+      raw: rawSpan,
+      offset,
+      todo: false,
+      tableBlocker: true,
+    });
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const { raw } = entry;
+    if (/^\s*(?:```|~~~)/u.test(raw)) {
+      code = !code;
+      if (block) {
+        block.hasBody = true;
+        block.sawBlankAfterBody = false;
+      }
+      continue;
+    }
+    if (code) continue;
+
+    if (!raw.trim()) {
+      todo = false;
+      if (block && block.hasBody) block.sawBlankAfterBody = true;
+      continue;
+    }
+
+    if (horizontalRule.test(raw)) {
+      todo = false;
+      // A section separator ends both plain and Markdown draft sections.
+      block = null;
+      continue;
+    }
+
+    const atx = /^\s*(#{1,6})\s+(.*)$/u.exec(raw);
+    if (atx) {
+      const level = atx[1]!.length;
+      const bodyRaw = atx[2]!.replace(/\s+#+\s*$/u, "").trim();
+      const heading = bodyRaw.replace(/\*\*/gu, "").trim();
+      if (isOwnerReturnHeading(heading) || matchOwnerReturnPrefix(bodyRaw)) {
+        block = null;
+        todo = false;
+        sawCompletion = false;
+        const prefix = matchOwnerReturnPrefix(bodyRaw);
+        if (!prefix) continue;
+        const startInRaw = raw.indexOf(bodyRaw) + prefix.length;
+        let endInRaw = raw.indexOf(bodyRaw) + bodyRaw.length;
+        if (
+          prefix.startsWith("**") &&
+          !prefix.endsWith("**") &&
+          raw.slice(startInRaw, endInRaw).endsWith("**")
+        )
+          endInRaw -= 2;
+        const remainder = raw.slice(startInRaw, endInRaw).trim();
+        if (remainder) {
+          const offset = entry.index + raw.indexOf(remainder, startInRaw);
+          emitSentences(remainder, offset, entry.index + raw.length, false, true);
+        }
+        continue;
+      }
+      if (block) {
+        if (block.headingLevel !== null && level > block.headingLevel) {
+          block.hasBody = true;
+          block.sawBlankAfterBody = false;
+          continue;
+        }
+        block = null;
+      }
+      todo = false;
+      if (todoHeading.test(heading)) {
+        todo = true;
+        continue;
+      }
+      if (isDraftContext(heading)) {
+        block = { kind: "draft", headingLevel: level, hasBody: false, sawBlankAfterBody: false };
+        continue;
+      }
+      if (isSimulatedOrRubricContext(heading, true)) {
+        block = {
+          kind: "fictional",
+          headingLevel: level,
+          hasBody: false,
+          sawBlankAfterBody: false,
+        };
+        continue;
+      }
+      if (isOptionalContext(heading, true)) {
+        block = { kind: "optional", headingLevel: level, hasBody: false, sawBlankAfterBody: false };
+        continue;
+      }
+      if (categoryHeading.test(heading)) continue;
+      const bodyOffset = entry.index + raw.indexOf(bodyRaw);
+      emitSentences(bodyRaw, bodyOffset, entry.index + raw.length, false, true);
+      continue;
+    }
+
+    const trimmed = raw.trim();
+    const leadingWs = raw.length - raw.trimStart().length;
+    const listMatch = listMarker.exec(trimmed);
+    const isList = !!listMatch;
+    const isQuote = trimmed.startsWith(">");
+    const strippedStart = leadingWs + (listMatch ? listMatch[0].length : 0);
+    const strippedLine = trimmed.slice(listMatch ? listMatch[0].length : 0);
+    const heading = strippedLine.replace(/\*\*/gu, "").trim();
+
+    if (block) {
+      const ownerPrefix = !isQuote && !isList ? matchOwnerReturnPrefix(strippedLine) : null;
+      if (ownerPrefix || (!isQuote && !isList && isOwnerReturnHeading(heading))) {
+        block = null;
+        todo = false;
+        sawCompletion = false;
+        if (!ownerPrefix) continue;
+        const strippedStart = raw.indexOf(strippedLine);
+        const startInRaw = strippedStart + ownerPrefix.length;
+        let endInRaw = strippedStart + strippedLine.length;
+        if (
+          ownerPrefix.startsWith("**") &&
+          !ownerPrefix.endsWith("**") &&
+          raw.slice(startInRaw, endInRaw).endsWith("**")
+        )
+          endInRaw -= 2;
+        const remainder = raw.slice(startInRaw, endInRaw).trim();
+        if (remainder) {
+          const offset = entry.index + raw.indexOf(remainder, startInRaw);
+          emitSentences(remainder, offset, entry.index + raw.length, false, true);
+        }
+        continue;
+      }
+      if (
+        !isQuote &&
+        !isList &&
+        block.hasBody &&
+        categoryHeading.test(heading) &&
+        (block.headingLevel === null || block.kind === "fictional") &&
+        (heading.endsWith(":") || strippedLine.startsWith("**"))
+      ) {
+        block = null;
+        todo = false;
+        sawCompletion = false;
+        continue;
+      }
+      if (
+        block.headingLevel === null &&
+        block.sawBlankAfterBody &&
+        !isQuote &&
+        !isList &&
+        todoHeading.test(heading)
+      ) {
+        block = null;
+        todo = true;
+        continue;
+      }
+      if (
+        block.sawBlankAfterBody &&
+        !isQuote &&
+        !isList &&
+        (isOwnerReturnQuestion(heading) ||
+          (block.kind !== "draft" &&
+            /^(?:publication|deployment|publishing|release|la publication|le déploiement) (?:is blocked|est bloqu[ée]+)/iu.test(
+              heading,
+            )))
+      ) {
+        block = null;
+        todo = false;
+        sawCompletion = false;
+      } else {
+        block.hasBody = true;
+        // Allow a short hand-off paragraph between the document and a direct owner question.
+        if (isList || isQuote || heading.endsWith("?")) block.sawBlankAfterBody = false;
+        continue;
+      }
+    }
+
+    // Markdown table: inspect header + delimiter to skip fictional/rubric tables
+    // and extract operational rows cleanly.
+    const nextEntry = entries[i + 1];
+    if (!isQuote && raw.includes("|") && nextEntry && tableDelimiterRow.test(nextEntry.raw)) {
+      const header = parseTableRow(raw, entry.index);
+      let intro = i - 1;
+      while (intro >= 0 && !entries[intro]!.raw.trim()) intro--;
+      const nonOperational =
+        isNonOperationalTableHeader(header.cells.map((c) => c.text)) ||
+        (intro >= 0 &&
+          isSimulatedOrRubricContext(entries[intro]!.raw, true) &&
+          header.cells.some((cell) =>
+            /^(?:cas|case|scenario|scénario|situation|exemple|example)$/iu.test(cell.text),
+          ));
+      const blockerCols = new Set(
+        header.cells.flatMap((cell, idx) => (blockerHeaderColumn.test(cell.text) ? [idx] : [])),
+      );
+      let rowIndex = i + 2;
+      while (rowIndex < entries.length) {
+        const rowEntry = entries[rowIndex]!;
+        const rowTrimmed = rowEntry.raw.trim();
+        if (
+          !rowTrimmed ||
+          /^\s*(?:```|~~~|#{1,6}\s|>)/u.test(rowEntry.raw) ||
+          !rowEntry.raw.includes("|") ||
+          tableDelimiterRow.test(rowEntry.raw)
+        )
+          break;
+        if (!nonOperational) {
+          const parsedRow = parseTableRow(rowEntry.raw, rowEntry.index);
+          const hasBareBadge = parsedRow.cells.some((cell) => bareBlockerBadge.test(cell.text));
+          const hasBlockerColEntry = parsedRow.cells.some(
+            (cell, idx) =>
+              blockerCols.has(idx) &&
+              cell.text.length > 0 &&
+              !clearTableCell.test(cell.text) &&
+              !isNegatedBlocker(cell.text),
+          );
+          const rowHasDecision = parsedRow.cells.some(
+            (cell) => !!decisionQuestion(cell.text) || explicitDecisionRequest(cell.text),
+          );
+          if ((hasBareBadge || hasBlockerColEntry) && !rowHasDecision && parsedRow.innerRaw) {
+            emitTableBlocker(parsedRow.innerRaw, parsedRow.innerOffset);
+          } else {
+            for (let c = 0; c < parsedRow.cells.length; c++) {
+              const cell = parsedRow.cells[c]!;
+              if (!cell.text || clearTableCell.test(cell.text)) continue;
+              const nextCell = parsedRow.cells[c + 1];
+              if (
+                nextCell &&
+                bareBlockerBadge.test(nextCell.text) &&
+                !decisionQuestion(cell.text) &&
+                !explicitDecisionRequest(cell.text)
+              ) {
+                const spanRaw = rowEntry.raw.slice(
+                  cell.offset - rowEntry.index,
+                  nextCell.offset - rowEntry.index + nextCell.raw.length,
+                );
+                emitTableBlocker(spanRaw, cell.offset);
+                c++;
+                continue;
+              }
+              if (
+                bareBlockerBadge.test(cell.text) ||
+                (blockerCols.has(c) &&
+                  !decisionQuestion(cell.text) &&
+                  !explicitDecisionRequest(cell.text))
+              ) {
+                emitTableBlocker(cell.raw, cell.offset);
+                continue;
+              }
+              emitSentences(cell.raw, cell.offset, cell.offset + cell.raw.length, todo, false);
+            }
+          }
+        }
+        rowIndex++;
+      }
+      i = rowIndex - 1;
+      continue;
+    }
+
+    if (blockExampleLabel.test(heading)) {
+      block = { kind: "draft", headingLevel: null, hasBody: false, sawBlankAfterBody: false };
+      todo = false;
+      continue;
+    }
+
+    if (
+      /^\s*\*\*(?:answer|réponse)(?:\*\*)?[ \t]*:/iu.test(raw) ||
+      /^\s*(?:>|(?:[-*+]|\d+[.)]) \[x\]|["“«`]|(?:example|exemple|ejemplo|beispiel|sample|quote)\s*:|e\.g\.\s*[: ,]|(?:answered|résolu|réponse|answer)\s*[: ,])/iu.test(
+        raw,
+      )
+    )
+      continue;
+
+    if (todoHeading.test(heading)) {
+      todo = true;
+      continue;
+    }
+
+    const ownerPrefix = !isList ? matchOwnerReturnPrefix(strippedLine) : null;
+    if (ownerPrefix || (!isList && isOwnerReturnHeading(heading))) {
+      todo = false;
+      sawCompletion = false;
+      if (!ownerPrefix) continue;
+      const strippedStart = raw.indexOf(strippedLine);
+      const startInRaw = strippedStart + ownerPrefix.length;
+      let endInRaw = strippedStart + strippedLine.length;
+      if (
+        ownerPrefix.startsWith("**") &&
+        !ownerPrefix.endsWith("**") &&
+        raw.slice(startInRaw, endInRaw).endsWith("**")
+      )
+        endInRaw -= 2;
+      const remainder = raw.slice(startInRaw, endInRaw).trim();
+      if (remainder) {
+        const offset = entry.index + raw.indexOf(remainder, startInRaw);
+        emitSentences(remainder, offset, entry.index + raw.length, false, true);
+      }
+      continue;
+    }
+
+    const colon = heading.indexOf(":");
+    const isColonBlock = heading.endsWith(":");
+    const isStandaloneBold = /^\s*\*\*[^*]+\*\*\s*:?\s*$/u.test(raw) && !/[.?!]$/u.test(heading);
+    const opensBlock = !isList && (isColonBlock || isStandaloneBold);
+    // “Drafted the agenda.” reports work, even though decision extraction
+    // must keep recipient questions in a draft out of the user's inbox.
+    const completedDraft = purpose === "progress" && colon < 0 && /^drafted\s+\S/iu.test(heading);
+    const contextProbe = colon < 0 ? heading : heading.slice(0, colon + 1);
+    if (!completedDraft && isDraftContext(contextProbe)) {
+      if (opensBlock) {
+        block = { kind: "draft", headingLevel: null, hasBody: false, sawBlankAfterBody: false };
+      }
+      todo = false;
+      continue;
+    }
+    if (opensBlock && isSimulatedOrRubricContext(heading, true)) {
+      block = { kind: "fictional", headingLevel: null, hasBody: false, sawBlankAfterBody: false };
+      todo = false;
+      continue;
+    }
+    if (isOptionalContext(contextProbe, opensBlock)) {
+      if (opensBlock) {
+        block = { kind: "optional", headingLevel: null, hasBody: false, sawBlankAfterBody: false };
+      }
+      todo = false;
+      continue;
+    }
+    if (!strippedLine) continue;
+    const base = entry.index + strippedStart;
+    emitSentences(
+      strippedLine,
+      base,
+      entry.index + raw.length,
+      todo || /^\s*(?:[-*+]|\d+[.)]) \[ \]/u.test(raw),
+      true,
+    );
   }
   return lines;
 }
@@ -213,6 +686,7 @@ export function parseWorkerReport(
   const text = redactCredentials(reply.slice(0, 64_000));
   let overflow = truncated || reply.length > 64_000;
   const items: ReportItem[] = [];
+  const decisionDetails: Record<string, DecisionDetail> = {};
   const claims = {
     changes: [] as string[],
     verification: [] as string[],
@@ -245,7 +719,7 @@ export function parseWorkerReport(
       overflow = true;
       return;
     }
-    const id = itemKey(kind, description, options);
+    const id = extra.id ?? itemKey(kind, description, options);
     if (seen.has(id)) return id;
     if (items.length >= 32) {
       overflow = true;
@@ -302,6 +776,13 @@ export function parseWorkerReport(
       }
     }
     const ids = new Map<string, string>();
+    const evidence = new Map(
+      parsed.ok
+        ? parsed.report.evidence.map(({ key, description }) => [key, clean(description)] as const)
+        : [],
+    );
+    const safeDetail = (value: string) =>
+      !!value && !unsafeCandidate.test(value) && !isPrivateSetup(value);
     for (const [section, kind] of [
       ["decisions", "decision"],
       ["blockers", "blocker"],
@@ -315,7 +796,62 @@ export function parseWorkerReport(
           ? parsed.report.decisions.find((d) => d.key === info?.key)
           : undefined;
         const rec = decision?.recommendation;
+        const subject = clean(decision?.subject, 140);
+        const detail: DecisionDetail | undefined = decision && {
+          redacted:
+            (decision.subject !== undefined && !safeDetail(subject)) ||
+            (decision.context !== undefined && !safeDetail(clean(decision.context))) ||
+            decision.evidenceKeys.some((key) => !safeDetail(evidence.get(key) ?? "")) ||
+            decision.options.some(
+              (option) =>
+                option.consequence !== undefined && !safeDetail(clean(option.consequence)),
+            ),
+          ...(safeDetail(clean(decision.key)) && clean(decision.key) === decision.key
+            ? { key: decision.key }
+            : {}),
+          ...(safeDetail(subject) ? { subject } : {}),
+          facts: [
+            ...new Set(
+              [
+                clean(decision.context),
+                ...decision.evidenceKeys.map((key) => evidence.get(key) ?? "").sort(),
+              ].filter(
+                (value) =>
+                  safeDetail(value) && !isRepeatedDecisionText(value, [decision.question, subject]),
+              ),
+            ),
+          ],
+          consequences: decision.options
+            .flatMap((option) => {
+              const text = clean(option.consequence);
+              return safeDetail(text) &&
+                !isRepeatedDecisionText(text, [option.label, decision.question])
+                ? [{ label: clean(option.label), detail: text }]
+                : [];
+            })
+            .sort((a, b) => a.label.localeCompare(b.label)),
+        };
+        // A validated key is local to this report. Include it only in the item ID.
+        // Reusing an answer across reports always requires a separate scope and
+        // content check. Reordering the same labels or evidence changes neither.
+        const localId =
+          parsed.ok && info
+            ? "item_" +
+              sha256Hex(
+                JSON.stringify([
+                  kind,
+                  info.key,
+                  clean(info.question ?? info.text),
+                  decision?.options.map((option) => clean(option.label)).sort(),
+                  decision?.allowCustom,
+                  detail?.subject,
+                  detail?.facts,
+                  detail?.consequences,
+                ]),
+              ).slice(0, 20)
+            : undefined;
         const id = add(kind, entry, source, {
+          ...(localId ? { id: localId } : {}),
           ...(decision ? { allowCustom: decision.allowCustom } : {}),
           ...(rec && decision
             ? {
@@ -329,6 +865,7 @@ export function parseWorkerReport(
             ? { evidenceKeys: info.evidenceKeys.map((e: unknown) => clean(e)) }
             : {}),
         });
+        if (id && detail) decisionDetails[id] = detail;
         if (id && typeof info?.key === "string") ids.set(info.key, id);
       }
     }
@@ -362,8 +899,9 @@ export function parseWorkerReport(
     },
   );
   const context: string[] = [];
-  for (const { line, offset, todo, raw } of proseLines(prose)) {
-    const quote = decisionQuestion(line);
+  for (const { line, offset, todo, raw, tableBlocker, postCompletion } of proseLines(prose)) {
+    const quote =
+      postCompletion && isPostCompletionOffer(line) ? undefined : decisionQuestion(line);
     if (quote) {
       add("decision", quote, "prose", { offset: offset + Math.max(0, raw.indexOf(quote)) });
       context.push(line.slice(0, line.indexOf(quote)));
@@ -374,16 +912,20 @@ export function parseWorkerReport(
       continue;
     }
     if (
-      /^(?:blocked|blocker|waiting for|obtain .*credentials|requires? (?:access|approval|sign-in))\b/iu.test(
-        line,
-      )
+      tableBlocker ||
+      (!isNegatedBlocker(line) &&
+        /^(?:blocked|blocker|waiting for|obtain .*credentials|requires? (?:access|approval|sign-in))\b/iu.test(
+          line,
+        ))
     )
       add("blocker", line, "prose", { offset });
     else if (
-      todo ||
-      /^(?:add|deploy|test|implement|fix|investigate|run|verify|update|remove|check|review|migrate)\b/iu.test(
-        line,
-      )
+      !isOptionalOffer(line) &&
+      !isReportedCopy(line) &&
+      (todo ||
+        /^(?:add|deploy|test|implement|fix|investigate|run|verify|update|remove|check|review|migrate)\b/iu.test(
+          line,
+        ))
     )
       add("task", line, "prose", { offset });
     context.push(line);
@@ -427,6 +969,7 @@ export function parseWorkerReport(
   return {
     report: {
       summary,
+      ...(Object.keys(decisionDetails).length ? { decisionDetails } : {}),
       // Retain the full report for review. The Action should not quote a
       // recipient's draft or cut a repeated question off at the summary limit.
       ...(!main && items.some((item) => item.kind === "decision")

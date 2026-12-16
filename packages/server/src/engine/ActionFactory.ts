@@ -3,10 +3,12 @@ import {
   ActionOption,
   ActionStep,
   actionSummaryContext,
+  deriveProviderInputAsk,
   scopedThreadIdentityKey,
+  withoutWorkerContext,
   workerThreadTitle,
 } from "@echo/contracts";
-import { redactCredentials } from "../redaction.ts";
+import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import { failedWorkerSummary, failedWorkerTitle } from "./actionTitles.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
 import * as Schema from "effect/Schema";
@@ -99,7 +101,9 @@ export class ActionFactory {
     const source = event.type === "workflow_needs_input" ? "t3_workflow" : "t3_request";
     const reqKind = event.payload.kind === "approval" ? "approval" : "input";
     const steps =
-      reqKind === "input" && isActionSteps(event.payload.steps) ? event.payload.steps : [];
+      reqKind === "input" && isActionSteps(event.payload.steps)
+        ? event.payload.steps.map(withoutWorkerContext)
+        : [];
     const threadTitle = workerThreadTitle(String(event.payload.threadTitle ?? ""), event.threadId);
     const title =
       workerThreadTitle(String(event.payload.title ?? ""), event.threadId) ??
@@ -182,6 +186,10 @@ export class ActionFactory {
       });
     }
 
+    const safeSubject =
+      threadTitle && !isPrivateSetup(threadTitle) && redactCredentials(threadTitle) === threadTitle
+        ? threadTitle
+        : null;
     const ask = event.payload.incomplete
       ? "Loading worker request"
       : background
@@ -190,7 +198,20 @@ export class ActionFactory {
           ? "Check the waiting worker in T3"
           : userOnly
             ? "Continue in the worker thread"
-            : redactCredentials(title);
+            : redactCredentials(
+                reqKind === "input" && steps.length > 0
+                  ? deriveProviderInputAsk(
+                      {
+                        source,
+                        kind: reqKind,
+                        ask: title,
+                        steps,
+                        threadId: event.threadId,
+                      },
+                      { subject: safeSubject },
+                    )
+                  : title,
+              );
 
     const draft = {
       spaceId,

@@ -1,9 +1,4 @@
-import {
-  isReportDecision,
-  type Action,
-  type ActionResolution,
-  type ActionStep,
-} from "@echo/contracts";
+import type { Action, ActionResolution, ActionStep } from "@echo/contracts";
 import {
   ArrowLeftIcon,
   ArrowUpIcon,
@@ -34,6 +29,8 @@ import {
 import type { ActionSideChatController } from "./AskFirst";
 import { initialStepDrafts, stepAnswers, type StepDrafts } from "./actionSteps";
 import type { useStepWizard } from "./useStepWizard";
+import { isOrdinaryReviewDecision } from "./reportItems";
+import { WrittenReplyPreview } from "./ReportDecisionReceipt";
 
 interface Draft {
   readonly question: string;
@@ -217,7 +214,8 @@ export function ActionReply({
       : drafts.question
     : (step?.text ?? drafts.answer);
   const edit = asking ? drafts.setQuestion : (step?.edit ?? drafts.setAnswer);
-  const disabled = busy || blocked || (asking && (sideChat.loading || sideChat.paused));
+  const disabled =
+    busy || blocked || !!step?.waitingForFacts || (asking && (sideChat.loading || sideChat.paused));
   const submit = async () => {
     if (disabled) return;
     if (step) return step.advance();
@@ -266,7 +264,9 @@ export function ActionReply({
                   : sideChat.loading
                     ? ""
                     : "Ask about it first…"
-                : (step?.placeholder ?? "Answer in your own words…")
+                : step?.waitingForFacts
+                  ? "Worker details are needed to answer."
+                  : (step?.placeholder ?? "Answer in your own words…")
             }
             value={draft}
             disabled={disabled}
@@ -290,10 +290,8 @@ export function ActionReply({
           />
         </TextFieldDictationCover>
       </div>
-      {!asking && draft.trim() && isReportDecision(action) && (
-        <p className="px-4 pb-2 text-xs text-muted-foreground">
-          A written reply keeps follow-ups active. Choose an option to review what to stop.
-        </p>
+      {!asking && draft.trim() && isOrdinaryReviewDecision(action) && (
+        <WrittenReplyPreview action={action} />
       )}
       <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-visible px-2 pb-2">
         {onToggle && (
@@ -313,7 +311,7 @@ export function ActionReply({
                 size="icon-sm"
                 variant="ghost-muted"
                 aria-label="Previous question"
-                disabled={disabled || Boolean(speech?.blocksSubmission)}
+                disabled={busy || blocked || Boolean(speech?.blocksSubmission)}
                 onClick={step.back}
               >
                 <ArrowLeftIcon className="size-4" />

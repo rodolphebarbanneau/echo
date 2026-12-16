@@ -30,13 +30,41 @@ import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import { eventById } from "./WorkerJobs.ts";
 import type { WorkerJob, WorkerJobs } from "./WorkerJobs.ts";
 import type { analyzeEvidence } from "./WorkerAnalysis.ts";
-import { itemKey, type ReportItem, parseWorkerReport } from "./WorkerReport.ts";
+import {
+  itemKey,
+  type ReportItem,
+  type ReportItemWaitTarget,
+  parseWorkerReport,
+} from "./WorkerReport.ts";
 import { workerProgress } from "./WorkerProgress.ts";
+import { readRecovery, recordRecovery, type RecoveryMember } from "./WorkerRecovery.ts";
+import {
+  type AssistanceStatusReport,
+  isAssistanceViewDiagnostic,
+  isSupervisedAssistanceThread,
+} from "./assistanceDiagnostics.ts";
 import { routeWorkerDecisions } from "./WorkerDecisions.ts";
 import { RootRoutes, type RouteOptions } from "./RootRoutes.ts";
 import { decisionState } from "./WorkerDependencies.ts";
 import { correctCandidates } from "./WorkerCorrections.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
+import {
+  appendWaitReview,
+  checkItemWaitChurn,
+  evaluateRunWait,
+  resolveWaitTarget,
+  resolvedWaitRunId,
+  sameWaitTarget,
+  visibleWaitDisposition,
+  type RunWaitInput,
+} from "./WorkerWaits.ts";
+
+export interface AssistanceStatusCheck {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly assignmentRevision: number;
+  readonly status: AssistanceStatusReport;
+}
 
 interface ResultRow {
   id: FleetEventId;
@@ -239,6 +267,11 @@ export class WorkerInbox {
     const needsAnalysis = !stopped && report.analysisRequired;
     const details: Report = {
       ...report,
+      ...(prior?.decisionDetails
+        ? {
+            decisionDetails: { ...report.decisionDetails, ...prior.decisionDetails },
+          }
+        : {}),
       digest,
       hasProgress: prior?.hasProgress ?? false,
       coverage,
@@ -253,6 +286,7 @@ export class WorkerInbox {
       checks:
         prior?.checks ?? Object.fromEntries(checkIds.map((cid) => [cid, this.checkDigest(cid)])),
     };
+    const releasedWaitIds: string[] = [];
     this.store.atomic(() => {
       if (
         !details.hasProgress &&
@@ -266,7 +300,9 @@ export class WorkerInbox {
       const merged: ReportItem[] = old.filter((i) => i.id !== "review");
       for (const item of items) {
         const index = merged.findIndex(
-          (i) => i.id === item.id || itemKey(i.kind, i.text, i.options) === item.id,
+          (i) =>
+            i.id === item.id ||
+            (item.origin === "prose" && itemKey(i.kind, i.text) === itemKey(item.kind, item.text)),
         );
         if (index < 0) merged.push(item);
       }
@@ -301,8 +337,14 @@ export class WorkerInbox {
         },
       );
       if (needsAnalysis) this.jobs?.enqueue("analysis", event, spaceId, owner.revision);
+      releasedWaitIds.push(...this.reconcileRunWaitsFor(spaceId, id));
     });
     if (!stopped) this.schedule(this.row(spaceId, id)!);
+    for (const releasedId of releasedWaitIds) {
+      const refreshed = this.row(spaceId, releasedId);
+      if (refreshed && !refreshed.handled_at && this.actionable(refreshed).length)
+        this.schedule(refreshed);
+    }
   }
 
   jobs?: WorkerJobs;
@@ -514,6 +556,10 @@ export class WorkerInbox {
   read(spaceId: SpaceId, id: string) {
     const row = this.row(spaceId, id);
     if (!row) throw new Error("No worker report for this Space.");
+    // The paged worker summary must stay small. Supporting facts are
+    // sensitive, per-question data exposed via actionsWorkerContext only.
+    const { decisionDetails: _decisionDetails, ...report } = reportOf(row);
+    const source = this.ownsSource(row);
     return {
       resultId: row.id,
       revision: row.revision,
@@ -523,9 +569,21 @@ export class WorkerInbox {
       receivedAt: row.received_at,
       handledAt: row.handled_at,
       attempts: row.attempts,
-      ...reportOf(row),
-      ...(!this.ownsSource(row) ? { changes: [], verification: [], evidence: [] } : {}),
-      items: itemsOf(row),
+      ...report,
+      ...(!source ? { changes: [], verification: [], evidence: [] } : {}),
+      items: itemsOf(row).map((item) =>
+        item.disposition?.kind === "waiting"
+          ? {
+              ...item,
+              disposition: visibleWaitDisposition(
+                this.store,
+                this.dispatcher,
+                spaceId,
+                item.disposition,
+              ),
+            }
+          : item,
+      ),
     };
   }
 
@@ -572,7 +630,8 @@ export class WorkerInbox {
         this.owns(row) &&
         !row.handled_at &&
         // Keep the initial settlement notification, even during analysis.
-        (!row.wake_id || this.actionable(row).length > 0))
+        ((!row.wake_id && !itemsOf(row).some((i) => i.disposition?.kind === "waiting")) ||
+          this.actionable(row).length > 0))
     );
   }
 
@@ -713,16 +772,33 @@ export class WorkerInbox {
     });
   }
 
+  private isDiagnosticBlocker(row: ResultRow, item: ReportItem) {
+    return (
+      item.kind === "blocker" &&
+      isAssistanceViewDiagnostic(item.text, item.options) &&
+      isSupervisedAssistanceThread(this.store, row.space_id, row.environment_id, row.thread_id)
+    );
+  }
+
   private prerequisiteState(row: ResultRow, item: ReportItem | undefined) {
     if (!item) return "review";
     const outcome = item.disposition;
-    if (!outcome || outcome.kind === "deferred" || outcome.kind === "blocked") return "waiting";
+    if (
+      !outcome ||
+      outcome.kind === "deferred" ||
+      outcome.kind === "blocked" ||
+      outcome.kind === "waiting"
+    )
+      return "waiting";
     // A user stop is item-specific. Unselected dependants need review, and
     // must not be executed or silently closed by this prerequisite.
     if (outcome.kind === "stopped")
       return item.userDecisions?.at(-1)?.operation === "stop" ? "review" : "stopped";
+    // Only a verified, visible helper view can satisfy a display prerequisite.
+    // General report review is still never proof that work was performed.
+    if (outcome.kind === "handled" && this.isDiagnosticBlocker(row, item)) return "ready";
     if (outcome.kind === "action")
-      return decisionState(this.store, row.space_id, outcome.reference, item.id);
+      return decisionState(this.store, row.space_id, outcome.reference, outcome.stepId ?? item.id);
     if (outcome.kind === "verification") {
       const check = this.store.goals.getCheck(outcome.reference as GoalCheckId);
       return check?.met &&
@@ -785,15 +861,85 @@ export class WorkerInbox {
     });
   }
 
-  private recheckDependencies(row: ResultRow) {
+  private reconcileWaitingItems(row: ResultRow, onlyChild?: ResultRow) {
     const items = itemsOf(row);
+    let changed = false;
+    let anyArrived = false;
+    const extraReviews: ReportItem[] = [];
+    const updated = items.map((item) => {
+      if (item.disposition?.kind !== "waiting") return item;
+      const wait = item.disposition.wait;
+      if (!wait) {
+        changed = true;
+        const { disposition: _, ...pending } = item;
+        return pending;
+      }
+      if (onlyChild) {
+        if (
+          wait.environmentId !== onlyChild.environment_id ||
+          wait.threadId !== onlyChild.thread_id ||
+          wait.assignmentRevision !== onlyChild.assignment_revision
+        )
+          return item;
+        if (wait.effectId && !wait.runId) {
+          this.store.workerCapture.reconcileCommand(wait.effectId);
+        }
+        if (resolvedWaitRunId(this.store, wait) !== onlyChild.run_id) return item;
+      }
+      const evaluation = evaluateRunWait(
+        this.store,
+        this.dispatcher,
+        row.space_id,
+        wait,
+        onlyChild,
+      );
+      if (evaluation.kind === "waiting") return item;
+      changed = true;
+      if (evaluation.kind === "arrived") {
+        anyArrived = true;
+      } else {
+        appendWaitReview(items, extraReviews, wait, evaluation);
+      }
+      const { disposition: _, ...pending } = item;
+      return pending;
+    });
+    if (!changed) return row;
+    this.saveItems(row, [...updated, ...extraReviews], anyArrived);
+    return this.row(row.space_id, row.id);
+  }
+
+  private reconcileRunWaitsFor(spaceId: SpaceId, childId: string) {
+    const child = this.db
+      .prepare("SELECT * FROM worker_result WHERE space_id=? AND id=?")
+      .get(spaceId, childId) as unknown as ResultRow | undefined;
+    if (!child) return [];
+    const candidates = this.db
+      .prepare(
+        `SELECT * FROM worker_result
+         WHERE space_id=? AND handled_at IS NULL AND id<>? AND instr(items_json, '"waiting"') > 0
+         ORDER BY received_at, rowid`,
+      )
+      .all(spaceId, childId) as unknown as ResultRow[];
+    const released: string[] = [];
+    for (const candidate of candidates) {
+      if (!this.owns(candidate)) continue;
+      const next = this.reconcileWaitingItems(candidate, child);
+      if (next && next !== candidate) released.push(candidate.id);
+    }
+    return released;
+  }
+
+  private recheckDependencies(row: ResultRow) {
+    const current = this.reconcileWaitingItems(row);
+    if (!current) return null;
+    const items = itemsOf(current);
     let changed = false;
     const updated = items.map((item) => {
       const blocked = item.disposition?.kind === "blocked";
       if (!blocked && (!item.dependsOn?.length || !isPending(item))) return item;
       const state = blocked
-        ? decisionState(this.store, row.space_id, item.disposition?.reference)
-        : this.prerequisites(row, items, item);
+        ? decisionState(this.store, current.space_id, item.disposition?.reference)
+        : this.prerequisites(current, items, item);
       if (state === "stopped") {
         changed = true;
         return {
@@ -810,9 +956,9 @@ export class WorkerInbox {
       const { disposition: _, ...pending } = item;
       return pending;
     });
-    if (!changed) return row;
-    this.saveItems(row, updated);
-    return this.row(row.space_id, row.id);
+    if (!changed) return current;
+    this.saveItems(current, updated);
+    return this.row(current.space_id, current.id);
   }
 
   operationSource(spaceId: SpaceId, resultId: string, itemId: string) {
@@ -875,7 +1021,10 @@ export class WorkerInbox {
         return false;
     } else if (
       row.handled_at ||
-      (outcome && outcome.kind !== "deferred" && outcome.kind !== "blocked")
+      (outcome &&
+        outcome.kind !== "deferred" &&
+        outcome.kind !== "blocked" &&
+        outcome.kind !== "waiting")
     )
       return false;
     if (
@@ -891,6 +1040,12 @@ export class WorkerInbox {
         WHERE result_id=? AND item_id=? AND space_id=? AND owner_revision=?
         AND state NOT IN ('failed','refused','worker_failed') LIMIT 1`)
       .get(row.id, item.id, row.space_id, row.assignment_revision);
+  }
+
+  hasSupervisedDependency(spaceId: SpaceId, actionId: ActionId) {
+    return this.dependencyRows(spaceId, actionId).some((row) =>
+      isSupervisedAssistanceThread(this.store, spaceId, row.environment_id, row.thread_id),
+    );
   }
 
   private dependencyRows(spaceId: SpaceId, actionId: ActionId) {
@@ -979,7 +1134,7 @@ export class WorkerInbox {
       action !== undefined &&
       ((item.disposition?.kind === "blocked" && item.disposition.reference === action.id) ||
         item.userDecisions?.some((decision) => decision.actionId === action.id) ||
-        (wasReleased(row, item) && this.canStop(row, item, action)));
+        Boolean(wasReleased(row, item)));
     const matches = action
       ? (row: ResultRow) => {
           if (!includePending && !released?.has(row.id) && !row.items_json.includes(action.id))
@@ -1045,11 +1200,22 @@ export class WorkerInbox {
                   return {
                     ...item,
                     canStop,
-                    ...(canStop && wasReleased(row, item) ? { linkedToDecision: true } : {}),
+                    ...(wasReleased(row, item) ? { linkedToDecision: true } : {}),
                   };
                 })
                 .filter((item) => !includePending || (item.canStop && !linked(row, item)))
                 .map((item) => {
+                  if (item.disposition?.kind === "waiting") {
+                    return {
+                      ...item,
+                      disposition: visibleWaitDisposition(
+                        this.store,
+                        this.dispatcher,
+                        row.space_id,
+                        item.disposition,
+                      ),
+                    };
+                  }
                   if (item.disposition?.kind === "delegated") {
                     const receipt = this.db
                       .prepare(
@@ -1151,7 +1317,7 @@ export class WorkerInbox {
       row.revision !== selection.revision ||
       !ids.size ||
       ids.size !== selection.itemIds.length ||
-      (operation === "restart" && ids.size !== 1)
+      (operation === "restart" && (linkedOnly || ids.size !== 1))
     )
       throw conflict();
     const decision: ReportItemDecision = {
@@ -1159,6 +1325,7 @@ export class WorkerInbox {
       optionId: option.id,
       label: cutUtf16Safe(redactCredentials(option.label), 520),
       operation,
+      phase: linkedOnly ? "initial" : "later",
       at: nowIso(),
     };
     const recoveries = new Set<ActionId>();
@@ -1211,11 +1378,15 @@ export class WorkerInbox {
     reference?: string,
     revision?: number,
     relatedItemIds: readonly string[] = [],
+    run?: RunWaitInput,
+    viewer?: AssistanceStatusCheck,
   ) {
     const row = this.row(spaceId, id);
     if (!row || !reason.trim()) throw new Error("A current worker result and reason are required.");
     if (kind === "stopped" || kind === "restart")
       throw new Error("Only a user can stop or restart a report item.");
+    if (run !== undefined && kind !== "waiting")
+      throw new Error("The run target is only valid with outcome waiting.");
     const items = itemsOf(row);
     const item = items.find((i) => i.id === itemId);
     if (!item) throw new Error("Unknown report item.");
@@ -1225,6 +1396,7 @@ export class WorkerInbox {
     if (kind === "action" && dependency) kind = "blocked";
     // One report can contain many observations about the same decision.
     // Batch only bookkeeping. Proof and execution receipts remain one-to-one.
+    const isDiagnosticBlocker = (candidate: ReportItem) => this.isDiagnosticBlocker(row, candidate);
     const ids = new Set([itemId, ...relatedItemIds]);
     const group = items.filter((candidate) => ids.has(candidate.id));
     if (
@@ -1234,12 +1406,13 @@ export class WorkerInbox {
         group.length !== ids.size ||
         !group.every((candidate) =>
           kind === "handled"
-            ? candidate.kind === "review"
-            : kind === "blocked" && (candidate.kind === "task" || candidate.kind === "blocker"),
+            ? candidate.kind === "review" || isDiagnosticBlocker(candidate)
+            : (kind === "blocked" || kind === "waiting") &&
+              (candidate.kind === "task" || candidate.kind === "blocker"),
         ))
     )
       throw new Error(
-        "Group distinct review items with handled or dependent tasks and blockers with blocked. Include the current revision.",
+        "Group distinct review items with handled or dependent tasks and blockers with blocked or waiting. Include the current revision.",
       );
     const report = reportOf(row);
     if (!group.every(isPending)) {
@@ -1248,20 +1421,32 @@ export class WorkerInbox {
         group.every(
           (candidate) =>
             candidate.disposition?.kind === kind &&
-            candidate.disposition.reference === reference &&
+            (kind === "waiting"
+              ? sameWaitTarget(candidate.disposition, reference, run)
+              : candidate.disposition.reference === reference) &&
             candidate.disposition.reason === cutUtf16Safe(redactCredentials(reason), 500),
         )
       )
-        return { itemId, disposition: item.disposition, revision: row.revision };
+        return {
+          itemId,
+          disposition: visibleWaitDisposition(
+            this.store,
+            this.dispatcher,
+            spaceId,
+            item.disposition,
+          ),
+          revision: row.revision,
+        };
       throw new Error("Disposition conflict. Read the current report.");
     }
     if (revision !== undefined && revision !== row.revision)
       throw new Error("Stale worker report. Read the current revision.");
     if (group.some(needsAnalysis) && this.awaitingAnalysis(row))
       throw new Error("Wait for analysis before accounting for this item.");
+    const diagnosticHandled = isDiagnosticBlocker(item);
     if (
       kind === "handled" &&
-      (item.kind !== "review" ||
+      ((item.kind !== "review" && (!diagnosticHandled || revision === undefined)) ||
         reason.trim().length < 12 ||
         /^(?:handled|done|reviewed|checked|complete|ok)[.! ]*$/iu.test(reason.trim()) ||
         (ids.has("review") &&
@@ -1274,14 +1459,33 @@ export class WorkerInbox {
                 report.analysis === "unavailable")))))
     )
       throw new Error(
-        item.kind !== "review"
+        item.kind !== "review" && !diagnosticHandled
           ? "Link this item to a decision, its own delegation receipt or a verified check. Only reviews can be marked handled."
-          : "Link outstanding work first. For a partial report, inspect the source and include the latest revision and a specific reason. Closing review does not verify a Goal.",
+          : diagnosticHandled
+            ? "Include the current revision and a specific reason describing the verified shared-view status."
+            : "Link outstanding work first. For a partial report, inspect the source and include the latest revision and a specific reason. Closing review does not verify a Goal.",
       );
+    if (
+      kind === "handled" &&
+      group.some(isDiagnosticBlocker) &&
+      (!viewer ||
+        viewer.environmentId !== row.environment_id ||
+        viewer.threadId !== row.thread_id ||
+        viewer.assignmentRevision !== row.assignment_revision ||
+        viewer.status.state !== "active" ||
+        !viewer.status.visible ||
+        viewer.status.controlOwner !== "agent")
+    ) {
+      throw new Error(
+        "Echo couldn’t verify an active shared view under helper control. Check assistanceStatus and keep the blocker open or link a genuine user decision.",
+      );
+    }
     if (kind === "deferred" && (item.deferrals ?? 0) >= 2)
       throw new Error("Deferral limit reached. Record a concrete dependency.");
-    if (!reference && kind !== "handled" && kind !== "deferred")
+    if (!reference && kind !== "handled" && kind !== "deferred" && kind !== "waiting")
       throw new Error("Reference the outcome for this item.");
+    let waitTarget: ReportItemWaitTarget | undefined;
+    let waitIsReentry = false;
     if (kind === "action" || kind === "blocked") {
       const action = this.store.actions.getAction(reference as ActionId);
       const currentDecision =
@@ -1364,13 +1568,29 @@ export class WorkerInbox {
           .get(row.source_event_id, check.id, this.checkDigest(check.id), check.proofAt)
       )
         throw new Error("A current verification is required.");
+    } else if (kind === "waiting") {
+      if (!dependency || revision === undefined || reason.trim().length < 12 || row.handled_at) {
+        throw new Error(
+          "Wait only for pending tasks or blockers using the current report revision and a specific reason.",
+        );
+      }
+      waitTarget = resolveWaitTarget(this.store, this.dispatcher, spaceId, reference, run);
+      waitIsReentry = checkItemWaitChurn(
+        this.store,
+        row.id,
+        row.source_event_id,
+        group.map((candidate) => candidate.id),
+        waitTarget,
+      ).isReentry;
     } else if (kind !== "handled" && kind !== "deferred") throw new Error("Unknown disposition.");
+    const normalizedReference = kind === "waiting" ? waitTarget?.effectId : reference;
     const disposition: NonNullable<ReportItem["disposition"]> = {
       kind,
       reason: cutUtf16Safe(redactCredentials(reason), 500),
       at: nowIso(),
-      ...(reference ? { reference } : {}),
+      ...(normalizedReference ? { reference: normalizedReference } : {}),
       ...(kind === "deferred" ? { until: isoAt(epochMillis() + 15 * 60_000) } : {}),
+      ...(waitTarget ? { wait: waitTarget } : {}),
     };
     const updated = items.map((i) =>
       ids.has(i.id)
@@ -1381,20 +1601,115 @@ export class WorkerInbox {
           }
         : i,
     );
-    this.store.atomic(() => this.saveItems(row, updated, kind !== "deferred"));
-    return { itemId, disposition, revision: row.revision + 1 };
+    this.store.atomic(() => this.saveItems(row, updated, kind !== "deferred" && !waitIsReentry));
+    return {
+      itemId,
+      disposition: visibleWaitDisposition(this.store, this.dispatcher, spaceId, disposition),
+      revision: row.revision + 1,
+    };
   }
 
-  private recoveryRows(spaceId: SpaceId, actionId: ActionId) {
-    const rows = this.db
+  private linkedRecoveryRows(spaceId: SpaceId, actionId: ActionId) {
+    return this.db
       .prepare(`SELECT r.* FROM worker_result r
       WHERE space_id=? AND EXISTS (SELECT 1 FROM json_each(r.items_json)
         WHERE json_extract(value,'$.disposition.kind')='action'
-          AND json_extract(value,'$.disposition.reference')=?)`)
+          AND json_extract(value,'$.disposition.reference')=?) ORDER BY r.id`)
       .all(spaceId, actionId) as unknown as ResultRow[];
+  }
+
+  private recoveryRows(spaceId: SpaceId, actionId: ActionId) {
     // Keep the entire batch through a disconnect. Closing the notice while
     // skipping an offline report would leave its items linked to a dead Action.
-    return rows.filter((row) => this.owns(row, "recovery"));
+    return this.linkedRecoveryRows(spaceId, actionId).filter((row) => this.owns(row, "recovery"));
+  }
+
+  // A read grant or Project link can return without a change of assignment.
+  // Retain a pointer, never the contents or a decision about undisclosed work.
+  private holdExcludedReports(action: Action) {
+    if (!action.spaceId) return;
+    for (const row of this.linkedRecoveryRows(action.spaceId, action.id)) {
+      if (this.owns(row, "recovery")) continue;
+      const owner = this.store.getThreadAssignment(row.environment_id, row.thread_id);
+      if (owner?.spaceId === action.spaceId && owner.revision === row.assignment_revision)
+        this.db
+          .prepare("INSERT OR IGNORE INTO worker_recovery_hold VALUES (?,?)")
+          .run(action.id, row.id);
+    }
+  }
+
+  private restoreHeldReports() {
+    const held = this.db
+      .prepare(`SELECT h.action_id, r.* FROM worker_recovery_hold h
+      JOIN worker_result r ON r.id=h.result_id JOIN space s ON s.id=r.space_id
+      WHERE s.status='active' ORDER BY r.id`)
+      .all() as unknown as (ResultRow & { action_id: ActionId })[];
+    for (const row of held) {
+      const owner = this.store.getThreadAssignment(row.environment_id, row.thread_id);
+      const assigned =
+        owner?.spaceId === row.space_id && owner.revision === row.assignment_revision;
+      if (assigned && !this.owns(row)) continue;
+      this.store.atomic(() => {
+        this.db
+          .prepare("DELETE FROM worker_recovery_hold WHERE action_id=? AND result_id=?")
+          .run(row.action_id, row.id);
+        if (!assigned) return;
+        const fresh = this.row(row.space_id, row.id);
+        if (
+          fresh &&
+          itemsOf(fresh).some(
+            (item) =>
+              item.disposition?.kind === "action" && item.disposition.reference === row.action_id,
+          )
+        )
+          this.groupRecovery(row.space_id, [fresh], row.action_id);
+      });
+    }
+  }
+
+  private recoveryMembers(action: Action): RecoveryMember[] {
+    if (!action.spaceId || (action.status !== "open" && action.status !== "snoozed")) return [];
+    return this.recoveryRows(action.spaceId, action.id).map((row) => {
+      const report = reportOf(row);
+      const items = itemsOf(row);
+      const linked = items.filter(
+        (item) => item.disposition?.kind === "action" && item.disposition.reference === action.id,
+      );
+      const review = linked.find((item) => item.id === "review");
+      const remaining = linked.filter((item) => item.id !== "review");
+      return {
+        resultId: row.id,
+        environmentId: row.environment_id,
+        threadId: row.thread_id,
+        runId: row.run_id,
+        assignment: row.assignment_revision,
+        projectId: (report.projectId ?? null) as ProjectId | null,
+        title: report.title,
+        ...(review ? { review: review.text } : {}),
+        summary:
+          !remaining.length &&
+          items.some((item) => item.userDecisions?.at(-1)?.operation === "stop")
+            ? "Review the remaining observations without retrying stopped work."
+            : report.summary,
+        items: remaining.map(({ id, kind, text, options, dependsOn }) => ({
+          id,
+          kind,
+          text,
+          ...(options ? { options } : {}),
+          ...(dependsOn ? { dependsOn } : {}),
+        })),
+        unavailable: !this.owns(row),
+      };
+    });
+  }
+
+  recoveryPage(action: Action, offset = 0) {
+    return readRecovery(this.store, action, this.recoveryMembers(action), offset);
+  }
+
+  recordRecoveryDecision(action: Action, version: unknown) {
+    recordRecovery(this.store, action, this.recoveryMembers(action), version);
+    this.holdExcludedReports(action);
   }
 
   // Reconcile inside the decision transaction. Periodic recovery skips reports
@@ -1451,7 +1766,11 @@ export class WorkerInbox {
     change?: { actor: string; decision: ReportItemDecision; itemIds: readonly string[] },
   ) {
     const done = items.every(
-      (i) => i.disposition && i.disposition.kind !== "deferred" && i.disposition.kind !== "blocked",
+      (i) =>
+        i.disposition &&
+        i.disposition.kind !== "deferred" &&
+        i.disposition.kind !== "blocked" &&
+        i.disposition.kind !== "waiting",
     );
     this.store.commit(
       change?.actor ?? "system:worker_report",
@@ -1586,18 +1905,32 @@ export class WorkerInbox {
       const failed = result.outcome === "failed" || result.nativeStatus === "failed";
       this.store.atomic(() => {
         const items = itemsOf(row);
-        const review = items.findIndex((i) => i.id === reviewId && !i.disposition);
-        if (review !== -1) items.splice(review, 1);
-        if (!stopped && !failed) {
-          if (review !== -1) this.saveItems(row, items);
-          return;
-        }
-        const index = items.findIndex(
-          (i) =>
-            i.id === entry.item_id &&
-            i.disposition?.kind === "delegated" &&
-            i.disposition.reference === entry.id,
-        );
+        const review = items.findIndex((i) => i.kind === "review" && i.id === reviewId);
+        const disposition = items[review]?.disposition;
+        const notice =
+          disposition?.kind === "action" && disposition.reference
+            ? this.store.actions.getAction(disposition.reference as ActionId)
+            : null;
+        // A missing receipt may already be awaiting a human decision. Retire
+        // only that live warning, preserving ordinary links and past decisions.
+        const recovery =
+          notice?.source === "engine" &&
+          notice.spaceId === row.space_id &&
+          notice.dedupeKey.startsWith("worker-recovery:") &&
+          (notice.status === "open" || notice.status === "snoozed")
+            ? notice.id
+            : null;
+        const retire = review !== -1 && (!disposition || recovery !== null);
+        if (retire) items.splice(review, 1);
+        const index =
+          stopped || failed
+            ? items.findIndex(
+                (i) =>
+                  i.id === entry.item_id &&
+                  i.disposition?.kind === "delegated" &&
+                  i.disposition.reference === entry.id,
+              )
+            : -1;
         if (index !== -1) {
           const { disposition: _, ...item } = items[index]!;
           items[index] = stopped
@@ -1611,7 +1944,11 @@ export class WorkerInbox {
                 },
               }
             : item;
-          this.saveItems(row, items);
+        }
+        if (retire || index !== -1) this.saveItems(row, items);
+        if (recovery) this.refreshRecovery(row.space_id, recovery);
+        if (!stopped && !failed) return;
+        if (index !== -1) {
           this.db
             .prepare("UPDATE worker_result SET attempts=0,wake_id=NULL WHERE id=?")
             .run(row.id);
@@ -1623,55 +1960,22 @@ export class WorkerInbox {
     }
   }
 
-  private recoveryDetails(reports: ResultRow[], previous: Action | null, includePending: boolean) {
-    const visible = reports.filter((row) => this.owns(row));
-    const single = reports.length === 1 ? visible[0] : undefined;
-    const report = single && reportOf(single);
+  // Never publish report text or thread pointers through replayable deltas.
+  // Titles and the detailed list are loaded with live access checks.
+  private recoveryDetails(count: number) {
     return {
-      checkId: report?.checkIds.length === 1 ? report.checkIds[0]! : null,
-      environmentId: single?.environment_id ?? null,
-      threadId: single?.thread_id ?? null,
-      sourceRef: visible[0]?.id ?? null,
-      ask: report
-        ? "Resume work on “" + report.title + "”?"
-        : reports.length === 1
-          ? "Resume work on the remaining worker report?"
-          : "Resume work on " + reports.length + " worker reports?",
+      checkId: null,
+      environmentId: null,
+      threadId: null,
+      sourceRef: null,
+      ask: `Review unfinished work from ${count === 1 ? "one report" : count + " reports"}?`,
       summary:
-        "The Orchestrator received the reports but left work unassigned. Resume to review the next steps without repeating previous commands." +
-        (visible.length < reports.length
-          ? " Reports from offline machines will wait for reconnection."
-          : "") +
-        (visible.length > 5 ? " Showing 5 of " + reports.length + " reports." : ""),
-      evidence: visible.slice(0, 5).map((row) => {
-        const info = reportOf(row);
-        const items = itemsOf(row);
-        const outstanding = new Set(includePending ? this.actionable(row, items) : []);
-        const remaining = items.filter(
-          (item) =>
-            item.id !== "review" &&
-            (outstanding.has(item) || (previous && item.disposition?.reference === previous.id)),
-        );
-        return {
-          kind: "excerpt" as const,
-          title: info.title,
-          markdown: remaining.length
-            ? remaining
-                .slice(0, 8)
-                .map((item) => "- " + cutUtf16Safe(item.text, 240))
-                .join("\n")
-            : items.some((item) => item.userDecisions?.at(-1)?.operation === "stop")
-              ? "Review the remaining observations without retrying stopped work."
-              : info.summary,
-          provenance: {
-            source: "t3_thread" as const,
-            environmentId: row.environment_id,
-            threadId: row.thread_id,
-            runId: row.run_id,
-            readAt: nowIso(),
-          },
-        };
-      }),
+        "After two reviews, the Orchestrator still has unassigned work. Choose whether to return it for another review.",
+      options: [
+        { id: "retry", label: "Return for review" },
+        { id: "dismiss", label: "Close without another review" },
+      ],
+      evidence: [],
     };
   }
 
@@ -1679,16 +1983,31 @@ export class WorkerInbox {
     const previous = this.store.actions.getAction(id);
     if (!previous) return;
     const reports = this.recoveryRows(spaceId, id);
+    if (!reports.length) this.holdExcludedReports(previous);
     this.store.actions.updateAction("system:worker_report", {
       ...previous,
       ...(reports.length
-        ? this.recoveryDetails(reports, previous, false)
+        ? this.recoveryDetails(reports.length)
         : { status: "expired" as const, snoozedUntil: null, resolvedAt: nowIso() }),
     });
   }
 
   recover() {
     if (this.store.automationPause) return;
+    // A transfer, unlink or revocation can remove the last member even
+    // though all of the report rows have already been marked handled.
+    const notices = this.db
+      .prepare(`SELECT a.id, a.space_id FROM action a JOIN space s ON s.id=a.space_id
+      WHERE s.status='active' AND a.source='engine'
+      AND a.dedupe_key GLOB 'worker-recovery:*' AND a.status IN ('open','snoozed')`)
+      .all();
+    for (const notice of notices) {
+      const id = notice.id as ActionId;
+      const spaceId = notice.space_id as SpaceId;
+      if (!this.recoveryRows(spaceId, id).length)
+        this.store.atomic(() => this.refreshRecovery(spaceId, id));
+    }
+    this.restoreHeldReports();
     this.reconcileDelegations();
     const rows = this.db
       .prepare(`SELECT r.* FROM worker_result r JOIN space s ON r.space_id=s.id LEFT JOIN wake w ON w.id=r.wake_id
@@ -1753,65 +2072,70 @@ export class WorkerInbox {
       stalled.set(row.space_id, group);
     }
     for (const [spaceId, group] of stalled)
-      this.store.atomic(() => {
-        // Consecutive runs often settle in separate polls. Append to the same
-        // pending recovery without resetting a user's snooze or their chat.
-        const existing = this.db
-          .prepare(
-            "SELECT id FROM action WHERE space_id=? AND source='engine' AND dedupe_key GLOB 'worker-recovery:*' AND status IN ('open','snoozed') ORDER BY rowid DESC LIMIT 1",
-          )
-          .get(spaceId);
-        const previous = existing && this.store.actions.getAction(existing.id as ActionId);
-        const prior = previous ? this.recoveryRows(spaceId, previous.id) : [];
-        const reports = [...new Map([...prior, ...group].map((row) => [row.id, row])).values()];
-        const update = this.recoveryDetails(reports, previous ?? null, true);
-        const action = previous
-          ? this.store.actions.updateAction("system:worker_report", { ...previous, ...update })
-          : this.store.actions.upsertAction("system:worker_report", {
-              ...update,
-              spaceId,
-              source: "engine",
-              dedupeKey:
-                "worker-recovery:" +
-                sha256Hex(JSON.stringify(group.map((row) => [row.id, row.wake_id, row.revision]))),
-              kind: "failed",
-              rank: 14,
-              options: [
-                { id: "retry", label: "Resume coordination" },
-                { id: "dismiss", label: "Leave it here" },
-              ],
-              steps: [],
-              recommendation: null,
-              effect: null,
-              status: "open",
-              snoozedUntil: null,
-              resolvedBy: null,
-              resolution: null,
-              undo: null,
-              resolvedAt: null,
-            });
-        for (const row of group) {
-          const items = itemsOf(row);
-          const actionable = new Set(this.actionable(row, items));
-          this.saveItems(
-            row,
-            items.map((i) =>
-              actionable.has(i)
-                ? {
-                    ...i,
-                    disposition: {
-                      kind: "action",
-                      reason: "Coordination stalled",
-                      reference: action.id,
-                      at: nowIso(),
-                    },
-                  }
-                : i,
-            ),
-          );
-        }
-      });
+      this.store.atomic(() => this.groupRecovery(spaceId, group));
     this.routes.recover();
+  }
+
+  private groupRecovery(spaceId: SpaceId, group: ResultRow[], heldFrom?: ActionId) {
+    // Consecutive runs often settle in separate polls. Append to the same
+    // pending recovery without resetting a user's snooze or their chat.
+    const existing = this.db
+      .prepare(
+        "SELECT id FROM action WHERE space_id=? AND source='engine' AND dedupe_key GLOB 'worker-recovery:*' AND status IN ('open','snoozed') ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(spaceId);
+    const previous = existing && this.store.actions.getAction(existing.id as ActionId);
+    const prior = previous ? this.recoveryRows(spaceId, previous.id) : [];
+    const reports = [...new Map([...prior, ...group].map((row) => [row.id, row])).values()];
+    const update = this.recoveryDetails(reports.length);
+    const action = previous
+      ? this.store.actions.updateAction("system:worker_report", { ...previous, ...update })
+      : this.store.actions.upsertAction("system:worker_report", {
+          ...update,
+          spaceId,
+          source: "engine",
+          dedupeKey:
+            "worker-recovery:" +
+            sha256Hex(JSON.stringify(group.map((row) => [row.id, row.wake_id, row.revision]))),
+          kind: "failed",
+          rank: 14,
+          steps: [],
+          recommendation: null,
+          effect: null,
+          status: "open",
+          snoozedUntil: null,
+          resolvedBy: null,
+          resolution: null,
+          undo: null,
+          resolvedAt: null,
+        });
+    for (const row of group) {
+      const items = itemsOf(row);
+      const actionable = new Set(
+        heldFrom
+          ? items.filter(
+              (item) =>
+                item.disposition?.kind === "action" && item.disposition.reference === heldFrom,
+            )
+          : this.actionable(row, items),
+      );
+      this.saveItems(
+        row,
+        items.map((i) =>
+          actionable.has(i)
+            ? {
+                ...i,
+                disposition: {
+                  kind: "action",
+                  reason: "Coordination stalled",
+                  reference: action.id,
+                  at: nowIso(),
+                },
+              }
+            : i,
+        ),
+      );
+    }
   }
 
   route(spaceId: SpaceId, message: string, parentId?: string, options?: RouteOptions) {

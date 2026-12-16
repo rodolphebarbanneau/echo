@@ -18,6 +18,7 @@ import {
 import {
   ECHO_RPC_METHODS,
   reportDecisionContext,
+  type RecoveryPage,
   type ActionId,
   type OrchestratorWork,
   type Space,
@@ -504,6 +505,68 @@ describe("Worker delivery boundaries", () => {
     expect(after.executedEffects).toHaveLength(0);
     expect(after.engine.store.actions.listActions({ status: "open" })).toHaveLength(1);
   });
+  it("delivers document decisions by report key once, preserving independent answers and authorized context", async () => {
+    const report = {
+      version: 1,
+      outcome: "partial",
+      summary: "Choose the document formats.",
+      changes: [],
+      verification: [],
+      nextSteps: [],
+      blockers: [],
+      evidence: [
+        { key: "index", description: "The glossary needs an index." },
+        { key: "examples", description: "The guide includes examples." },
+      ],
+      decisions: ["guide", "glossary"].map((key, i) => ({
+        key,
+        question: "Which format?",
+        allowCustom: false,
+        options: (i ? ["PDF", "HTML"] : ["HTML", "PDF"]).map((label) => ({ key: label, label })),
+        evidenceKeys: [i ? "index" : "examples"],
+      })),
+    };
+    const { h, shell } = await scenarioWorker(
+      "```echo-report\n" + JSON.stringify(report) + "\n```",
+    );
+    const { store } = h.engine;
+    const action = store.actions.listActions({ status: "open" })[0]!;
+    const context = () =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsWorkerContext, {
+        actionId: action.id,
+      });
+    const [guide, glossary] = action.steps;
+    const facts = [
+      { stepId: guide!.id, facts: ["The guide includes examples."] },
+      { stepId: glossary!.id, facts: ["The glossary needs an index."] },
+    ];
+    await expect(context()).resolves.toMatchObject(facts);
+    const resolve = (answers: Record<string, string>) =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        mutationId: "save-document-decisions",
+        resolution: { answers },
+      });
+    await expect(resolve({ [guide!.id]: "HTML" })).rejects.toMatchObject({ code: "invalid_input" });
+    expect(h.executedEffects).toHaveLength(0);
+    const answers = { [glossary!.id]: "PDF", [guide!.id]: "HTML" };
+    await resolve(answers);
+    await resolve(answers);
+    await expect.poll(() => h.executedEffects.length).toBe(1);
+    expect(h.executedEffects[0]?.payload).toMatchObject({
+      kind: "send_message",
+      message: expect.stringContaining(
+        "[guide] Which format? HTML\n- [glossary] Which format? PDF",
+      ),
+    });
+    await expect(context()).resolves.toMatchObject(facts);
+    store.fleet.saveEnvironment("test", {
+      ...store.fleet.getEnvironment(shell.environmentId)!,
+      status: "retrying",
+    });
+    await expect(context()).resolves.toEqual([]);
+  });
+
   function questionReport(grouped: boolean) {
     const report = {
       version: 1,
@@ -569,6 +632,40 @@ describe("Worker delivery boundaries", () => {
     expect(h.executedEffects[0]?.payload).toMatchObject({
       message: expect.stringContaining("Additional note: Use the morning window."),
     });
+  });
+
+  it("does not reopen an accepted answer after its delivery retires", async () => {
+    const { h, db } = await scenarioWorker(questionReport(false));
+    const action = h.engine.store.actions.listActions({ status: "open" })[0]!;
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: action.id,
+      resolution: { answers: { [action.steps[0]!.id]: "West" } },
+    });
+    await expect.poll(() => h.executedEffects.length).toBe(1);
+    expect(
+      db.prepare("UPDATE action_delivery SET state='retired' WHERE action_id=?").run(action.id)
+        .changes,
+    ).toBe(1);
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, { actionId: action.id }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(h.engine.store.actions.getAction(action.id)?.status).toBe("resolved");
+    expect(h.executedEffects).toHaveLength(1);
+  });
+
+  it("checks current access before reopening dismissed worker questions", async () => {
+    const { h, shell } = await scenarioWorker(questionReport(false));
+    const { store } = h.engine;
+    const action = store.actions.listActions({ status: "open" })[0]!;
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
+    const machine = store.fleet.getEnvironment(shell.environmentId)!;
+    store.fleet.saveEnvironment("test", { ...machine, status: "retrying" });
+    const reopen = () =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, { actionId: action.id });
+    await expect(reopen()).rejects.toMatchObject({ code: "unavailable" });
+    expect(store.actions.getAction(action.id)?.status).toBe("dismissed");
+    store.fleet.saveEnvironment("test", machine);
+    await expect(reopen()).resolves.toMatchObject({ status: "open" });
   });
 
   it("requires a listed option on older closed report questions without steps", async () => {
@@ -639,6 +736,128 @@ describe("Worker delivery boundaries", () => {
     },
   );
 
+  it.each(["retry", "dismiss"])(
+    "rejects a stale recovery %s even beyond the preview and records only the reviewed set",
+    async (optionId) => {
+      const report = (title: string) =>
+        "```echo-report\n" +
+        JSON.stringify({
+          version: 1,
+          outcome: "partial",
+          summary: "Prepared " + title,
+          changes: [],
+          verification: [],
+          evidence: [],
+          decisions: [],
+          blockers: [],
+          nextSteps: [{ key: "check", text: "Review " + title, dependsOn: [], evidenceKeys: [] }],
+        }) +
+        "\n```";
+      const { h, db, shell, space, inbox } = await scenarioWorker(report("the API changes"));
+      const { store, mirror, wakeDispatcher } = h.engine;
+      const stall = async () => {
+        await wakeDispatcher.flushScope(space.id);
+        db.exec("UPDATE worker_result SET attempts=1 WHERE handled_at IS NULL");
+        wakeDispatcher.markWakeSettled(space.id);
+        inbox.recover();
+      };
+      await stall();
+      const actionId = store.actions
+        .listActions({ status: "open" })
+        .find((a) => a.dedupeKey.startsWith("worker-recovery:"))!.id;
+      const read = async (offset = 0) =>
+        (await h.engine.handleRpc(READONLY_USER, ECHO_RPC_METHODS.actionsRecovery, {
+          actionId,
+          offset,
+        })) as RecoveryPage;
+      const answer = (recoveryVersion?: string) =>
+        h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          actionId,
+          resolution: { optionId },
+          recoveryVersion,
+          mutationId: "save-" + String(recoveryVersion),
+        });
+      const first = await read();
+      expect(first.reportCount).toBe(1);
+      await expect(answer()).rejects.toMatchObject({ code: "conflict" });
+      const others = Array.from({ length: 5 }, (_, i) => ({
+        ...shell,
+        threadId: ("worker-" + i) as ThreadId,
+        latestRunId: ("run-" + i) as RunId,
+        title: "Section " + i,
+        latestReply: report("section " + i),
+      }));
+      for (const other of others)
+        store.upsertManagedThread("test", {
+          environmentId: other.environmentId,
+          threadId: other.threadId,
+          spaceId: space.id,
+          managed: true,
+          launchedByEcho: true,
+          purpose: "work",
+          autoFollowUps: 0,
+          reviewRound: 0,
+        });
+      h.setShells([shell, ...others]);
+      await mirror.pollEnvironment(shell.environmentId);
+      await stall();
+      const grown = await read();
+      expect(grown).toMatchObject({ reportCount: 6, next: 5 });
+      expect(grown.reports).toHaveLength(5);
+      const end = await read(5);
+      expect(end.version).toBe(grown.version);
+      expect(end.reports).toHaveLength(1);
+      await expect(answer(first.version)).rejects.toMatchObject({ code: "conflict" });
+      const thread = end.reports[0]!.threadId;
+      db.prepare(
+        "UPDATE worker_result SET items_json=json_set(items_json, '$[0].text', 'Check the replacement chapter.') WHERE thread_id=?",
+      ).run(thread);
+      const changed = await read();
+      expect(changed.version).not.toBe(grown.version);
+      expect(changed.reportCount).toBe(grown.reportCount);
+      await expect(answer(grown.version)).rejects.toMatchObject({ code: "conflict" });
+      expect(store.actions.getAction(actionId)?.status).toBe("open");
+      expect(inbox.pendingCount(space.id)).toBe(0);
+      expect(db.prepare("SELECT 1 FROM worker_recovery_receipt").get()).toBeUndefined();
+      db.exec("UPDATE worker_result SET revision=revision+1");
+      expect((await read()).version).toBe(changed.version);
+      const lastReports = (await read(5)).reports;
+      const saved = await answer(changed.version);
+      expect(await answer(changed.version)).toEqual(saved);
+      expect((await read(5)).reports).toEqual(lastReports);
+      expect(await read()).toMatchObject({
+        version: changed.version,
+        reportCount: 6,
+        status: "resolved",
+      });
+      expect(inbox.pendingCount(space.id)).toBe(optionId === "retry" ? 6 : 0);
+      expect(h.executedEffects).toEqual([]);
+    },
+  );
+
+  it("keeps an unanswered recovery and its scope through Space archive and restore", async () => {
+    const { h, space, inbox, db } = await scenarioWorker("Review the API changes.");
+    await h.engine.wakeDispatcher.flushScope(space.id);
+    db.exec("UPDATE worker_result SET attempts=2; UPDATE wake SET status='settled'");
+    inbox.recover();
+    const notice = h.engine.store.actions
+      .listActions({ status: "open" })
+      .find((a) => a.dedupeKey.startsWith("worker-recovery:"))!;
+    const before = inbox.recoveryPage(notice);
+    expect(before.reportCount).toBe(1);
+    for (const status of ["archived", "active"]) {
+      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.spacesUpdate, {
+        spaceId: space.id,
+        status,
+      });
+      inbox.recover();
+      expect(h.engine.store.actions.getAction(notice.id)?.status).toBe("open");
+      if (status === "archived") expect(inbox.recoveryPage(notice).reports).toHaveLength(0);
+    }
+    expect(inbox.recoveryPage(notice)).toEqual(before);
+    expect(h.executedEffects).toEqual([]);
+  });
+
   it("keeps a single recovery decision for a stalled batch and releases only current reports", async () => {
     const { h, db, shell, space, inbox } = await scenarioWorker("Review the API changes.");
     const second = {
@@ -669,6 +888,31 @@ describe("Worker delivery boundaries", () => {
       .filter((a) => a.dedupeKey.startsWith("worker-recovery:"));
     expect(blocked).toHaveLength(1);
     expect(blocked[0]!.threadId).toBeNull();
+    const notice = blocked[0]!;
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, { actionId: notice.id }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(h.engine.store.actions.getAction(notice.id)?.status).toBe("open");
+    // Older clients could dismiss the notice without retiring or releasing these reports.
+    h.engine.store.actions.updateAction(
+      "legacy",
+      { ...notice, status: "dismissed", resolvedAt: nowIso(), resolvedBy: "user" },
+      "action.dismissed",
+    );
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, { actionId: notice.id });
+    expect(inbox.recoveryPage(h.engine.store.actions.getAction(notice.id)!).reportCount).toBe(2);
+    const obsolete = h.engine.store.actions.upsertAction("legacy", {
+      ...notice,
+      id: "obsolete-worker-notice" as ActionId,
+      dedupeKey: "worker-recovery:no-remaining-reports",
+      status: "dismissed",
+      resolvedBy: "user",
+      resolvedAt: nowIso(),
+    });
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, { actionId: obsolete.id }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(h.engine.store.actions.getAction(obsolete.id)?.status).toBe("dismissed");
     await expect(
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
         actionId: blocked[0]!.id,
@@ -677,6 +921,7 @@ describe("Worker delivery boundaries", () => {
     ).rejects.toMatchObject({ code: "invalid_input" });
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId: blocked[0]!.id,
+      recoveryVersion: inbox.recoveryPage(blocked[0]!).version,
       resolution: { optionId: "retry" },
     });
     await expect(
@@ -775,7 +1020,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(starts).toBe(1);
   });
 
-  it("inspects an overdue delegated run once and retires the warning only on its exact late result", async () => {
+  async function acceptedDelegation() {
     const { h, space, inbox, id, report, shell, db } =
       await scenarioWorker("Run integration tests.");
     await expect.poll(() => report().analysis).toBe("complete");
@@ -807,6 +1052,12 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       nowIso(),
       id,
     );
+    return { h, store, mirror, space, inbox, id, report, shell, db, receipt, environmentId };
+  }
+
+  it("inspects an overdue delegated run once and retires the warning only on its exact late result", async () => {
+    const { h, store, mirror, inbox, id, report, shell, db, receipt, environmentId } =
+      await acceptedDelegation();
     const current = vi.spyOn(mirror, "getThreadShell");
     const archived = vi.spyOn(mirror, "isArchived");
     current.mockReturnValue({ ...shell, status: "working", activeRunId: receipt });
@@ -847,6 +1098,72 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(report().items[0]?.disposition?.kind).toBe("delegated");
     expect(h.executedEffects).toHaveLength(0);
   });
+
+  it.each(["open", "snoozed", "resolved", "expired", "ordinary"] as const)(
+    "withdraws a late receipt warning only from a live worker recovery (%s)",
+    async (state) => {
+      const { h, store, mirror, space, inbox, id, report, shell, db, receipt, environmentId } =
+        await acceptedDelegation();
+      const machine = store.fleet.getEnvironment(environmentId)!;
+      store.fleet.saveEnvironment("test", { ...machine, lastSeenAt: nowIso() });
+      inbox.recover();
+      expect(report().items[1]?.id).toBe("receipt_review_accepted");
+      if (state === "open") {
+        db.prepare(
+          "UPDATE worker_result SET items_json=json_insert(items_json,'$[#]',json(?)) WHERE id=?",
+        ).run(JSON.stringify({ id: "other", kind: "task", text: "Check the appendix." }), id);
+      }
+      const dispatcher = h.engine.wakeDispatcher;
+      await dispatcher.flushScope(space.id);
+      db.prepare("UPDATE worker_result SET attempts=1 WHERE id=?").run(id);
+      dispatcher.markWakeSettled(space.id);
+      inbox.recover();
+      const notice = store.actions
+        .listActions({ status: "open" })
+        .find((a) => a.dedupeKey.startsWith("worker-recovery:"))!;
+      const before = inbox.recoveryPage(notice);
+      expect(before.itemCount).toBe(state === "open" ? 2 : 1);
+      const answer = (recoveryVersion: string, optionId: string) =>
+        h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          actionId: notice.id,
+          resolution: { optionId },
+          recoveryVersion,
+        });
+      if (state === "resolved") await answer(before.version, "dismiss");
+      if (state === "expired" || state === "snoozed")
+        store.actions.updateAction("test", { ...notice, status: state });
+      if (state === "ordinary")
+        db.prepare("UPDATE action SET dedupe_key='ordinary-review' WHERE id=?").run(notice.id);
+
+      const original = store.actions.getAction(notice.id)!;
+      h.setShells([{ ...shell, latestRunId: receipt, latestReply: "All tests passed." }]);
+      await mirror.pollEnvironment(environmentId);
+      inbox.recover();
+      const current = store.actions.getAction(notice.id)!;
+      if (state === "open" || state === "snoozed") {
+        expect(report().items.some((item) => item.id === "receipt_review_accepted")).toBe(false);
+        await expect(answer(before.version, "retry")).rejects.toMatchObject({ code: "conflict" });
+        if (state === "open") {
+          const remaining = inbox.recoveryPage(current);
+          expect(remaining.version).not.toBe(before.version);
+          expect(remaining.itemCount).toBe(1);
+          expect(remaining.reports[0]?.items).toEqual(["Check the appendix."]);
+          await answer(remaining.version, "retry");
+          expect(report().items.find((item) => item.id === "other")?.disposition).toBeUndefined();
+        } else {
+          expect(current.status).toBe("expired");
+        }
+      } else {
+        expect(current).toEqual(original);
+        expect(report().items[1]?.disposition).toMatchObject({
+          kind: "action",
+          reference: notice.id,
+        });
+      }
+      expect(report().items[0]?.disposition?.kind).toBe("delegated");
+      expect(h.executedEffects).toHaveLength(0);
+    },
+  );
 
   it.each(["approve", "dismiss"] as const)(
     "rechecks a waiting task only after its own decision (%s)",
@@ -946,7 +1263,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(result()).toBeTruthy();
   });
 
-  it("preserves a user stop on a resolved route recovery", async () => {
+  async function stalledRoute() {
     const h = createScenarioHarness();
     await h.engine.start();
     const { store, wakeDispatcher } = h.engine;
@@ -954,14 +1271,32 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const inbox = wakeDispatcher.inbox;
     const id = inbox.route(space.id, "Assess the outstanding work");
     inbox.respond(space.id, id, "The tests passed");
-    await wakeDispatcher.flushScope(null);
+    const first = await wakeDispatcher.flushScope(null);
     for (let cycle = 0; cycle < 2; cycle++) {
       await expect.poll(() => wakeDispatcher.getActiveWake(null)?.status).toBe("delivered");
       wakeDispatcher.markWakeSettled(null);
     }
-    const actionId = store.actions
+    const notice = store.actions
       .listActions({ status: "open" })
-      .find((a) => a.dedupeKey.startsWith("route-recovery:"))!.id;
+      .find((a) => a.dedupeKey.startsWith("route-recovery:"))!;
+    return {
+      h,
+      id,
+      store,
+      wakeDispatcher,
+      inbox,
+      notice,
+      actionId: notice.id,
+      firstWake: first!.id,
+    };
+  }
+
+  it("preserves a user stop on a resolved route recovery", async () => {
+    const { h, store, wakeDispatcher, inbox, actionId } = await stalledRoute();
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, { actionId }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(store.actions.getAction(actionId)?.status).toBe("open");
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution: { optionId: "dismiss" },
@@ -972,6 +1307,72 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     inbox.recover();
     expect(store.actions.getAction(actionId)?.status).toBe("resolved");
     expect(await wakeDispatcher.flushScope(null)).toBeNull();
+  });
+
+  it("keeps a dismissed route closed when Root acknowledged it independently", async () => {
+    const { h, id, inbox, actionId, store } = await stalledRoute();
+    const reason = "The tests passed. No follow-up is required.";
+    const saved = inbox.acknowledge(id, reason);
+    expect(inbox.acknowledge(id, reason)).toEqual(saved);
+    expect(store.actions.getAction(actionId)?.status).toBe("dismissed");
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, { actionId }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(inbox.readRoute(null, id)).toMatchObject({
+      state: "acknowledged",
+      acknowledgment: reason,
+    });
+  });
+
+  it.each(["retry", "dismiss"])(
+    "rejects a stale %s choice after a different route return or an acknowledgment",
+    async (optionId) => {
+      const { h, id, inbox, actionId, firstWake, store } = await stalledRoute();
+      const db = store.database.db;
+      const answer = () =>
+        h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          actionId,
+          resolution: { optionId },
+        });
+      const receipt = () =>
+        db
+          .prepare("SELECT return_attempts,return_wake_id,returned_at FROM root_route WHERE id=?")
+          .get(id);
+      expect(receipt()?.return_wake_id).not.toBe(firstWake);
+      db.prepare("UPDATE root_route SET return_wake_id=? WHERE id=?").run(firstWake, id);
+      const replacement = receipt();
+      await expect(answer()).rejects.toMatchObject({ code: "conflict" });
+      expect(receipt()).toEqual(replacement);
+      expect(store.actions.getAction(actionId)?.status).toBe("open");
+      // The independent acknowledgment targets the new generation, leaving the old notice stale.
+      inbox.acknowledge(id, "The new response was handled by Root.");
+      const acknowledged = receipt();
+      await expect(answer()).rejects.toMatchObject({ code: "conflict" });
+      expect(receipt()).toEqual(acknowledged);
+      expect(store.actions.getAction(actionId)?.status).toBe("open");
+    },
+  );
+
+  it("retries the reviewed return once and leaves opaque provider keys alone", async () => {
+    const { h, id, store, actionId, notice, inbox } = await stalledRoute();
+    const unrelated = store.actions.upsertAction("test", {
+      ...notice,
+      id: "ordinary-provider-notice" as ActionId,
+      dedupeKey: "route-recovery:provider-reference",
+      source: "orchestrator",
+    });
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, {
+      actionId: unrelated.id,
+    });
+    expect(inbox.readRoute(null, id).state).toBe("needs_attention");
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId: "retry" },
+    });
+    expect(inbox.readRoute(null, id).state).toBe("returned");
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsReopen, { actionId }),
+    ).rejects.toMatchObject({ code: "conflict" });
   });
 
   it("accounts for simultaneous runs independently and keeps the remaining work through a restart", async () => {
@@ -1135,6 +1536,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(recovery).toHaveLength(1);
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId: recovery[0]!.id,
+      recoveryVersion: wakeDispatcher.inbox.recoveryPage(recovery[0]!).version,
       mutationId: "resume",
       resolution: { optionId: "retry" },
     });
@@ -1820,8 +2222,16 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       ask: "Which index should we use?",
       summary: "Both formats are available.",
       options: [
-        { id: "original", label: "Keep the original" },
-        { id: "new", label: "Use the new one" },
+        {
+          id: "original",
+          label: "Keep the original",
+          hint: "Continue using the existing index format.",
+        },
+        {
+          id: "new",
+          label: "Use the new one",
+          hint: "Switch future updates to the new index format.",
+        },
       ],
       ...(link
         ? {
@@ -2183,10 +2593,13 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         kind: "stopped",
         reference: actionId,
       });
+      expect(report().items[0]?.userDecisions).toMatchObject([
+        { actionId, optionId, operation: "stop", phase: "later" },
+      ]);
     },
   );
 
-  it("recovers only still-eligible items from the original decision history", async () => {
+  it("retains original decision links after later progress without granting new stop rights", async () => {
     const { h, spaceId, id, actionId, binding, report, load, selection } =
       await pendingReportChoice("review", ["Check the unrelated export"]);
     const { store, mcpServer } = h.engine;
@@ -2228,12 +2641,28 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       ask: "When should the migration run?",
       summary: "A maintenance window is required.",
       options: [
-        { id: "now", label: "Now" },
-        { id: "later", label: "Later" },
+        { id: "now", label: "Now", hint: "Run the migration during the current window." },
+        {
+          id: "later",
+          label: "Later",
+          hint: "Hold the migration until the next maintenance slot.",
+        },
       ],
       blockedItems: [{ ...selection(), reason: "The migration needs a time window." }],
     })) as { actionId: ActionId };
-    expect((await load()).results).toEqual([]);
+    expect((await load()).results).toMatchObject([
+      {
+        id,
+        items: expect.arrayContaining([
+          expect.objectContaining({
+            id: selection().itemIds[0],
+            linkedToDecision: true,
+            canStop: false,
+            disposition: expect.objectContaining({ kind: "blocked", reference: next.actionId }),
+          }),
+        ]),
+      },
+    ]);
     await expect(
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
         spaceId,
@@ -2292,6 +2721,108 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     ).resolves.toMatchObject({
       results: [{ id: report().resultId, items: [{ id: report().items[1]!.id, canStop: true }] }],
     });
+  });
+
+  it("persists initial vs later phase across stop, restart, and re-stop and keeps progressed links visible", async () => {
+    const { h, spaceId, actionId, report, load, selection } = await pendingReportChoice("review");
+    const optionId = "original";
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId, stopItems: [selection()] },
+    });
+    expect(report().items[0]?.userDecisions).toMatchObject([
+      { actionId, optionId, operation: "stop", phase: "initial" },
+    ]);
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+      spaceId,
+      actionId,
+      optionId,
+      operation: "restart",
+      ...selection(),
+    });
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+      spaceId,
+      actionId,
+      optionId,
+      operation: "stop",
+      ...selection(),
+    });
+    expect(report().items[0]?.userDecisions).toMatchObject([
+      { actionId, optionId, operation: "stop", phase: "initial" },
+      { actionId, optionId, operation: "restart", phase: "later" },
+      { actionId, optionId, operation: "stop", phase: "later" },
+    ]);
+    expect((await load()).results[0]?.items[0]?.userDecisions).toMatchObject([
+      { actionId, optionId, operation: "stop", phase: "initial" },
+      { actionId, optionId, operation: "restart", phase: "later" },
+      { actionId, optionId, operation: "stop", phase: "later" },
+    ]);
+
+    // Unstopped linked item remains linked after delegation while respecting ownership checks.
+    const unstopped = await pendingReportChoice("review");
+    await unstopped.h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: unstopped.actionId,
+      resolution: { optionId },
+    });
+    const db = unstopped.h.engine.store.database.db;
+    const progressedItems = unstopped.report().items.map((item) =>
+      item.id === unstopped.itemId
+        ? {
+            ...item,
+            disposition: {
+              kind: "delegated",
+              reference: "eff_progressed",
+              reason: "Delegated to worker.",
+              at: nowIso(),
+            },
+          }
+        : item,
+    );
+    db.prepare(
+      "UPDATE worker_result SET items_json=?,handled_at=?,revision=revision+1 WHERE id=?",
+    ).run(JSON.stringify(progressedItems), nowIso(), unstopped.id);
+    expect((await unstopped.load()).results).toMatchObject([
+      {
+        id: unstopped.id,
+        items: expect.arrayContaining([
+          expect.objectContaining({
+            id: unstopped.itemId,
+            linkedToDecision: true,
+            canStop: false,
+            disposition: expect.objectContaining({
+              kind: "delegated",
+              reference: "eff_progressed",
+            }),
+          }),
+        ]),
+      },
+    ]);
+    await expect(
+      unstopped.h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+        spaceId: unstopped.spaceId,
+        actionId: unstopped.actionId,
+        optionId,
+        operation: "stop",
+        ...unstopped.selection(),
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    const otherSpace = unstopped.h.engine.store.createSpace({
+      actor: "test",
+      name: "Moved",
+      color: "#444444",
+    });
+    const existingOwner = unstopped.h.engine.store.getThreadAssignment(
+      unstopped.shell.environmentId,
+      unstopped.shell.threadId,
+    )!;
+    unstopped.h.engine.store.assignThread("test", {
+      environmentId: unstopped.shell.environmentId,
+      threadId: unstopped.shell.threadId,
+      spaceId: otherSpace.id,
+      mode: "move",
+      expectedRevision: existingOwner.revision,
+    });
+    expect((await unstopped.load()).results).toEqual([]);
   });
 
   it("stops only selected obligations from archived workers and restarts one across recovery cycles", async () => {
@@ -2381,8 +2912,16 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       ask: "Continue the export audit?",
       summary: "The audit requires another sample.",
       options: [
-        { id: optionId, label: "Leave this here" },
-        { id: "go", label: "Continue" },
+        {
+          id: optionId,
+          label: "Leave this here",
+          hint: "Pause the export audit without collecting another sample.",
+        },
+        {
+          id: "go",
+          label: "Continue",
+          hint: "Collect the additional sample to complete the audit.",
+        },
       ],
     })) as { actionId: ActionId };
     const link = {
@@ -2434,6 +2973,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(blocked().revision).toBe(linked.revision);
     await resolve([linked]);
     expect(blocked().items[0]?.disposition).toMatchObject({ kind: "stopped", reference: actionId });
+    expect(blocked().items[0]?.userDecisions).toMatchObject([
+      { operation: "stop", phase: "initial", actionId, optionId },
+    ]);
     expect(inbox.summary(spaceId, id)?.outstanding).toEqual([first, second, unrelated]);
     await expect(
       h.engine.handleRpc(ADMIN_USER, work, { spaceId, actionId, includePending: true }),
@@ -2505,11 +3047,14 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(restored.wakeSummary(spaceId, id)?.outstanding).toEqual([first, unrelated]);
     expect(restored.operationSource(spaceId, id, first!).itemId).toBe(first);
     expect(restored.read(spaceId, id).items[0]?.userDecisions).toMatchObject([
-      { operation: "stop", actionId, optionId },
-      { operation: "restart", actionId, optionId },
+      { operation: "stop", phase: "later", actionId, optionId },
+      { operation: "restart", phase: "later", actionId, optionId },
     ]);
     expect(restored.read(spaceId, id).items[1]?.disposition?.kind).toBe("stopped");
     expect(restored.read(spaceId, blockedId).items[0]?.disposition?.kind).toBe("stopped");
+    expect(restored.read(spaceId, blockedId).items[0]?.userDecisions).toMatchObject([
+      { operation: "stop", phase: "initial", actionId, optionId },
+    ]);
     expect(after.engine.store.actions.getAction(actionId)).toMatchObject({
       status: "resolved",
       resolvedBy: "user",
@@ -2537,8 +3082,8 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       ask: "Should the new index be the default?",
       summary: "Both formats are available.",
       options: [
-        { id: optionId, label: "No" },
-        { id: "yes", label: "Yes" },
+        { id: optionId, label: "No", hint: "Keep the existing index as the default format." },
+        { id: "yes", label: "Yes", hint: "Make the new index the default format." },
       ],
     };
     const dependency = {
@@ -2581,7 +3126,8 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const notice = store.actions
       .listActions({ status: "open" })
       .find((a) => a.dedupeKey.startsWith("worker-recovery:"))!;
-    expect(JSON.stringify(notice.evidence)).toContain(first!.text);
+    expect(notice.evidence).toEqual([]);
+    expect(JSON.stringify(inbox.recoveryPage(notice).reports)).toContain(first!.text);
     expect(report().handledAt).toBeTruthy();
     const linked = (await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorWork, {
       spaceId,
@@ -2603,7 +3149,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         itemIds: [itemId],
       });
     await stop(first!.id);
-    const evidence = JSON.stringify(store.actions.getAction(notice.id)?.evidence);
+    const evidence = JSON.stringify(
+      inbox.recoveryPage(store.actions.getAction(notice.id)!).reports,
+    );
     expect(evidence).not.toContain(first!.text);
     expect(evidence).toContain(second!.text);
     await stop(second!.id);
@@ -2615,98 +3163,151 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect(h.executedEffects).toEqual([]);
   });
 
-  it.each(["retry", "stop then retry"])(
-    "keeps disconnected work in a grouped recovery through %s",
-    async (operation) => {
-      const { h, space, inbox, id, shell, db, report } = await scenarioWorker(
-        reportText(["Update the index"]),
-      );
-      const { store, mirror, wakeDispatcher, orchestratorThreads, mcpServer } = h.engine;
-      const spaceId = space.id;
-      const itemId = report().items[0]!.id;
-      inbox.account(spaceId, id, itemId, "deferred", "Waiting for the index.");
-      inbox.account(spaceId, id, "review", "handled", "The deferred index is the only follow-up.");
-      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddMachine, {
-        pairingUrl: "http://10.0.0.5:3773/pair#abc",
-      });
-      const environmentId = "env_worker_a" as EnvironmentId;
-      const remote = store.fleet.getEnvironment(environmentId)!;
-      const threadId = "remote-worker" as ThreadId;
-      store.addSpaceProject("test", spaceId, environmentId, shell.projectId!);
-      store.upsertManagedThread("test", {
-        ...store.getManagedThread(shell.environmentId, shell.threadId)!,
+  it.each([
+    "retry",
+    "stop then retry",
+    "grant restored after dismissal",
+    "grant restored after retry",
+  ])("keeps disconnected work in a grouped recovery through %s", async (operation) => {
+    const { h, space, inbox, id, shell, db, report } = await scenarioWorker(
+      reportText(["Update the index"]),
+    );
+    const { store, mirror, wakeDispatcher, orchestratorThreads, mcpServer } = h.engine;
+    const spaceId = space.id;
+    const itemId = report().items[0]!.id;
+    inbox.account(spaceId, id, itemId, "deferred", "Waiting for the index.");
+    inbox.account(spaceId, id, "review", "handled", "The deferred index is the only follow-up.");
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.fleetAddMachine, {
+      pairingUrl: "http://10.0.0.5:3773/pair#abc",
+    });
+    const environmentId = "env_worker_a" as EnvironmentId;
+    const remote = store.fleet.getEnvironment(environmentId)!;
+    const threadId = "remote-worker" as ThreadId;
+    store.addSpaceProject("test", spaceId, environmentId, shell.projectId!);
+    store.upsertManagedThread("test", {
+      ...store.getManagedThread(shell.environmentId, shell.threadId)!,
+      environmentId,
+      threadId,
+    });
+    h.setShells([
+      shell,
+      {
+        ...shell,
         environmentId,
         threadId,
-      });
-      h.setShells([
-        shell,
-        {
-          ...shell,
-          environmentId,
-          threadId,
-          title: "Remote audit",
-          latestRunId: "remote-run" as RunId,
-          latestReply: reportText(["Verify the remote audit"]),
-        },
-      ]);
-      await mirror.pollEnvironment(environmentId);
-      const remoteId = inbox.recent(spaceId).find((row) => row.threadId === threadId)!.resultId;
-      const remoteTask = inbox.read(spaceId, remoteId).items[0]!.id;
-      // Both reports have stalled. Only the local task remains on its report.
-      db.prepare(`UPDATE worker_result SET items_json=json_set(items_json,
+        title: "Remote audit",
+        latestRunId: "remote-run" as RunId,
+        latestReply: reportText(["Verify the remote audit"]),
+      },
+    ]);
+    await mirror.pollEnvironment(environmentId);
+    const remoteId = inbox.recent(spaceId).find((row) => row.threadId === threadId)!.resultId;
+    const remoteTask = inbox.read(spaceId, remoteId).items[0]!.id;
+    // Both reports have stalled. Only the local task remains on its report.
+    db.prepare(`UPDATE worker_result SET items_json=json_set(items_json,
         '$[0].disposition.until','2000-01-01') WHERE id=?`).run(id);
-      await wakeDispatcher.flushScope(spaceId);
-      db.exec("UPDATE worker_result SET attempts=2; UPDATE wake SET status='settled'");
+    await wakeDispatcher.flushScope(spaceId);
+    db.exec("UPDATE worker_result SET attempts=2; UPDATE wake SET status='settled'");
+    inbox.recover();
+    const notice = store.actions
+      .listActions({ status: "open" })
+      .find((a) => a.dedupeKey.startsWith("worker-recovery:"))!;
+    expect(notice.evidence).toEqual([]);
+    const online = inbox.recoveryPage(notice);
+    expect(online.reports).toHaveLength(2);
+    if (operation.startsWith("grant restored")) {
+      store.fleet.saveEnvironment("test", { ...remote, scopes: [] });
       inbox.recover();
-      const notice = store.actions
-        .listActions({ status: "open" })
-        .find((a) => a.dedupeKey.startsWith("worker-recovery:"))!;
-      expect(notice.evidence).toHaveLength(2);
-      store.fleet.saveEnvironment("test", { ...remote, status: "retrying" });
-      if (operation === "stop then retry") {
-        const binding = await orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
-        const { actionId } = (await mcpServer.callTool(binding, "echo_create_action", {
-          kind: "review",
-          ask: "Keep the existing index?",
-          summary: "The audit is independent of the index.",
-          options: [{ id: "keep", label: "Keep the index" }],
-        })) as { actionId: ActionId };
-        await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
-          actionId,
-          resolution: { optionId: "keep" },
+      const restricted = inbox.recoveryPage(notice);
+      expect(restricted.reportCount).toBe(1);
+      expect(JSON.stringify(restricted)).not.toContain("Remote audit");
+      const choose = (recoveryVersion: string) =>
+        h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          actionId: notice.id,
+          recoveryVersion,
+          resolution: { optionId: operation.endsWith("retry") ? "retry" : "dismiss" },
         });
-        await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
-          actionId,
-          spaceId,
-          optionId: "keep",
-          operation: "stop",
-          resultId: id,
-          revision: report().revision,
-          itemIds: [itemId],
-        });
-        expect(store.actions.getAction(notice.id)).toMatchObject({
-          status: "open",
-          sourceRef: null,
-          threadId: null,
-          evidence: [],
-        });
-      }
-      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
-        actionId: notice.id,
-        resolution: { optionId: "retry" },
-      });
-      expect(inbox.summary(spaceId, remoteId)).toBeNull();
-      expect(wakeDispatcher.hasEvent(remoteId)).toBe(false);
+      await expect(choose(online.version)).rejects.toMatchObject({ code: "conflict" });
+      await choose(restricted.version);
+      inbox.recover();
+      expect(
+        store.actions
+          .listActions({ status: "open" })
+          .some((a) => a.dedupeKey.startsWith("worker-recovery:")),
+      ).toBe(false);
       store.fleet.saveEnvironment("test", remote);
       inbox.recover();
-      expect(inbox.summary(spaceId, remoteId)?.outstanding).toContain(remoteTask);
-      expect(wakeDispatcher.hasEvent(remoteId)).toBe(true);
-      expect(inbox.summary(spaceId, id)?.outstanding).toEqual(
-        operation === "retry" ? [itemId] : [],
-      );
+      inbox.recover();
+      const fresh = store.actions
+        .listActions({ status: "open" })
+        .filter((a) => a.dedupeKey.startsWith("worker-recovery:"));
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0]!.id).not.toBe(notice.id);
+      expect(inbox.recoveryPage(fresh[0]!)).toMatchObject({
+        reportCount: 1,
+        reports: [{ threadId }],
+      });
+      expect(inbox.recoveryPage(store.actions.getAction(notice.id)!)).toMatchObject({
+        reportCount: 1,
+        version: restricted.version,
+      });
+      expect(wakeDispatcher.hasEvent(remoteId)).toBe(false);
       expect(h.executedEffects).toEqual([]);
-    },
-  );
+      return;
+    }
+    store.fleet.saveEnvironment("test", { ...remote, status: "retrying" });
+    const offline = inbox.recoveryPage(notice);
+    expect(offline).toMatchObject({ version: online.version, unavailable: 1 });
+    expect(offline.visibility).not.toBe(online.visibility);
+    expect(offline.reports).toHaveLength(1);
+    if (operation === "stop then retry") {
+      const binding = await orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
+      const { actionId } = (await mcpServer.callTool(binding, "echo_create_action", {
+        kind: "review",
+        ask: "Keep the existing index?",
+        summary: "The audit is independent of the index.",
+        options: [
+          {
+            id: "keep",
+            label: "Keep the index",
+            hint: "Leave the current index unchanged while auditing.",
+          },
+        ],
+      })) as { actionId: ActionId };
+      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        resolution: { optionId: "keep" },
+      });
+      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+        actionId,
+        spaceId,
+        optionId: "keep",
+        operation: "stop",
+        resultId: id,
+        revision: report().revision,
+        itemIds: [itemId],
+      });
+      expect(store.actions.getAction(notice.id)).toMatchObject({
+        status: "open",
+        sourceRef: null,
+        threadId: null,
+        evidence: [],
+      });
+    }
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: notice.id,
+      recoveryVersion: inbox.recoveryPage(store.actions.getAction(notice.id)!).version,
+      resolution: { optionId: "retry" },
+    });
+    expect(inbox.summary(spaceId, remoteId)).toBeNull();
+    expect(wakeDispatcher.hasEvent(remoteId)).toBe(false);
+    store.fleet.saveEnvironment("test", remote);
+    inbox.recover();
+    expect(inbox.summary(spaceId, remoteId)?.outstanding).toContain(remoteTask);
+    expect(wakeDispatcher.hasEvent(remoteId)).toBe(true);
+    expect(inbox.summary(spaceId, id)?.outstanding).toEqual(operation === "retry" ? [itemId] : []);
+    expect(h.executedEffects).toEqual([]);
+  });
 
   it("retains a saved answer and opens delivery recovery without repeating an uncertain effect", async () => {
     const h = createScenarioHarness();

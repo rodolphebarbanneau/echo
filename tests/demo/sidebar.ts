@@ -283,7 +283,7 @@ export async function verifySidebarGrouping(page: Page, base: string) {
   const groupedGoalOrder = await identities("goal");
   await review.click();
   await page.getByRole("button", { name: "Pause goal", exact: true }).click();
-  await review.getByText("Paused · Loop", { exact: true }).waitFor();
+  await review.getByText("Paused · Loop saved", { exact: true }).waitFor();
   await page.getByText("Loop is paused", { exact: true }).waitFor();
   assert.equal(await sidebar.locator('[data-sidebar-section="paused"]').count(), 0);
   assert.equal(
@@ -298,7 +298,7 @@ export async function verifySidebarGrouping(page: Page, base: string) {
   await shot(page, "01-paused-goal");
   await page.getByRole("button", { name: "Resume goal", exact: true }).click();
   await review.getByText("Loop", { exact: true }).waitFor();
-  await page.getByText("Loop is active", { exact: true }).waitFor();
+  await page.getByText("Loop is on", { exact: true }).waitFor();
   assert.equal(await review.getAttribute("data-sidebar-parent"), parent);
   assert.deepEqual(await identities("goal"), groupedGoalOrder);
   await reset(review);

@@ -456,7 +456,11 @@ const challenge: Example[] = [
 ];
 const examples = [...original, ...challenge, ...workerHoldout];
 
-function score(example: Example, items: ReportItem[], incomplete: boolean) {
+function score(
+  example: Example,
+  items: readonly Pick<ReportItem, "kind" | "origin" | "text">[],
+  incomplete: boolean,
+) {
   const remaining = items.filter((i) => i.kind !== "review");
   const reviews = items.filter((i) => i.kind === "review" && i.origin === "analysis");
   const hits: Kind[] = [];

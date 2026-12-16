@@ -5,6 +5,12 @@ import {
   ECHO_RPC_METHODS,
   EchoRpcError,
   GoalCloseMode,
+  goalReview,
+  verificationTarget,
+  linkRemovalReview,
+  type CheckVerification,
+  type GoalCheck,
+  type GoalRunResult,
   VerifierConfig,
   type SpaceId,
   type EnvironmentId,
@@ -16,7 +22,12 @@ import {
 import { isValidGoalSchedule, type GoalLoop } from "../engine/GoalLoop.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
-import { CheckVerifier, computeCommandApprovalDigest } from "../proof/CheckVerifier.ts";
+import { canonicalJson } from "../recordIdentity.ts";
+import {
+  CheckVerifier,
+  computeCommandApprovalDigest,
+  type VerificationResult,
+} from "../proof/CheckVerifier.ts";
 import {
   requireSpace,
   requireGoal,
@@ -78,6 +89,25 @@ function parseCheckConfiguration(decider: unknown, verifierConfig: unknown) {
   return { decider, verifierConfig };
 }
 
+function verificationOutcome(result: VerificationResult): CheckVerification["outcome"] {
+  switch (result.skippedReason) {
+    case undefined:
+    case "held_open":
+      return result.verified ? "passed" : "failed";
+    case "error":
+      return "unavailable";
+    case "inconclusive":
+    case "busy":
+    case "stale":
+    case "paused":
+      return result.skippedReason;
+    case "command_unapproved":
+      return "unapproved";
+    default:
+      return "skipped";
+  }
+}
+
 interface GoalServices {
   readonly store: OrchestrationStore;
   readonly wakeDispatcher: WakeDispatcher;
@@ -93,6 +123,71 @@ export function createGoalHandlers({
   checkVerifier,
   metrics,
 }: GoalServices) {
+  function decideSuggestion(
+    actor: string,
+    payload: Record<string, unknown>,
+    status: "linked" | "dismissed",
+  ) {
+    const existing = store.goals.getThreadLink(requireRpcString(payload, "linkId") as ThreadLinkId);
+    if (!existing || existing.status !== "suggested" || existing.role !== payload.role) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "This suggestion has changed or was already decided. Review the current links.",
+      });
+    }
+    requireCheck(store, existing.checkId, "active");
+    return store.goals.upsertThreadLink({
+      actor,
+      checkId: existing.checkId,
+      environmentId: existing.environmentId,
+      threadId: existing.threadId,
+      role: existing.role,
+      status,
+      createdBy: "user",
+    });
+  }
+
+  function verificationBlock(check: GoalCheck): CheckVerification["outcome"] | null {
+    if (check.status !== "active") return "stale";
+    if (store.automationPause) return "paused";
+    const goal = store.goals.getGoal(check.goalId);
+    if (!goal) return "stale";
+    if (goal.status === "paused") return "goal_paused";
+    if (store.getSpace(goal.spaceId)?.status !== "active") return "space_inactive";
+    return null;
+  }
+
+  function runBlock(goalId: GoalId, afterVerification: boolean): GoalRunResult | null {
+    const goal = store.goals.getGoal(goalId);
+    if (!goal) return { triggered: false, outcome: "goal_deleted" };
+    const skipped = { triggered: false, goalStatus: goal.status };
+    if (goal.status === "achieved")
+      return {
+        ...skipped,
+        outcome: afterVerification ? "achieved_during_verification" : "already_achieved",
+      };
+    if (goal.status === "paused") return { ...skipped, outcome: "goal_paused" };
+    if (store.automationPause) return { ...skipped, outcome: "automation_paused" };
+    if (!goal.loopEnabled) return { ...skipped, outcome: "loop_disabled" };
+    if (store.getSpace(goal.spaceId)?.status !== "active")
+      return { ...skipped, outcome: "space_inactive" };
+    return null;
+  }
+
+  function requireCurrentReview(goalId: GoalId, expected: unknown) {
+    if (expected === undefined) return;
+    const goal = requireGoal(store, goalId);
+    if (
+      canonicalJson(goalReview(goal, store.goals.listChecksForGoal(goalId))) !==
+      canonicalJson(expected)
+    ) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "The Goal or its checks changed. Review the current progress and try again.",
+      });
+    }
+  }
+
   function parseGoalCloseMode(raw: unknown): GoalCloseMode {
     try {
       return decodeGoalCloseMode(raw);
@@ -142,8 +237,9 @@ export function createGoalHandlers({
           reason: 'Goal status must be "active" or "paused".',
         });
       }
-      const goal = commit(() =>
-        store.goals.updateGoal(actor, goalId, {
+      const goal = commit(() => {
+        requireCurrentReview(goalId, payload.expectedReview);
+        return store.goals.updateGoal(actor, goalId, {
           ...(payload.title === undefined ? {} : { title: requireRpcString(payload, "title") }),
           ...(payload.dueAt === undefined ? {} : { dueAt: parseDueAt(payload.dueAt) }),
           ...(payload.closeMode === undefined
@@ -156,8 +252,8 @@ export function createGoalHandlers({
             ? {}
             : { loopSchedule: parseSchedule(payload.loopSchedule) }),
           ...(status === undefined ? {} : { status }),
-        }),
-      );
+        });
+      });
       if (goal.loopEnabled && goal.status === "active") {
         goalLoop.evaluateSpaceGoals(goal.spaceId, `goal_updated:${goal.id}`);
       }
@@ -172,23 +268,25 @@ export function createGoalHandlers({
           reason: "Standing goals cannot be marked achieved.",
         });
       }
-      return commit(() =>
-        store.goals.updateGoal(actor, goalId, {
+      return commit(() => {
+        requireCurrentReview(goalId, payload.expectedReview);
+        return store.goals.updateGoal(actor, goalId, {
           status: "achieved",
           achievedAt: nowIso(),
-        }),
-      );
+        });
+      });
     },
 
     [ECHO_RPC_METHODS.goalsReopen]({ commit, actor, payload }) {
       const goalId = requireRpcString(payload, "goalId") as GoalId;
       requireGoal(store, goalId);
-      return commit(() =>
-        store.goals.updateGoal(actor, goalId, {
+      return commit(() => {
+        requireCurrentReview(goalId, payload.expectedReview);
+        return store.goals.updateGoal(actor, goalId, {
           status: "active",
           achievedAt: null,
-        }),
-      );
+        });
+      });
     },
 
     [ECHO_RPC_METHODS.goalsDelete]({ commit, actor, payload }) {
@@ -198,13 +296,23 @@ export function createGoalHandlers({
 
     async [ECHO_RPC_METHODS.goalsRunLoopNow]({ payload }) {
       const goalId = requireRpcString(payload, "goalId") as GoalId;
-      requireGoal(store, goalId);
+      // Pause can arrive during an asynchronous verifier. Re-read all eligibility
+      // before dispatch, including the last check closing this Goal.
+      const blocked = runBlock(goalId, false);
+      if (blocked) return blocked;
       await checkVerifier.verifyChecksForGoal(goalId);
-      const res = goalLoop.runGoalNow(goalId);
-      if (res.triggered) {
-        metrics.wakesEnqueued += 1;
-      }
-      return res;
+      const changed = runBlock(goalId, true);
+      if (changed) return changed;
+      const goal = requireGoal(store, goalId);
+      const busy = wakeDispatcher.getActiveWake(goal.spaceId) !== null;
+      const result = goalLoop.runGoalNow(goalId);
+      if (!result.triggered) return runBlock(goalId, true) ?? result;
+      metrics.wakesEnqueued++;
+      return {
+        triggered: true,
+        goalStatus: goal.status,
+        outcome: busy ? "queued_behind_turn" : "requested",
+      } satisfies GoalRunResult;
     },
 
     [ECHO_RPC_METHODS.checksCreate]({ commit, actor, payload }) {
@@ -252,9 +360,19 @@ export function createGoalHandlers({
 
     [ECHO_RPC_METHODS.checksMarkMet]({ commit, actor, payload, user }) {
       const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
-      requireCheck(store, checkId, "active");
-      return commit(() =>
-        store.goals.updateCheck(actor, "user", checkId, {
+      return commit(() => {
+        const check = requireCheck(store, checkId, "active");
+        if (
+          payload.expectedTarget !== undefined &&
+          canonicalJson(verificationTarget(check)) !== canonicalJson(payload.expectedTarget)
+        ) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason:
+              "The check or its proof changed. Review the current evidence before marking it met.",
+          });
+        }
+        return store.goals.updateCheck(actor, "user", checkId, {
           met: true,
           heldOpen: false,
           proofKind: "attestation",
@@ -264,8 +382,8 @@ export function createGoalHandlers({
               : "Marked as met by user.",
           proofBy: user.subject,
           proofAt: nowIso(),
-        }),
-      );
+        });
+      });
     },
 
     [ECHO_RPC_METHODS.checksMarkUnmet]({ commit, actor, payload }) {
@@ -313,10 +431,15 @@ export function createGoalHandlers({
 
     [ECHO_RPC_METHODS.checksRemove]({ commit, actor, payload }) {
       const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
-      const check = requireCheck(store, checkId);
-      if (check.status === "removed")
-        throw new EchoRpcError({ code: "conflict", reason: "The check was removed." });
-      return commit(() => store.goals.updateCheck(actor, "user", checkId, { status: "removed" }));
+      const removed = commit(() => store.goals.removeActiveCheck(actor, checkId));
+      checkVerifier.invalidatePending(checkId);
+      return removed;
+    },
+
+    [ECHO_RPC_METHODS.checksRestore]({ commit, actor, payload }) {
+      const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
+      const version = requireRpcString(payload, "restoreVersion");
+      return commit(() => store.goals.restoreCheck(actor, checkId, version));
     },
 
     [ECHO_RPC_METHODS.checksApproveCommand]({ commit, actor, payload }) {
@@ -347,14 +470,34 @@ export function createGoalHandlers({
 
     async [ECHO_RPC_METHODS.checksVerifyNow]({ payload }) {
       const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
-      requireCheck(store, checkId, "active");
-      await checkVerifier.verifyCheck(checkId);
-      return requireCheck(store, checkId);
+      const before = requireCheck(store, checkId);
+      const blocked = verificationBlock(before);
+      if (blocked) return { ...before, verification: { outcome: blocked, evidenceChanged: false } };
+      if (
+        payload.expectedTarget !== undefined &&
+        canonicalJson(verificationTarget(before)) !== canonicalJson(payload.expectedTarget)
+      ) {
+        return { ...before, verification: { outcome: "stale", evidenceChanged: false } };
+      }
+      const result = await checkVerifier.verifyCheck(checkId);
+      const after = requireCheck(store, checkId);
+      const outcome =
+        result.skippedReason === "stale" || result.skippedReason === "not_verifiable"
+          ? (verificationBlock(after) ?? verificationOutcome(result))
+          : verificationOutcome(result);
+      const verification: CheckVerification = {
+        outcome,
+        evidenceChanged:
+          (outcome === "passed" || outcome === "failed") &&
+          (before.proofAt !== after.proofAt ||
+            before.proofText !== after.proofText ||
+            before.proofKind !== after.proofKind),
+      };
+      return { ...after, verification };
     },
 
     [ECHO_RPC_METHODS.linksCreate]({ commit, actor, payload }) {
       const checkId = requireRpcString(payload, "checkId") as GoalCheckId;
-      requireCheck(store, checkId);
       const role = payload.role;
       if (role !== "works_for" && role !== "proof") {
         throw new EchoRpcError({
@@ -363,9 +506,11 @@ export function createGoalHandlers({
         });
       }
       return commit(() => {
+        requireCheck(store, checkId, "active");
         const link = store.goals.upsertThreadLink({
           actor,
           checkId,
+          requireUnlinked: true,
           environmentId: requireRpcString(payload, "environmentId") as EnvironmentId,
           threadId: requireRpcString(payload, "threadId") as ThreadId,
           role,
@@ -378,50 +523,35 @@ export function createGoalHandlers({
     },
 
     [ECHO_RPC_METHODS.linksAcceptSuggestion]({ commit, actor, payload }) {
-      const existing = store.goals.getThreadLink(
-        requireRpcString(payload, "linkId") as ThreadLinkId,
-      );
-      if (!existing)
-        throw new EchoRpcError({ code: "not_found", reason: "Thread link not found." });
-      return commit(() =>
-        store.goals.upsertThreadLink({
-          actor,
-          checkId: existing.checkId,
-          environmentId: existing.environmentId,
-          threadId: existing.threadId,
-          role: existing.role,
-          status: "linked",
-          createdBy: "user",
-        }),
-      );
+      return commit(() => decideSuggestion(actor, payload, "linked"));
     },
 
     [ECHO_RPC_METHODS.linksDismissSuggestion]({ commit, actor, payload }) {
-      const existing = store.goals.getThreadLink(
-        requireRpcString(payload, "linkId") as ThreadLinkId,
-      );
-      if (!existing)
-        throw new EchoRpcError({ code: "not_found", reason: "Thread link not found." });
-      return commit(() =>
-        store.goals.upsertThreadLink({
-          actor,
-          checkId: existing.checkId,
-          environmentId: existing.environmentId,
-          threadId: existing.threadId,
-          role: existing.role,
-          status: "dismissed",
-          createdBy: "user",
-        }),
-      );
+      return commit(() => decideSuggestion(actor, payload, "dismissed"));
     },
 
     [ECHO_RPC_METHODS.linksRemove]({ commit, actor, payload }) {
-      return commit(() => ({
-        removed: store.goals.removeThreadLink(
-          actor,
-          requireRpcString(payload, "linkId") as ThreadLinkId,
-        ),
-      }));
+      return commit(() => {
+        const link = store.goals.getThreadLink(requireRpcString(payload, "linkId") as ThreadLinkId);
+        if (!link || link.status !== "linked") {
+          throw new EchoRpcError({ code: "conflict", reason: "This thread is no longer linked." });
+        }
+        const check = requireCheck(store, link.checkId, "active");
+        const goal = requireGoal(store, check.goalId);
+        if (canonicalJson(payload.review) !== canonicalJson(linkRemovalReview(link, check, goal))) {
+          throw new EchoRpcError({
+            code: "conflict",
+            reason: "The Goal, link or proof changed. Review the current check before unlinking.",
+          });
+        }
+        const removed = store.goals.removeThreadLink(actor, link.id);
+        return {
+          removed,
+          clearedProof: check.met && !requireCheck(store, check.id).met,
+          reopenedGoal:
+            goal.status === "achieved" && requireGoal(store, goal.id).status === "active",
+        };
+      });
     },
   } satisfies Partial<RpcHandlers>;
 }

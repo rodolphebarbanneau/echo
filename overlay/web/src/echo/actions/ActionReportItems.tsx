@@ -1,3 +1,4 @@
+import { useReportAccess } from "./recoverySubjects";
 import {
   ECHO_RPC_METHODS,
   isReportDecision,
@@ -10,6 +11,7 @@ import {
 import { ListChecksIcon, RotateCcwIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { canBeginAction } from "./ActionView.logic";
+import { useRecoveryDecision } from "./RecoveryDecision";
 import { useEcho, type EchoContextValue } from "../EchoProvider";
 import { useCanOperateAutomation } from "../orchestrator/AutomationControls";
 import { itemProgress } from "../orchestrator/work";
@@ -28,15 +30,19 @@ import {
   toastManager,
 } from "../t3";
 import {
+  buildPendingDecisionPreview,
   canRestartItem,
   canStopItem,
   decisionReports,
+  formatReportItemDecisionLabel,
+  isOrdinaryReviewDecision,
   reportItemKey,
   reportsForChoice,
   selectedItems,
   type DecisionReport,
   type ReportCommit,
 } from "./reportItems";
+import { HostReportDecisionReceipt, PendingDecisionPreviewBlock } from "./ReportDecisionReceipt";
 
 type Submit = (
   action: Action,
@@ -47,12 +53,18 @@ type Submit = (
 type ReportClient = Pick<
   EchoContextValue,
   "activeHostEnvironmentId" | "status" | "state" | "rpc" | "mutate"
->;
+> &
+  Partial<Pick<EchoContextValue, "refreshSnapshot">>;
 
 function useReports(client: ReportClient, action: Action | null, includePending = false) {
   const { activeHostEnvironmentId, rpc, status } = client;
+  const access = useReportAccess(client.state, action);
   const [version, setVersion] = useState(0);
-  const [data, setData] = useState<{ key: string; results: readonly WorkerResult[] | null }>();
+  const [data, setData] = useState<{
+    key: string;
+    access: typeof access;
+    results: readonly WorkerResult[] | null;
+  }>();
   const actionId = action?.id;
   const spaceId = action?.spaceId;
   const key = JSON.stringify([
@@ -63,6 +75,7 @@ function useReports(client: ReportClient, action: Action | null, includePending 
     action?.createdAt,
     action?.resolvedAt,
     action?.resolution?.optionId,
+    action?.resolution?.stopItems,
     includePending,
     version,
   ]);
@@ -76,17 +89,18 @@ function useReports(client: ReportClient, action: Action | null, includePending 
       ...(includePending ? { includePending: true } : {}),
     }).then(
       ({ results }) => {
-        if (!disposed) setData({ key, results });
+        if (!disposed) setData({ key, access, results });
       },
       () => {
-        if (!disposed) setData({ key, results: null });
+        if (!disposed) setData({ key, access, results: null });
       },
     );
     return () => {
       disposed = true;
     };
-  }, [actionId, connected, includePending, key, rpc, spaceId]);
-  const results = connected && data?.key === key ? data.results : undefined;
+  }, [access, actionId, connected, includePending, key, rpc, spaceId]);
+  const results =
+    connected && data?.key === key && data.access === access ? data.results : undefined;
   return {
     results: results ?? [],
     loading: !!action && connected && results === undefined,
@@ -124,7 +138,25 @@ export function useHostReportDecision(
   canOperate: boolean,
   { action, disabled, submit, background = false, validateRule }: DecisionOptions,
 ) {
-  const eligible = action && !background && isReportDecision(action) ? action : null;
+  const archived =
+    action?.spaceId && client.state.spaces.get(action.spaceId)?.status === "archived";
+  const eligible = action && !background && !archived && isReportDecision(action) ? action : null;
+  const readOnly =
+    !!action &&
+    !background &&
+    action.status === "open" &&
+    !canOperate &&
+    (eligible !== null || isOrdinaryReviewDecision(action));
+  const recovery = useRecoveryDecision(client, background ? null : action, canOperate, submit);
+  const ordinaryResolved =
+    action &&
+    !background &&
+    !recovery.active &&
+    action.status === "resolved" &&
+    isOrdinaryReviewDecision(action)
+      ? action
+      : null;
+  const [historyVersion, setHistoryVersion] = useState(0);
   const pending = eligible?.status === "open" && canOperate ? eligible : null;
   const key = JSON.stringify([
     client.activeHostEnvironmentId,
@@ -233,12 +265,22 @@ export function useHostReportDecision(
     current?.work && pending && client.status === "connected"
       ? reportsForChoice(client.state, pending, current.work)
       : null;
+  const receiptKey = JSON.stringify([
+    client.activeHostEnvironmentId,
+    ordinaryResolved?.id,
+    ordinaryResolved?.spaceId,
+    ordinaryResolved?.createdAt,
+    ordinaryResolved?.resolvedAt,
+  ]);
   return {
     loading: !!current,
-    disabled: !!current || (eligible?.status === "open" && !canOperate),
+    recoveryDisabled: recovery.disabled,
+    showingRecovery: recovery.active,
+    disabled: !!current || readOnly || !!archived,
     onChoose: (target: Action, optionId: string) => {
       if (disabled || background || request.current || !canBeginAction(action, target, false))
         return;
+      if (recovery.active) return recovery.choose(target, optionId);
       if (!eligible) {
         void submit(target, { optionId });
         return;
@@ -247,50 +289,65 @@ export function useHostReportDecision(
       if (validateRule && !validateRule(pending).ok) return;
       void checkLinks(pending, optionId);
     },
-    controls:
-      eligible?.status === "resolved" ? (
-        <ReportHistory key={key} client={client} action={eligible} canOperate={canOperate} />
-      ) : eligible?.status === "open" && !canOperate ? (
+    receipt: ordinaryResolved ? (
+      <HostReportDecisionReceipt
+        key={receiptKey}
+        client={client}
+        action={ordinaryResolved}
+        version={historyVersion}
+      />
+    ) : null,
+    controls: recovery.active ? (
+      recovery.controls
+    ) : eligible?.status === "resolved" ? (
+      <ReportHistory
+        key={key}
+        client={client}
+        action={eligible}
+        canOperate={canOperate}
+        onChanged={() => setHistoryVersion((previous) => previous + 1)}
+      />
+    ) : readOnly ? (
+      <p role="status" className="my-2 text-xs text-muted-foreground">
+        You need permission to operate this workspace to answer this Action.
+      </p>
+    ) : pending && option && current ? (
+      current.phase === "submitting" ? null : current.phase === "checking" ? (
         <p role="status" className="my-2 text-xs text-muted-foreground">
-          You need permission to operate this workspace to answer this Action.
+          Checking follow-ups…{" "}
+          <Button size="xs" variant="outline" onClick={close}>
+            Cancel
+          </Button>
         </p>
-      ) : pending && option && current ? (
-        current.phase === "submitting" ? null : current.phase === "checking" ? (
-          <p role="status" className="my-2 text-xs text-muted-foreground">
-            Checking follow-ups…{" "}
-            <Button size="xs" variant="outline" onClick={close}>
-              Cancel
-            </Button>
-          </p>
-        ) : (
-          <ReportItemsDialog
-            key={key}
-            action={pending}
-            optionLabel={option.label}
-            reports={reports ?? []}
-            disabled={disabled || current.phase === "saving" || client.status !== "connected"}
-            saving={current.phase === "saving"}
-            loading={current.phase === "refreshing"}
-            retry={
-              reports === null
-                ? () => {
-                    if (
-                      request.current === current &&
-                      current.phase === "ready" &&
-                      !latest.current.disabled
-                    )
-                      void checkLinks(pending, option.id, "refresh");
-                  }
-                : undefined
-            }
-            afterFailure={!!current.afterFailure}
-            close={close}
-            onSubmit={(selection) =>
-              void save(pending, current, selection, current.work?.reportVersion)
-            }
-          />
-        )
-      ) : null,
+      ) : (
+        <ReportItemsDialog
+          key={key}
+          action={pending}
+          optionLabel={option.label}
+          reports={reports ?? []}
+          disabled={disabled || current.phase === "saving" || client.status !== "connected"}
+          saving={current.phase === "saving"}
+          loading={current.phase === "refreshing"}
+          retry={
+            reports === null
+              ? () => {
+                  if (
+                    request.current === current &&
+                    current.phase === "ready" &&
+                    !latest.current.disabled
+                  )
+                    void checkLinks(pending, option.id, "refresh");
+                }
+              : undefined
+          }
+          afterFailure={!!current.afterFailure}
+          close={close}
+          onSubmit={(selection) =>
+            void save(pending, current, selection, current.work?.reportVersion)
+          }
+        />
+      )
+    ) : null,
   };
 }
 
@@ -298,10 +355,12 @@ export function ReportHistory({
   client,
   action,
   canOperate,
+  onChanged,
 }: {
   readonly client: ReportClient;
   readonly action: Action;
   readonly canOperate: boolean;
+  readonly onChanged?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [other, setOther] = useState(false);
@@ -331,6 +390,7 @@ export function ReportHistory({
         ...selection,
       });
       setSubmitted((count) => count + 1);
+      onChanged?.();
       setOther(false);
       toastManager.add({
         title:
@@ -441,6 +501,17 @@ export function ReportItemsDialog({
   const outdated = count !== checked.size;
   const stop = count > 0;
   const allowUnchecked = !history && !!retry && !loading && !disabled && checked.size === 0;
+  const preview = !history
+    ? buildPendingDecisionPreview({
+        optionLabel,
+        reports,
+        checked: retained,
+        action,
+        loading: !!loading,
+        readFailed: !!retry,
+        outdated,
+      })
+    : null;
   return (
     <Dialog
       open
@@ -465,10 +536,14 @@ export function ReportItemsDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-4 text-sm wrap-anywhere">
-            <div className="border-l-2 border-border pl-3">
-              <p className="text-xs text-muted-foreground">{action.ask}</p>
-              <p className="font-medium">{optionLabel}</p>
-            </div>
+            {preview ? (
+              <PendingDecisionPreviewBlock ask={action.ask} preview={preview} />
+            ) : (
+              <div className="border-l-2 border-border pl-3">
+                <p className="text-xs text-muted-foreground">{action.ask}</p>
+                <p className="font-medium">{optionLabel}</p>
+              </div>
+            )}
             {toggleOther && (
               <Button variant="outline" size="sm" disabled={stop || disabled} onClick={toggleOther}>
                 {other ? "Back to linked items" : "Show other pending items in this Space"}
@@ -562,19 +637,26 @@ export function ReportItemsDialog({
                               : itemProgress(item, null)}
                           </p>
                         )}
-                        {item.userDecisions?.map((decision) => (
-                          <p
-                            key={JSON.stringify([
-                              decision.actionId,
-                              decision.operation,
-                              decision.at,
-                            ])}
-                            className="text-xs text-muted-foreground"
-                          >
-                            {decision.operation === "stop" ? "Stopped" : "Restarted"} ·{" "}
-                            {decision.label} · <RelativeTime timestamp={decision.at} />
-                          </p>
-                        ))}
+                        {item.userDecisions?.map((decision, decisionIndex, allDecisions) => {
+                          const hasPriorStop = allDecisions
+                            .slice(0, decisionIndex)
+                            .some(
+                              (prior) => prior.actionId === action.id && prior.operation === "stop",
+                            );
+                          return (
+                            <p
+                              key={JSON.stringify([
+                                decision.actionId,
+                                decision.operation,
+                                decision.at,
+                              ])}
+                              className="text-xs text-muted-foreground"
+                            >
+                              {formatReportItemDecisionLabel(action, decision, hasPriorStop)} ·{" "}
+                              {decision.label} · <RelativeTime timestamp={decision.at} />
+                            </p>
+                          );
+                        })}
                         {restart && onRestart && (
                           <Button
                             size="xs"

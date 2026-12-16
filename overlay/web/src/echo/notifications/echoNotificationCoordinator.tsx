@@ -10,6 +10,13 @@ import {
 import type { ReactNode } from "react";
 import { collectOrchestratorThreadIds, extractActionIdFromPath } from "../sidebar/scope";
 import {
+  composeActionNotification,
+  nativeAttentionCopy,
+  subscribeDesktopNotificationPreview,
+  type ActionDesktopNotificationPreview,
+  type NotificationThreadSource,
+} from "./actionNotificationPresentation";
+import {
   actionExpirationDeadlineMs,
   actionSoundKind,
   canonicalActionAttentionKey,
@@ -17,6 +24,7 @@ import {
   createUnifiedNotificationTracker,
   isEchoActionEligible,
   isHiddenNativeThread,
+  isMirroredNativeKey,
   linkedNativeAttentionForAction,
   type EchoVisibilityContext,
   type NativeProjectLike,
@@ -62,6 +70,7 @@ export interface NativeThreadStateLike {
   readonly thread: {
     readonly id: ThreadId;
     readonly projectId: string;
+    readonly title?: string | null | undefined;
     readonly archivedAt: string | null;
     readonly deletedAt: string | null;
     readonly lastVisitedAt?: string | null | undefined;
@@ -81,7 +90,10 @@ export interface AttachEchoNotificationsOptions<
   readonly getClientSettings: () => {
     readonly notificationMode: NotificationMode;
     readonly inAppNotificationsEnabled: boolean;
+    readonly language?: string | undefined;
+    readonly desktopNotificationPreview?: ActionDesktopNotificationPreview | undefined;
   };
+  readonly getLocale?: () => string | undefined;
   readonly setNotificationBadge: (count: number) => void;
   readonly playNotificationSound: (
     kind: NotificationSoundKind,
@@ -92,22 +104,25 @@ export interface AttachEchoNotificationsOptions<
   readonly getProjects: () => ReadonlyArray<NativeProjectLike>;
   readonly getHiddenThreadKeys: () => ReadonlySet<string>;
   readonly inProjectScope: (environmentId: EnvironmentId, projectId: string) => boolean;
+  readonly isNativeThreadFocused?: (environmentId: EnvironmentId, threadId: ThreadId) => boolean;
   readonly getWatchedThread: (environmentId: EnvironmentId, threadId: ThreadId) => TState | null;
   readonly isSnoozed: (state: TState, now: number) => boolean;
   readonly onWorkspaceSwitch: () => void;
 }
 
-function actionNotificationTitle(action: Action): string {
-  switch (action.kind) {
-    case "approval":
-      return "Approval needed";
-    case "input":
-      return "Input needed";
-    case "failed":
-      return "Action failed";
-    case "review":
-      return "Review ready";
-  }
+function nativeKey(
+  environmentId: EnvironmentId,
+  state: NativeThreadStateLike,
+  kind: NotificationSoundKind,
+) {
+  return canonicalNativeAttentionKey({
+    environmentId,
+    threadId: state.thread.id,
+    kind,
+    status: state.status,
+    requestId: state.requestId,
+    runId: state.thread.latestRun?.runId ?? null,
+  });
 }
 
 function actionToastType(action: Action): "success" | "error" | "warning" {
@@ -189,7 +204,14 @@ export function attachEchoNotifications<
   TState extends NativeThreadStateLike = NativeThreadStateLike,
 >(options: AttachEchoNotificationsOptions<TState>) {
   const tracker = createUnifiedNotificationTracker();
-  const openActionToasts = new Map<ActionId, Array<string>>();
+  const openActionToasts = new Map<
+    ActionId,
+    Array<{ readonly id: string; readonly isCurrent: () => boolean }>
+  >();
+  const openActionDesktopGuards = new Map<
+    string,
+    { readonly close: () => void; readonly isCurrent: () => boolean }
+  >();
   const nativeToastGuards = new Map<string, () => boolean>();
   const closeStaleNativeToasts = () => {
     if (!nativeToastGuards.size) return;
@@ -198,6 +220,30 @@ export function attachEchoNotifications<
       if (inAppNotificationsEnabled && current()) continue;
       nativeToastGuards.delete(id);
       options.toastManager.close(id);
+    }
+  };
+  const closeStaleActionToasts = () => {
+    if (!openActionToasts.size) return;
+    const { inAppNotificationsEnabled } = options.getClientSettings();
+    for (const [actionId, entries] of openActionToasts) {
+      const remaining = [];
+      for (const entry of entries) {
+        if (inAppNotificationsEnabled && entry.isCurrent()) {
+          remaining.push(entry);
+        } else {
+          options.toastManager.close(entry.id);
+        }
+      }
+      if (remaining.length === 0) openActionToasts.delete(actionId);
+      else openActionToasts.set(actionId, remaining);
+    }
+  };
+  const closeStaleActionDesktop = () => {
+    if (!openActionDesktopGuards.size) return;
+    for (const [key, entry] of openActionDesktopGuards) {
+      if (entry.isCurrent()) continue;
+      openActionDesktopGuards.delete(key);
+      entry.close();
     }
   };
   let latestSnapshot: EchoNotificationSnapshot | null = getEchoNotificationSnapshot();
@@ -221,17 +267,46 @@ export function attachEchoNotifications<
     },
   });
 
+  const threadSourceFor = (action: Action, now: number): NotificationThreadSource | null => {
+    if (!action.environmentId || !action.threadId) return null;
+    const watched = options.getWatchedThread(action.environmentId, action.threadId);
+    if (!watched) return null;
+    return {
+      id: watched.thread.id,
+      projectId: watched.thread.projectId,
+      title: watched.thread.title,
+      archivedAt: watched.thread.archivedAt,
+      deletedAt: watched.thread.deletedAt,
+      snoozed: options.isSnoozed(watched, now),
+    };
+  };
+
+  const composeForAction = (state: EchoClientState, action: Action, now: number) => {
+    const settings = options.getClientSettings();
+    return composeActionNotification({
+      state,
+      action,
+      visibility: buildVisibility(now),
+      thread: threadSourceFor(action, now),
+      language: settings.language,
+      explicitLocale: options.getLocale?.(),
+      desktopPreview: settings.desktopNotificationPreview,
+    });
+  };
+
   const forgetActionToast = (actionId: ActionId, toastId: string) => {
-    const remaining = (openActionToasts.get(actionId) ?? []).filter((id) => id !== toastId);
+    const remaining = (openActionToasts.get(actionId) ?? []).filter(
+      (entry) => entry.id !== toastId,
+    );
     if (remaining.length === 0) openActionToasts.delete(actionId);
     else openActionToasts.set(actionId, remaining);
   };
 
   const closeActionToasts = (actionIds: Iterable<ActionId>) => {
     for (const actionId of actionIds) {
-      const toastIds = openActionToasts.get(actionId);
-      if (!toastIds) continue;
-      for (const toastId of toastIds) options.toastManager.close(toastId);
+      const entries = openActionToasts.get(actionId);
+      if (!entries) continue;
+      for (const entry of entries) options.toastManager.close(entry.id);
       openActionToasts.delete(actionId);
     }
   };
@@ -251,7 +326,10 @@ export function attachEchoNotifications<
 
   const closeOpenedActionToasts = () => {
     const opened = activeActionId();
-    if (opened !== null) closeActionToasts([opened]);
+    if (opened !== null) {
+      closeActionToasts([opened]);
+      closeStaleNativeToasts();
+    }
   };
 
   const openActionRoute = (actionId: ActionId) => {
@@ -282,6 +360,7 @@ export function attachEchoNotifications<
       const result = tracker.expireDueActions(hostNow());
       if (result.expiredActionIds.length > 0) {
         closeActionToasts(result.expiredActionIds);
+        closeStaleNativeToasts();
       }
       if (result.badgeChanged) {
         options.setNotificationBadge(result.badgeCount);
@@ -291,9 +370,11 @@ export function attachEchoNotifications<
   };
 
   const presentAction = (action: Action, workspaceKey: string) => {
+    const snapshotState = latestSnapshot?.state ?? null;
+    if (!snapshotState) return;
     const { notificationMode: mode, inAppNotificationsEnabled } = options.getClientSettings();
     const soundKind = actionSoundKind(action);
-    const title = actionNotificationTitle(action);
+    const presentation = composeForAction(snapshotState, action, Date.now());
     const canonicalKey = canonicalActionAttentionKey(workspaceKey, action);
     const linkedThread = linkedNativeAttentionForAction(action);
     const expiresAtMs = actionExpirationDeadlineMs(action);
@@ -311,6 +392,25 @@ export function attachEchoNotifications<
         ? candidate
         : null;
     };
+    const currentPresentedAction = (channel: "inApp" | "desktop") => {
+      const candidate = currentAction();
+      if (!candidate || !latestSnapshot) return null;
+      if (
+        candidate.spaceId !== action.spaceId ||
+        candidate.kind !== action.kind ||
+        candidate.threadId !== action.threadId ||
+        candidate.environmentId !== action.environmentId ||
+        candidate.checkId !== action.checkId
+      )
+        return null;
+      if (channel === "desktop" && !presentation.desktop.isRich) return candidate;
+      const livePresentation = composeForAction(latestSnapshot.state, candidate, Date.now());
+      if (livePresentation.contentKey !== presentation.contentKey) return null;
+      const displayedSubject = presentation.subjectKeys[0];
+      if (displayedSubject && !livePresentation.subjectKeys.includes(displayedSubject)) return null;
+      if (channel === "desktop" && !livePresentation.desktop.isRich) return null;
+      return candidate;
+    };
 
     if (hasNotificationSound(mode)) {
       void options.playNotificationSound(
@@ -321,29 +421,38 @@ export function attachEchoNotifications<
       );
     }
 
+    if (
+      linkedThread &&
+      options.isNativeThreadFocused?.(linkedThread.environmentId, linkedThread.threadId)
+    )
+      return;
     const visibleAndFocused = document.visibilityState === "visible" && document.hasFocus();
     if (visibleAndFocused) {
       if (inAppNotificationsEnabled && activeActionId() !== action.id) {
+        const isToastCurrent = () => currentPresentedAction("inApp") !== null;
         const toastId = options.toastManager.add({
           onRemove: () => forgetActionToast(action.id, toastId),
           type: actionToastType(action),
-          title,
-          description: action.ask,
+          title: presentation.inApp.title,
+          description: presentation.inApp.description,
           data: {
             hideCopyButton: true,
             leadingIcon: actionLeadingIcon(action),
           },
           actionProps: {
-            children: "Open action",
+            children: presentation.inApp.actionLabel,
             onClick: () => {
-              if (!openActionToasts.get(action.id)?.includes(toastId)) return;
+              if (!openActionToasts.get(action.id)?.some((entry) => entry.id === toastId)) return;
               options.toastManager.close(toastId);
-              const target = currentAction();
+              const target = currentPresentedAction("inApp");
               if (target) openActionRoute(target.id);
             },
           },
         });
-        openActionToasts.set(action.id, [...(openActionToasts.get(action.id) ?? []), toastId]);
+        openActionToasts.set(action.id, [
+          ...(openActionToasts.get(action.id) ?? []),
+          { id: toastId, isCurrent: isToastCurrent },
+        ]);
       }
       return;
     }
@@ -351,25 +460,39 @@ export function attachEchoNotifications<
     if (!hasDesktopNotifications(mode)) return;
 
     let notification: Notification | null = null;
+    let desktopClosed = false;
+    const isDesktopCurrent = () => currentPresentedAction("desktop") !== null;
+    const desktopKey = `${canonicalKey}\u0000${action.id}\u0000${(actionSequence += 1)}`;
+    const closeDesktop = () => {
+      if (desktopClosed) return;
+      desktopClosed = true;
+      openActionDesktopGuards.delete(desktopKey);
+      notification?.close();
+    };
     if (typeof Notification !== "undefined" && Notification.permission === "granted") {
       const windows = options.isWindowsPlatform();
       const tag = hashNotificationTag(
-        JSON.stringify(["echo", workspaceKey, action.id, windows ? (actionSequence += 1) : null]),
+        JSON.stringify(["echo", workspaceKey, action.id, windows ? actionSequence : null]),
       );
       try {
-        notification = new Notification(title, {
-          body: action.ask,
+        notification = new Notification(presentation.desktop.title, {
+          body: presentation.desktop.body,
           tag,
           silent: true,
           requireInteraction: soundKind === "completion" && windows,
         });
         notification.addEventListener("click", () => {
-          const target = currentAction();
+          if (desktopClosed) return;
+          const target = currentPresentedAction("desktop");
           if (!target) return;
-          notification?.close();
+          closeDesktop();
           window.focus();
           void window.desktopBridge?.revealWindow().catch(() => undefined);
           openActionRoute(target.id);
+        });
+        openActionDesktopGuards.set(desktopKey, {
+          close: closeDesktop,
+          isCurrent: isDesktopCurrent,
         });
       } catch {
         notification = null;
@@ -383,7 +506,7 @@ export function attachEchoNotifications<
         actionId: action.id,
         expiresAtMs,
         linkedThread,
-        closeNotification: () => notification?.close(),
+        closeNotification: closeDesktop,
       },
       { trackPending: true },
     );
@@ -417,7 +540,10 @@ export function attachEchoNotifications<
     if (effect.workspaceSwitched) {
       actionGeneration += 1;
       closeAllActionToasts();
+      closeStaleActionDesktop();
     }
+    closeStaleActionToasts();
+    closeStaleActionDesktop();
     closeStaleNativeToasts();
     if (
       effect.workspaceSwitched ||
@@ -432,6 +558,7 @@ export function attachEchoNotifications<
   };
 
   const unsubscribeEcho = subscribeEchoNotificationSnapshot(syncEchoSnapshot);
+  const unsubscribePreviews = subscribeDesktopNotificationPreview(closeStaleActionDesktop);
   const unsubscribeRoute = options.router.subscribe("onResolved", closeOpenedActionToasts);
   syncEchoSnapshot(latestSnapshot);
 
@@ -475,15 +602,44 @@ export function attachEchoNotifications<
       ) {
         return false;
       }
-      const key = canonicalNativeAttentionKey({
-        environmentId,
-        threadId: state.thread.id,
-        kind,
-        status: state.status,
-        requestId: state.requestId,
-        runId: state.thread.latestRun?.runId ?? null,
-      });
-      return tracker.shouldPresentNative(key);
+      return tracker.shouldPresentNative(nativeKey(environmentId, state, kind));
+    },
+
+    nativeAttentionPreview(kind: NotificationSoundKind) {
+      if (kind !== "input") return null;
+      // A thread shell doesn't classify private inputs. Never send its title to
+      // the OS. Standalone T3 without a mounted Echo workspace keeps its heading.
+      const copy = nativeAttentionCopy(options.getClientSettings().language, options.getLocale?.());
+      return { ...copy, title: latestSnapshot ? copy.title : undefined };
+    },
+
+    /** True when the click belongs to Echo, including an unavailable mirror.
+     * Only the exact native request may redirect an alert to a decision. */
+    openMirroredAction(
+      environmentId: EnvironmentId,
+      state: NativeThreadStateLike,
+      kind: NotificationSoundKind,
+      desktop: boolean,
+    ): boolean {
+      const key = nativeKey(environmentId, state, kind);
+      if (!isMirroredNativeKey(key)) return false;
+      if (disposed || tracker.isSuppressed(key)) return true;
+      const id = tracker.currentActionId(key);
+      if (!id) return false;
+      const action = latestSnapshot?.state.actions.get(id);
+      if (
+        !latestSnapshot?.state.hydrated ||
+        !action ||
+        canonicalActionAttentionKey(latestSnapshot.workspaceId ?? "default", action) !== key ||
+        !isEchoActionEligible(latestSnapshot.state, action, buildVisibility(Date.now()), hostNow())
+      )
+        return true;
+      if (desktop) {
+        window.focus();
+        void window.desktopBridge?.revealWindow().catch(() => undefined);
+      }
+      openActionRoute(action.id);
+      return true;
     },
 
     trackNativeToast(id: string, current: () => boolean): void {
@@ -502,14 +658,11 @@ export function attachEchoNotifications<
       trackPending: boolean,
     ): () => boolean {
       const owner = latestSnapshot?.sessionToken;
-      const canonicalKey = canonicalNativeAttentionKey({
-        environmentId,
-        threadId: state.thread.id,
-        kind,
-        status: state.status,
-        requestId: state.requestId,
-        runId: state.thread.latestRun?.runId ?? null,
-      });
+      const generation = actionGeneration;
+      const canonicalKey = nativeKey(environmentId, state, kind);
+      // A failed/denied OS notification still earns a badge, but it does not
+      // count as presenting the request. A separate sound/foreground toast does.
+      const announced = !trackPending || notification !== null;
       const result = tracker.recordNativePresented(
         {
           canonicalKey,
@@ -520,7 +673,7 @@ export function attachEchoNotifications<
           visitedAtMs: threadVisitedAtMs(state.thread.lastVisitedAt),
           closeNotification: () => notification?.close(),
         },
-        { trackPending },
+        { trackPending, announced },
       );
       if (result.badgeChanged) {
         options.setNotificationBadge(result.badgeCount);
@@ -530,7 +683,12 @@ export function attachEchoNotifications<
       return () => {
         if (
           disposed ||
+          generation !== actionGeneration ||
           (owner && owner !== latestSnapshot?.sessionToken) ||
+          (!trackPending && activeActionId() === tracker.currentActionId(canonicalKey)) ||
+          (announced &&
+            isMirroredNativeKey(canonicalKey) &&
+            !tracker.hasNativeAnnouncement(canonicalKey)) ||
           tracker.isSuppressed(canonicalKey)
         )
           return false;
@@ -566,6 +724,8 @@ export function attachEchoNotifications<
       // Only queued alerts and mirrored Actions need reconciliation. Avoid walking
       // the entire environment or reading every thread's snooze state on each event.
       closeStaleNativeToasts();
+      closeStaleActionToasts();
+      closeStaleActionDesktop();
       const result = tracker.reconcileNativeEnvironment({
         environmentId,
         liveThreads: {
@@ -625,6 +785,7 @@ export function attachEchoNotifications<
     },
 
     clearPending(): void {
+      openActionDesktopGuards.clear();
       tracker.clearPending();
       options.setNotificationBadge(0);
     },
@@ -634,8 +795,10 @@ export function attachEchoNotifications<
       closeStaleNativeToasts();
       clearExpirationTimer();
       unsubscribeEcho();
+      unsubscribePreviews();
       unsubscribeRoute();
       if (tracker.clearPending().badgeChanged) options.setNotificationBadge(0);
+      openActionDesktopGuards.clear();
       closeAllActionToasts();
     },
   };

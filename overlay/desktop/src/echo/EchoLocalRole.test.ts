@@ -444,6 +444,7 @@ describe("local services", () => {
       APPDATA: "roaming",
       LOCALAPPDATA: "local",
       SystemRoot: "windows",
+      OS: "Windows_NT",
       NODE_OPTIONS: "--require unwanted",
       ECHO_HOME: "existing",
       T3CODE_HOME: "stock",
@@ -457,6 +458,7 @@ describe("local services", () => {
     expect(env).toMatchObject({
       Path: parent.Path,
       SystemRoot: parent.SystemRoot,
+      OS: parent.OS,
       USERPROFILE: parent.USERPROFILE,
       APPDATA: parent.APPDATA,
       LOCALAPPDATA: parent.LOCALAPPDATA,
@@ -569,6 +571,7 @@ describe("local services", () => {
     expect(primaryRole(readRegistry(dir))).toBe("worker");
     const parent = {
       PATH: "bin",
+      OS: "Windows_NT",
       ECHO_HOME: "existing",
       OPENAI_API_KEY: "secret",
       NODE_OPTIONS: "--require bad",
@@ -577,6 +580,7 @@ describe("local services", () => {
     const a = hostEnvironment(dir, first, parent);
     const b = hostEnvironment(dir, second, parent);
     expect(a.PATH).toBe("bin");
+    expect(a.OS).toBe(parent.OS);
     expect(a.OPENAI_API_KEY).toBeUndefined();
     expect(a.NODE_OPTIONS).toBeUndefined();
     expect(a.CODEX_HOME).not.toBe("shared");

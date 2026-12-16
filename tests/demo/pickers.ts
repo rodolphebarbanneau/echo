@@ -41,14 +41,15 @@ export async function verifyTitleMenus(page: Page, base: string) {
   const title = page.locator('[aria-current="page"] [data-echo-title-switcher]');
   const popup = page.locator("[data-breadcrumb-picker]");
   const options = popup.getByRole("option");
+  const switcherFor = (text: string) => title.and(page.getByLabel(text));
   async function switchTo(from: string, search: string, expectedCount?: number) {
-    await title.filter({ hasText: from }).click();
+    await switcherFor(from).click();
     await options.first().waitFor();
     if (expectedCount !== undefined) assert.equal(await options.count(), expectedCount);
     await popup.locator("input").fill(search);
     await options.filter({ hasText: search }).first().waitFor();
     await popup.locator("input").press("Enter");
-    await title.filter({ hasText: search }).waitFor();
+    await switcherFor(search).waitFor();
     await popup.waitFor({ state: "hidden" });
   }
   const sidebar = page.locator("[data-app-sidebar]");

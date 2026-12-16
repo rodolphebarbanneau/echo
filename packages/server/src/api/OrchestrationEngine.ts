@@ -10,6 +10,7 @@ import {
 import * as Schema from "effect/Schema";
 import {
   assistanceExpiresAt,
+  isWorkerRecovery,
   DEFAULT_ORCHESTRATOR_PROFILE,
   profileFromSelection,
   ECHO_RPC_METHODS,
@@ -982,6 +983,12 @@ export class OrchestrationEngine {
             const saved = cached as Action;
             if (
               saved.id !== payload.actionId ||
+              (isWorkerRecovery(saved) &&
+                (!payload.recoveryVersion ||
+                  payload.recoveryVersion !==
+                    this.store.database.db
+                      .prepare("SELECT version FROM worker_recovery_receipt WHERE action_id=?")
+                      .get(saved.id)?.version)) ||
               canonicalJson(saved.resolution) !==
                 canonicalJson({
                   ...(payload.resolution as Record<string, unknown>),
@@ -1009,8 +1016,8 @@ export class OrchestrationEngine {
         this.store.automationPause &&
         (method === ECHO_RPC_METHODS.orchestratorSend ||
           method === ECHO_RPC_METHODS.actionsAskFirst ||
-          method === ECHO_RPC_METHODS.goalsRunLoopNow ||
-          method === ECHO_RPC_METHODS.checksVerifyNow ||
+          // Goal runs and verifications return typed pause outcomes from goalRpc,
+          // including pauses arriving during verification.
           method === ECHO_RPC_METHODS.checksClearHold ||
           (method === ECHO_RPC_METHODS.actionsReopen && payload.sendUndoToThread === true) ||
           (method === ECHO_RPC_METHODS.orchestratorControlWorker &&

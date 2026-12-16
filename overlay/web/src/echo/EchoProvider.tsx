@@ -1,4 +1,5 @@
 import { reconcileActionAttachments } from "./actions/actionDiscussionState";
+import { useRecoverySubjects } from "./actions/recoverySubjects";
 import { isHelperTab, type BrowserTab } from "./actions/sharedBrowser";
 import { EchoConnection, createMutationId } from "@echo/client/connection";
 import { emptyEchoState, managedThreadKey, type EchoClientState } from "@echo/client/sync";
@@ -75,7 +76,7 @@ export interface EchoContextValue {
   readonly retryConnection: () => Promise<void>;
 }
 
-const EchoContext = createContext<EchoContextValue | null>(null);
+export const EchoContext = createContext<EchoContextValue | null>(null);
 
 function targetDescriptorKey(target: WorkspaceTarget): string {
   switch (target.kind) {
@@ -243,7 +244,8 @@ function EchoConnectionSession({
   if (activeHostEnvironmentId) hosts.delete(activeHostEnvironmentId);
   // A native connection or execution grant does not make another workspace's
   // private Orchestrator threads part of this workspace.
-  const scoped = hosts.size ? { ...state, otherWorkspaceHosts: hosts } : state;
+  const named = useRecoverySubjects(state, activeHostEnvironmentId, commands.rpc);
+  const scoped = hosts.size ? { ...named, otherWorkspaceHosts: hosts } : named;
   useEchoNotificationSync(activeHostEnvironmentId, scoped, connection.getServerOffsetMs());
   const layout = useWorkspaceLayout(activeHostEnvironmentId, scoped);
   const activeHostEnvRecord = activeHostEnvironmentId

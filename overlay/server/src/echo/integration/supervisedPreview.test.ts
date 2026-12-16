@@ -6,11 +6,14 @@ import * as ServerBrowserPage from "../../preview/ServerBrowserPage.ts";
 import { BrowserControlInterrupted, SessionControl } from "../../preview/SessionControl.ts";
 import {
   bindSupervisedViewer,
-  supervisedDisplay,
+  inspectSupervisedBrowser,
   invalidateViewer,
   previewControlsDenied,
+  readLiveSupervisedBrowserStatus,
   registerLegacyAssistance,
+  releaseSupervisedTabs,
   supervised,
+  supervisedDisplay,
   withSupervision,
 } from "./supervisedPreview.ts";
 
@@ -546,4 +549,153 @@ it("directs a human to a pending dialog without exposing its contents", async ()
   const dispatch = withSupervision(tabMap(tab), execute);
   await expect(dispatch(snapshot, deadline)).rejects.toThrow(/user to handle the dialog/);
   expect(execute).not.toHaveBeenCalled();
+});
+
+it("inspects live viewer states for one helper without leaking page details or other threads", async () => {
+  const checkedAt = "2026-04-01T12:00:00.000Z";
+  const serverEpoch = "8f8956e5-3d05-4800-9b07-5aa00b199038";
+  const foreign = { ...makeTab(`tab_9_${serverEpoch}`), threadId: ThreadId.make("other-thread") };
+  const unclaimed = makeTab(`tab_8_${serverEpoch}`, null);
+  const closing = { ...makeTab(`tab_7_${serverEpoch}`), closing: true };
+
+  expect(
+    inspectSupervisedBrowser(tabMap(foreign, unclaimed, closing), threadId, checkedAt),
+  ).toEqual({
+    state: "missing",
+    visible: false,
+    tabLabels: [],
+    controlOwner: null,
+    checkedAt,
+  });
+
+  const activeTab = Object.assign(makeTab(`tab_3_${serverEpoch}`), {
+    url: "https://secret-user:pw@private.example/account?token=xyz",
+    title: "Private Account",
+  });
+  const tabs = tabMap(activeTab, foreign, unclaimed, closing);
+  const activeStatus = inspectSupervisedBrowser(tabs, threadId, checkedAt);
+  expect(activeStatus).toEqual({
+    state: "active",
+    visible: true,
+    tabLabels: ["tab_3"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+  const serializedActive = JSON.stringify(activeStatus);
+  expect(serializedActive).not.toContain(serverEpoch);
+  expect(serializedActive).not.toContain("private.example");
+  expect(serializedActive).not.toContain("Private Account");
+  expect(serializedActive).not.toContain(agentSessionId);
+  expect(serializedActive).not.toContain("tab_9");
+
+  await activeTab.control.take("human");
+  expect(inspectSupervisedBrowser(tabs, threadId, checkedAt)).toEqual({
+    state: "human_control",
+    visible: true,
+    tabLabels: ["tab_3"],
+    controlOwner: "human",
+    checkedAt,
+  });
+  await activeTab.control.release("human");
+
+  const dialogTab = { ...activeTab, dialog: { message: "Secret OTP 918273" } };
+  const dialogStatus = inspectSupervisedBrowser(tabMap(dialogTab), threadId, checkedAt);
+  expect(dialogStatus).toEqual({
+    state: "dialog",
+    visible: true,
+    tabLabels: ["tab_3"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+  expect(JSON.stringify(dialogStatus)).not.toContain("Secret OTP 918273");
+
+  invalidateViewer(activeTab.viewer);
+  expect(inspectSupervisedBrowser(tabs, threadId, checkedAt)).toEqual({
+    state: "stalled",
+    visible: false,
+    tabLabels: ["tab_3"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+
+  activeTab.viewer.paused = true;
+  expect(inspectSupervisedBrowser(tabs, threadId, checkedAt)).toEqual({
+    state: "paused",
+    visible: false,
+    tabLabels: ["tab_3"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+
+  activeTab.viewer.paused = false;
+  activeTab.viewer.canOperate = false;
+  expect(inspectSupervisedBrowser(tabs, threadId, checkedAt)).toEqual({
+    state: "read_only",
+    visible: false,
+    tabLabels: ["tab_3"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+
+  activeTab.viewers.clear();
+  expect(inspectSupervisedBrowser(tabs, threadId, checkedAt)).toEqual({
+    state: "disconnected",
+    visible: false,
+    tabLabels: ["tab_3"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+
+  const secondTab = makeTab(`tab_1a_${serverEpoch}`);
+  const ambiguous = inspectSupervisedBrowser(
+    tabMap(activeTab, secondTab, foreign),
+    threadId,
+    checkedAt,
+  );
+  expect(ambiguous).toEqual({
+    state: "ambiguous",
+    visible: true,
+    tabLabels: ["tab_3", "tab_1a"],
+    controlOwner: null,
+    checkedAt,
+  });
+  expect(JSON.stringify(ambiguous)).not.toContain(serverEpoch);
+
+  expect(inspectSupervisedBrowser(tabs, ThreadId.make("ordinary-thread"), checkedAt)).toMatchObject(
+    {
+      state: "unavailable",
+      visible: false,
+      tabLabels: [],
+      controlOwner: null,
+      checkedAt,
+    },
+  );
+
+  withSupervision(tabMap(secondTab), vi.fn());
+  expect(readLiveSupervisedBrowserStatus(threadId, checkedAt)).toEqual({
+    state: "active",
+    visible: true,
+    tabLabels: ["tab_1a"],
+    controlOwner: "agent",
+    checkedAt,
+  });
+  expect(
+    readLiveSupervisedBrowserStatus(ThreadId.make("ordinary-thread"), checkedAt),
+  ).toMatchObject({
+    state: "unavailable",
+    visible: false,
+  });
+});
+
+it("ignores tabs before reveal and drops only the closing server's live viewer", () => {
+  const hidden = { ...makeTab("tab_A_early"), reveal: false };
+  const initial = tabMap(hidden);
+  const next = tabMap(makeTab("tab_B_current"));
+  withSupervision(initial, vi.fn());
+  expect(readLiveSupervisedBrowserStatus(threadId).state).toBe("missing");
+  withSupervision(next, vi.fn());
+  releaseSupervisedTabs(initial);
+  expect(readLiveSupervisedBrowserStatus(threadId).tabLabels).toEqual(["tab_B"]);
+  releaseSupervisedTabs(next);
+  expect(readLiveSupervisedBrowserStatus(threadId).state).toBe("unavailable");
 });

@@ -4,6 +4,26 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.17] - 2026-12-17
+
+### Decisions and notifications
+
+- Actions now show what prompted each question and what your choices change. Echo keeps answers for different documents separate and recognizes more repeat questions. Interview scripts and fictional examples in Markdown tables stay out of your queue.
+- Grouped requests name the unfinished work. Expand the reports before choosing **Return for review** or **Close without another review**. If the work changes while you decide, Echo shows the change and asks you to choose again.
+- Review which follow-ups will stop before saving. Under **Actions → By you**, see what stopped with your answer and what changed later. [Review decisions and receipts](docs/actions.mdx)
+- In-app alerts identify the work. Desktop alerts keep details private unless you enable **Show Action previews** on that device.
+
+### Goals and workers
+
+- Review the checklist before opening thread history, search all eligible threads, and return to the same check. Echo warns when unlinking proof could reopen a Goal. Undoing a check removal restores its links and original proof.
+- See what **Run now** requested, which checks need your review, and when custom schedules run. Activity stays with a renamed Goal. Failed saves keep your edits available for retry. [Manage Goals](docs/goals.mdx)
+- Follow-ups can wait for the same worker run across restarts. The Orchestrator can check the shared browser’s status before asking you to troubleshoot it.
+
+### Windows and upgrades
+
+- Fixed a missing Windows environment variable that caused Codex CLI updates to fail in local workspaces.
+- The host upgrades the workspace database to schema 22. Reload browser tabs and update connected clients before answering grouped requests. To switch back to Alpha 16, restore your pre-upgrade backup. [Upgrade guide](docs/upgrade.mdx)
+
 ## [0.1.0-alpha.16] - 2026-12-16
 
 ### Supervised browsing

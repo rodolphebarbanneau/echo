@@ -13,7 +13,8 @@ import type {
   ThreadLink,
   ThreadLinkId,
 } from "@echo/contracts";
-import { newId, canonicalJson } from "../recordIdentity.ts";
+import { EchoRpcError } from "@echo/contracts";
+import { newId, canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import { mapGoal, mapCheck, mapLink } from "./rows.ts";
 import type { StoreTransactions } from "./StoreTransactions.ts";
 import type { ActionStore } from "./ActionStore.ts";
@@ -245,7 +246,8 @@ export class GoalStore {
           ? null
           : (patch.achievedAt ?? existing.achievedAt ?? nowIso()),
     };
-    return this.transactions.commit(actor, "goal.updated", "goal", goalId, { ...patch }, (emit) => {
+    const detail: Record<string, unknown> = { ...patch };
+    return this.transactions.commit(actor, "goal.updated", "goal", goalId, detail, (emit) => {
       this.db
         .prepare(
           `UPDATE goal SET title = ?, due_at = ?, close_mode = ?, status = ?, loop_enabled = ?, loop_schedule = ?, achieved_at = ? WHERE id = ?`,
@@ -261,14 +263,51 @@ export class GoalStore {
           updated.id,
         );
       emit({ kind: "goal", value: updated });
+      let final = updated;
       if (
         closeMode !== existing.closeMode ||
         (existing.status === "paused" && status === "active")
       ) {
         this.reconcileGoalStatusInTx(goalId, emit);
-        return this.getGoal(goalId)!;
+        final = this.getGoal(goalId)!;
       }
-      return updated;
+      const changedFields: Array<string> = [];
+      if (final.status !== existing.status) {
+        detail.previousStatus = existing.status;
+        detail.status = final.status;
+        changedFields.push("status");
+      } else {
+        delete detail.status;
+      }
+      if (final.title !== existing.title) {
+        detail.previousTitle = existing.title;
+        detail.title = final.title;
+        changedFields.push("title");
+      }
+      if (final.dueAt !== existing.dueAt) {
+        detail.previousDueAt = existing.dueAt;
+        detail.dueAt = final.dueAt;
+        changedFields.push("dueAt");
+      }
+      if (final.closeMode !== existing.closeMode) {
+        detail.previousCloseMode = existing.closeMode;
+        detail.closeMode = final.closeMode;
+        changedFields.push("closeMode");
+      }
+      if (final.loopEnabled !== existing.loopEnabled) {
+        detail.previousLoopEnabled = existing.loopEnabled;
+        detail.loopEnabled = final.loopEnabled;
+        changedFields.push("loopEnabled");
+      }
+      if (final.loopSchedule !== existing.loopSchedule) {
+        detail.previousLoopSchedule = existing.loopSchedule;
+        detail.loopSchedule = final.loopSchedule;
+        changedFields.push("loopSchedule");
+      }
+      if (changedFields.length > 0) {
+        detail.changedFields = changedFields;
+      }
+      return final;
     });
   }
 
@@ -436,17 +475,67 @@ export class GoalStore {
     actor: string,
     caller: "user" | "verifier" | "system",
     checkId: GoalCheckId,
-    patch: CheckPatch,
+    {
+      verificationOutcome,
+      ...patch
+    }: CheckPatch & {
+      /** Activity metadata only. The standing verdict can survive a failed probe. */
+      readonly verificationOutcome?: "passed" | "failed" | "inconclusive";
+    },
   ): GoalCheck {
     const change = this.prepareCheckUpdate(caller, checkId, patch);
-    return this.transactions.commit(
-      actor,
-      "check.updated",
-      "check",
-      checkId,
-      { caller, met: change.updated.met },
-      (emit) => this.saveCheckInTx(change, emit),
-    );
+    const { existing, updated, verifierChanged } = change;
+    const goalBefore = this.getGoal(existing.goalId)?.status ?? null;
+    const changedFields: Array<string> = [];
+    if (updated.met !== existing.met) changedFields.push("met");
+    if (updated.heldOpen !== existing.heldOpen) changedFields.push("heldOpen");
+    if (updated.status !== existing.status) changedFields.push("status");
+    if (updated.text !== existing.text) changedFields.push("text");
+    if (verifierChanged) changedFields.push("verifier");
+    if (updated.expectedProof !== existing.expectedProof) changedFields.push("expectedProof");
+    if (
+      updated.verifierApprovalDigest !== null &&
+      updated.verifierApprovalDigest !== existing.verifierApprovalDigest
+    ) {
+      changedFields.push("commandApproval");
+    }
+    if (patch.lastVerifiedAt !== undefined) changedFields.push("verification");
+    const detail: Record<string, unknown> = {
+      goalId: updated.goalId,
+      caller,
+      met: updated.met,
+      previousMet: existing.met,
+      ...(updated.heldOpen !== existing.heldOpen
+        ? { heldOpen: updated.heldOpen, previousHeldOpen: existing.heldOpen }
+        : updated.heldOpen
+          ? { heldOpen: true }
+          : {}),
+      ...(updated.status !== existing.status
+        ? { status: updated.status, previousStatus: existing.status }
+        : {}),
+      ...(updated.proofKind !== null ? { proofKind: updated.proofKind } : {}),
+      ...(caller === "verifier" || verifierChanged ? { verifierKind: updated.verifierKind } : {}),
+      ...(caller === "verifier" && verificationOutcome
+        ? { verificationOutcome, verified: verificationOutcome === "passed" }
+        : {}),
+      ...(caller === "verifier" && (verificationOutcome === "failed" || patch.met === false)
+        ? { verificationFailed: true }
+        : {}),
+      ...(patch.lastCommandResult?.exitCode === null &&
+      /^Timed out after \d+ ms$/u.test(patch.lastCommandResult.error ?? "")
+        ? { commandTimedOut: true }
+        : {}),
+      ...(changedFields.length > 0 ? { changedFields } : {}),
+    };
+    return this.transactions.commit(actor, "check.updated", "check", checkId, detail, (emit) => {
+      const saved = this.saveCheckInTx(change, emit);
+      const goalAfter = this.getGoal(existing.goalId)?.status ?? null;
+      if (goalBefore && goalAfter && goalAfter !== goalBefore) {
+        detail.goalStatusBefore = goalBefore;
+        detail.goalStatusAfter = goalAfter;
+      }
+      return saved;
+    });
   }
 
   detachVerifierInTx(checkId: GoalCheckId, emit: (delta: EchoDeltaEntity) => void): void {
@@ -455,6 +544,68 @@ export class GoalStore {
       verifierConfig: { kind: "none" },
     });
     this.saveCheckInTx(change, emit);
+  }
+
+  // Only a removal from the active checklist can be undone. An expired
+  // proposal, or a token from a previous remove/restore cycle, cannot qualify.
+  private removalVersion(actor: string, check: GoalCheck): string | null {
+    if (check.status !== "removed") return null;
+    const change = this.db
+      .prepare(`SELECT id, actor, verb FROM activity WHERE subject_type='check'
+        AND subject_id=? ORDER BY rowid DESC LIMIT 1`)
+      .get(check.id);
+    if (change?.verb !== "check.removed" || change.actor !== actor) return null;
+    const goal = this.getGoal(check.goalId);
+    if (!goal) return null;
+    const links = this.db
+      .prepare("SELECT * FROM thread_link WHERE check_id=? ORDER BY id")
+      .all(check.id)
+      .map(mapLink);
+    return sha256Hex(canonicalJson([change.id, check, goal, links]));
+  }
+
+  removeActiveCheck(actor: string, checkId: GoalCheckId) {
+    return this.transactions.atomic(() => {
+      if (this.getCheck(checkId)?.status !== "active") {
+        throw new EchoRpcError({ code: "conflict", reason: "This check is no longer active." });
+      }
+      const change = this.prepareCheckUpdate("user", checkId, { status: "removed" });
+      const check = this.transactions.commit(
+        actor,
+        "check.removed",
+        "check",
+        checkId,
+        { goalId: change.updated.goalId },
+        (emit) => this.saveCheckInTx(change, emit),
+      );
+      const restoreVersion = this.removalVersion(actor, check);
+      if (!restoreVersion) throw new Error("Missing check removal record.");
+      return { ...check, restoreVersion };
+    });
+  }
+
+  restoreCheck(actor: string, checkId: GoalCheckId, restoreVersion: string): GoalCheck {
+    return this.transactions.atomic(() => {
+      const check = this.getCheck(checkId);
+      if (!check || this.removalVersion(actor, check) !== restoreVersion) {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason:
+            "The Goal, check or its links changed. Reopen the Goal to review the latest checklist before adding a replacement.",
+        });
+      }
+      // Only status changes. Keep identity, position, evidence, approval
+      // digest, holds and every link exactly as they were, including dismissals.
+      const change = this.prepareCheckUpdate("user", checkId, { status: "active" });
+      return this.transactions.commit(
+        actor,
+        "check.restored",
+        "check",
+        checkId,
+        { goalId: check.goalId },
+        (emit) => this.saveCheckInTx(change, emit),
+      );
+    });
   }
 
   private prepareCheckUpdate(
@@ -508,7 +659,7 @@ export class GoalStore {
       updated.heldOpen ||
       updated.met ||
       (caller === "verifier" && patch.met === false);
-    return { updated, expireConfirmation };
+    return { existing, updated, expireConfirmation, verifierChanged };
   }
 
   private saveCheckInTx(
@@ -581,6 +732,7 @@ export class GoalStore {
     readonly role: ThreadLink["role"];
     readonly status: ThreadLink["status"];
     readonly createdBy: ThreadLink["createdBy"];
+    readonly requireUnlinked?: boolean;
   }): ThreadLink | null {
     const existing = this.db
       .prepare(
@@ -592,6 +744,12 @@ export class GoalStore {
 
     if (existing) {
       const mapped = mapLink(existing);
+      if (input.requireUnlinked && mapped.status !== "dismissed") {
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This thread already has a link or suggestion. Review it before continuing.",
+        });
+      }
       if (input.status === "suggested") {
         // A suggestion cannot revive a dismissal or downgrade a confirmed link.
         if (mapped.status === "dismissed") return null;

@@ -1,6 +1,14 @@
 import type { EchoHost } from "../host/EchoHost.ts";
 import { itemKey, proseLines, type ReportItem, unsafeCandidate } from "./WorkerReport.ts";
-import { decisionQuestion, explicitDecisionRequest } from "./WorkerQuestions.ts";
+import {
+  decisionQuestion,
+  explicitDecisionRequest,
+  isNegatedBlocker,
+  isOptionalOffer,
+  isPostCompletionOffer,
+  isReportedCopy,
+  stripInlineQuotes,
+} from "./WorkerQuestions.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import {
   labels,
@@ -106,52 +114,61 @@ const cannotProceed = [
 const outstandingTask =
   /^(?:still (?:to do|outstanding)|(?:what )?remains? to (?:be )?|(?:the )?next step (?:is|requires)|il (?:nous )?reste à|reste à|queda(?:n)? por|hay que|(?:als nächstes |noch )?(?:müssen wir|muss ich))\s*[^?]+$/iu;
 function classify(quote: string): CandidateKind {
+  if (isOptionalOffer(quote) || isReportedCopy(quote)) return "information";
+  const unquoted = stripInlineQuotes(quote).trim();
+  if (!unquoted) return "information";
   if (explicitDecisionRequest(quote)) return "decision";
   if (
-    outstandingTask.test(quote) &&
+    outstandingTask.test(unquoted) &&
     !/\b(?:choose|decide|choisir|trancher|décider|choix|entscheidung|elegir|decidir)\b/iu.test(
-      quote,
+      unquoted,
     )
   )
     return "task";
   if (
     /^(?:which (?:is|was)|how (?:would|might)|what if|could (?:this|that)|should (?:be|have)|(?:the )?(?:tests?|checks?|build) should)\b/iu.test(
-      quote,
+      unquoted,
     )
   )
     return "uncertain";
   if (
+    !isNegatedBlocker(quote) &&
     /(?:falta(?:n)? (?:el |los )?(?:acceso|permisos)|acceso (?:denegado|bloqueado)|(?:zugriff|berechtigung(?:en)?) (?:verweigert|fehlt|fehlen))/iu.test(
-      quote,
+      unquoted,
     )
   )
     return "blocker";
   const conditional =
     /^(?:if|once|when|after|provided that|si|quand|lorsque|une fois|après)\s+[^,]+,\s*(.+)$/iu.exec(
-      quote,
+      unquoted,
     );
   if (conditional) return taskVerb.test(conditional[1]!) ? "task" : "uncertain";
   if (
-    /\b(?:passed|succeeded|green|réussi|passent)\b/iu.test(quote) &&
-    /\b(?:tests?|build|suite|checks?)\b/iu.test(quote)
+    /\b(?:passed|succeeded|green|réussi|passent)\b/iu.test(unquoted) &&
+    /\b(?:tests?|build|suite|checks?)\b/iu.test(unquoted)
   )
     return "verification";
   if (
-    /^(?:ready|done|ok|finished|complete|terminé)[.! ]*$/iu.test(quote) ||
-    /\b(?:already|decided|chose|selected|completed|checked|fixed|déjà|décidé|choisi|terminé)\b/iu.test(
-      quote,
+    isNegatedBlocker(quote) ||
+    (/(?:ajout(?:é| de)|corrigé|créé|implémenté|mis à jour)/iu.test(unquoted) &&
+      !/(?:reste|toujours|encore|en attente|est bloqué|bloquée? par|accès (?:refusé|manquant))/iu.test(
+        unquoted,
+      )) ||
+    /^(?:ready|done|ok|finished|complete|terminé)[.! ]*$/iu.test(unquoted) ||
+    /(?<![\p{L}\p{N}])(?:already|decided|chose|selected|completed|checked|fixed|déjà|décidé|choisi|terminé)(?![\p{L}\p{N}])/iu.test(
+      unquoted,
     )
   )
     return "information";
   if (
-    /(?:\b(?:access|credentials?|permissions?|sign[ -]?in|token|connexion|accès|autorisation)\b.*(?:missing|pending|required|denied|needed|unavailable|manqu|nécessaire|requis)|(?:blocked by|bloqué|missing access|without credentials|requires sign-in))/iu.test(
-      quote,
+    /(?:\b(?:access|credentials?|permissions?|sign[ -]?in|token|connexion|accès|autorisation)\b.*(?:missing|pending|required|denied|needed|unavailable|manqu|nécessaire|requis)|(?:waiting (?:for|on)|en attente d['’e])\s+[^.?]*\b(?:access|credentials?|permissions?|sign[ -]?in|token|connexion|accès|autorisation|certificat\w*)\b|(?:^(?:blocked|blocker)\b|\b(?:is|are|remains?|still)\s+blocked\b|\bblocked\s+(?:by|on)\b|(?<![\p{L}\p{N}])bloqué[es]?(?![\p{L}\p{N}])|missing access|without credentials|requires sign-in))/iu.test(
+      unquoted,
     )
   )
     return "blocker";
-  if (cannotProceed.some((pattern) => pattern.test(quote))) return "blocker";
-  if (taskVerb.test(quote)) return "task";
-  const tokens = features(quote);
+  if (cannotProceed.some((pattern) => pattern.test(unquoted))) return "blocker";
+  if (taskVerb.test(unquoted)) return "task";
+  const tokens = features(unquoted);
   let best = 0,
     kind: CandidateKind = "uncertain";
   for (const proto of prototypes) {
@@ -166,7 +183,9 @@ function classify(quote: string): CandidateKind {
   // Similarity alone cannot establish that the user is being asked for input.
   if (best >= 0.68) return kind === "decision" ? "uncertain" : kind;
   return best < 0.24 &&
-    !/[?]|\b(?:waiting|pending|unless|until|choice|either|needs?|bloqué|attente)\b/iu.test(quote)
+    !/[?]|\b(?:waiting|pending|unless|until|choice|either|needs?|attente)\b|(?<![\p{L}\p{N}])bloqué/iu.test(
+      unquoted,
+    )
     ? "information"
     : "uncertain";
 }
@@ -230,9 +249,12 @@ function prepare(input: Input) {
   const evidence = redacted.slice(0, limit);
   const local: Excerpt[] = [];
   let incomplete = !!input.truncated || limit !== redacted.length;
-  for (const { line, offset, raw, todo } of proseLines(evidence, () => {
-    incomplete = true;
-  })) {
+  for (const { line, offset, raw, todo, tableBlocker, postCompletion } of proseLines(
+    evidence,
+    () => {
+      incomplete = true;
+    },
+  )) {
     if (
       line.length < 3 ||
       /^(?:why |how (?:hard|could)|who cares|what could go wrong)/iu.test(line)
@@ -242,10 +264,19 @@ function prepare(input: Input) {
       incomplete = true;
       continue;
     }
-    const ask = decisionQuestion(line);
-    const classified = ask ? "decision" : classify(line);
+    const postOffer = !!postCompletion && isPostCompletionOffer(line);
+    const ask = postOffer ? undefined : decisionQuestion(line);
+    const classified = ask
+      ? "decision"
+      : tableBlocker
+        ? "blocker"
+        : postOffer
+          ? "uncertain"
+          : classify(line);
     const kind =
-      todo && classified !== "decision" && classified !== "blocker" ? "task" : classified;
+      todo && classified !== "decision" && classified !== "blocker" && !isOptionalOffer(line)
+        ? "task"
+        : classified;
     if (kind === "task" && outstandingTask.test(line) && line === raw) {
       // Preserve source spans and the prerequisite when one sentence lists
       // several ordered steps. Never infer a dependency from adjacent bullets.

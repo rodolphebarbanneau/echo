@@ -81,6 +81,11 @@ function main(): void {
         "src/echo/fleet/AddMachineDialog.browser.test.tsx",
         "src/echo/actions/ActionDecisionPanel.browser.test.tsx",
         "src/echo/actions/ReportDecision.browser.test.tsx",
+        "src/echo/actions/RecoveryDecision.browser.test.tsx",
+        "src/echo/goals/GoalLinks.browser.test.tsx",
+        "src/echo/goals/GoalExperience.browser.test.tsx",
+        "src/echo/goals/GoalLoopTimeline.browser.test.tsx",
+
         "src/echo/actions/SupervisedPaint.browser.test.tsx",
         "src/echo/actions/AssistanceSession.browser.test.tsx",
         "src/echo/actions/ActionDrafts.browser.test.tsx",

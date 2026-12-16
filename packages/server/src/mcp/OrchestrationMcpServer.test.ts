@@ -362,6 +362,85 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
     });
   });
 
+  it("projects only known public answers for mixed forms and private handoffs in both Action tools", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "One", color: "#fff" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const open = engine.store.actions.upsertAction("test", {
+      spaceId: space.id,
+      checkId: null,
+      environmentId: null,
+      threadId: null,
+      source: "orchestrator",
+      sourceRef: null,
+      dedupeKey: "mixed-form",
+      kind: "input",
+      rank: 1,
+      ask: "Confirm 812344",
+      summary: "Private context 812344",
+      options: [],
+      steps: [
+        { id: "region", kind: "text", heading: "Region", question: "Which region?" },
+        {
+          id: "code",
+          kind: "secret",
+          heading: "Use 812344",
+          question: "Enter 812344",
+          draft: "812344",
+          help: "812344",
+        },
+      ],
+      recommendation: { rationale: "812344" },
+      evidence: [],
+      effect: null,
+      status: "open",
+      snoozedUntil: null,
+      resolvedBy: null,
+      resolution: null,
+      undo: null,
+      resolvedAt: null,
+    });
+    const read = () =>
+      engine.mcpServer.callTool(binding, "echo_read_action", { actionId: open.id });
+    const context = () => engine.mcpServer.callTool(binding, "echo_get_context", {});
+    engine.store.actions.upsertAction("test", {
+      ...open,
+      id: "ordinary_question" as ActionId,
+      dedupeKey: "ordinary-form",
+      ask: "Where should the report go?",
+      summary: "Select one destination.",
+      steps: [open.steps[0]!],
+      recommendation: { rationale: "password=unsafe-credential" },
+    });
+    expect(JSON.stringify(await context())).not.toContain("unsafe-credential");
+    expect(JSON.stringify(await context())).not.toContain("812344");
+    const answered = engine.store.actions.updateAction("test", {
+      ...open,
+      status: "resolved",
+      resolvedAt: nowIso(),
+      resolvedBy: "user",
+      resolution: {
+        answers: { region: "Lisbon", code: "812344", legacy: "907233" },
+        note: "812344",
+        rationale: "812344",
+        sideChatNote: "812344",
+        savedRule: "812344",
+      },
+    });
+    const result = await read();
+    expect(result).toMatchObject({
+      action: { resolution: { answers: { region: "Lisbon" } }, recommendation: null },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/812344|907233/);
+    expect(JSON.stringify(await context())).not.toMatch(/812344|907233/);
+    engine.store.actions.updateAction("test", {
+      ...answered,
+      steps: [{ id: "native", kind: "native", heading: "Private", question: "812344" }],
+    });
+    expect(JSON.stringify(await read())).not.toMatch(/Lisbon|812344|907233/);
+  });
+
   it("retains input choice restrictions and refuses empty closed lists and native-only steps", async () => {
     const { engine } = createMcpHarness();
     await engine.start();
@@ -373,7 +452,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
       heading: "Deployment",
       question: "Which region?",
       allowCustomAnswer: false,
-      choices: [{ label: "West", value: "west" }],
+      choices: [{ label: "West", value: "west", hint: "Deploy the staging cluster in us-west." }],
     };
     const create = (override: Record<string, unknown>) =>
       engine.mcpServer.callTool(binding, "echo_create_action", {
@@ -910,6 +989,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
         {
           id: "opt_smuggle",
           label: "Smuggled button",
+          hint: "Record the selection without triggering un-gated effects.",
           effect: {
             kind: "merge_pr",
             environmentId: envId,
@@ -956,6 +1036,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
         {
           id: "opt_smuggle_2",
           label: "Smuggled update",
+          hint: "Record the revised selection without triggering un-gated effects.",
           effect: {
             kind: "send_message",
             environmentId: envId,

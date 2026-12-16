@@ -85,4 +85,73 @@ describe("Action input steps", () => {
     const answers = stepAnswers([text], initialStepDrafts([text]));
     expect(Object.entries(answers)).toEqual([["__proto__", "A\n  B"]]);
   });
+
+  it("derives consistent safe labels for bare, localized, long, custom, and private steps", () => {
+    const bare: ActionStep = {
+      id: "bare",
+      kind: "choice",
+      heading: "Question",
+      question: "Include guide examples?",
+      choices: [{ label: "Yes", value: "opt_yes" }],
+    };
+    const german: ActionStep = {
+      id: "de",
+      kind: "text",
+      heading: "Frage 1",
+      question: "Share a preview?",
+    };
+    const french: ActionStep = {
+      id: "fr",
+      kind: "text",
+      heading: "Étape 2",
+      question: "Publier cette semaine ?",
+    };
+    const japanese: ActionStep = {
+      id: "ja",
+      kind: "text",
+      heading: "質問1",
+      question: "Keep glossary sorted?",
+    };
+    const longQuestion =
+      "Please review the entire alpha guide checklist before deciding which sections should ship in this build, including workspace isolation, notification privacy, keyboard shortcuts, and saved history formatting for every reviewer?";
+    const longStep: ActionStep = {
+      id: "long",
+      kind: "text",
+      heading: "Question",
+      question: longQuestion,
+    };
+    const secret: ActionStep = {
+      id: "sec",
+      kind: "secret",
+      heading: "Question",
+      question: "Enter API secret token",
+    };
+    const nativeStep: ActionStep = {
+      id: "nat",
+      kind: "native",
+      heading: "Worker question",
+      question: "Native-only detail",
+    };
+
+    expect(stepTitle(bare)).toBe("Include guide examples?");
+    expect(stepTitle(german)).toBe("Share a preview?");
+    expect(stepTitle(french)).toBe("Publier cette semaine ?");
+    expect(stepTitle(japanese)).toBe("Keep glossary sorted?");
+    expect(stepTitle(longStep).length).toBeLessThanOrEqual(121);
+    expect(stepTitle(longStep).endsWith("…")).toBe(true);
+    expect(stepTitle(split)).toBe("Traffic");
+    expect(stepTitle(secret)).toBe("Private step");
+    expect(stepTitle(nativeStep)).toBe("Worker question");
+
+    // Provider choice values and step order remain untouched.
+    expect(
+      stepAnswers([bare, split], {
+        bare: { text: "", selected: "opt_yes" },
+        split: { text: "", selected: " p25 " },
+      }),
+    ).toEqual({
+      bare: "opt_yes",
+      split: " p25 ",
+    });
+  });
 });

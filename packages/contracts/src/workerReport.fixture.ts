@@ -11,10 +11,21 @@ export const authenticationReport = {
   decisions: [
     {
       key: "duration",
+      subject: "Session lifetime",
       question: "How long should sessions last?",
+      context:
+        "Session handling passed unit tests. Deployment preparation is waiting for a session TTL before finalizing production config.",
       options: [
-        { key: "week", label: "7 days" },
-        { key: "month", label: "30 days" },
+        {
+          key: "week",
+          label: "7 days",
+          consequence: "Configure weekly sign-in renewal before deployment.",
+        },
+        {
+          key: "month",
+          label: "30 days",
+          consequence: "Configure monthly sign-in renewal with fewer prompts.",
+        },
       ],
       allowCustom: true,
       evidenceKeys: [],

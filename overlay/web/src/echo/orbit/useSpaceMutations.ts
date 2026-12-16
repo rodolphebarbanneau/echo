@@ -1,4 +1,4 @@
-import { ECHO_RPC_METHODS, type GoalCheck } from "@echo/contracts";
+import { ECHO_RPC_METHODS, verificationTarget, type GoalCheck } from "@echo/contracts";
 import { useState } from "react";
 import { toastManager } from "../t3";
 import type { OrbitCheckModel, OrbitGoalModel } from "./orbitTypes";
@@ -23,8 +23,7 @@ export function resolveEffectiveCheckMet(
 }
 
 export function useSpaceMutations({
-  goalTitleDraft,
-  setEditingGoalTitleId,
+  goalTitle,
   newCheckText,
   clearSubmittedCheck,
 }: SpaceSelection) {
@@ -33,6 +32,8 @@ export function useSpaceMutations({
     isPending,
     runWithPending,
     runMutation: runGoalMutation,
+    requestRun,
+    toggleGoalPause,
   } = useGoalMutations("success");
   const [optimisticCheckMet, setOptimisticCheckMet] = useState<
     Readonly<Record<string, OptimisticCheckEntry>>
@@ -52,7 +53,10 @@ export function useSpaceMutations({
       }));
       try {
         if (targetMet) {
-          await mutate(ECHO_RPC_METHODS.checksMarkMet, { checkId: check.id });
+          await mutate(ECHO_RPC_METHODS.checksMarkMet, {
+            checkId: check.id,
+            expectedTarget: verificationTarget(check.check),
+          });
           toastManager.add({
             title: "Check marked as met",
             description: check.text,
@@ -77,43 +81,15 @@ export function useSpaceMutations({
     });
   };
 
-  const handleRunLoopNow = async (targetGoal: OrbitGoalModel) => {
-    const key = `loop:${targetGoal.id}`;
-    await runWithPending(key, async () => {
-      try {
-        const res = await mutate<{ readonly triggered: boolean }>(
-          ECHO_RPC_METHODS.goalsRunLoopNow,
-          {
-            goalId: targetGoal.id,
-          },
-        );
-        toastManager.add({
-          title: res.triggered ? "Loop run triggered" : "Loop checked",
-          description: res.triggered
-            ? "Echo is evaluating unmet checks now."
-            : "All unmet checks already have active work or are held open.",
-          type: res.triggered ? "success" : "info",
-        });
-      } catch (err) {
-        toastManager.add({
-          title: "Couldn't run loop",
-          description: err instanceof Error ? err.message : String(err),
-          type: "error",
-        });
-      }
-    });
-  };
-
   const handleSaveGoalTitle = async (targetGoal: OrbitGoalModel) => {
-    const trimmed = goalTitleDraft.trim();
-    setEditingGoalTitleId(null);
-    if (!trimmed || trimmed === targetGoal.title) return;
-    await runGoalMutation(`goal:title:${targetGoal.id}`, "Goal renamed", () =>
-      mutate(ECHO_RPC_METHODS.goalsUpdate, {
-        goalId: targetGoal.id,
-        title: trimmed,
-      }),
+    const key = "goal:title:" + targetGoal.id;
+    const trimmed = goalTitle.draft?.value.trim();
+    if (!trimmed || isPending(key)) return;
+    if (trimmed === targetGoal.title) return goalTitle.finish();
+    const saved = await runGoalMutation(key, "Goal renamed", () =>
+      mutate(ECHO_RPC_METHODS.goalsUpdate, { goalId: targetGoal.id, title: trimmed }),
     );
+    if (saved !== undefined) goalTitle.finish(saved);
   };
 
   const handleCreateCheck = async (targetGoal: OrbitGoalModel) => {
@@ -139,7 +115,8 @@ export function useSpaceMutations({
     mutate,
     isPending,
     runGoalMutation,
-    handleRunLoopNow,
+    requestRun,
+    toggleGoalPause,
     handleSaveGoalTitle,
     handleCreateCheck,
     handleToggleCheckMet,

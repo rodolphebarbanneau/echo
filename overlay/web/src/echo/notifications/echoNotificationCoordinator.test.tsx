@@ -80,6 +80,38 @@ function makeAction(id: string, overrides: Partial<Action> = {}): Action {
   } as Action;
 }
 
+function nativeDecision(status: "approval" | "input" | "request" | "failed" | "limited") {
+  const threadId = "worker" as ThreadId;
+  const failed = status === "failed" || status === "limited";
+  const state: NativeThreadStateLike = {
+    thread: {
+      id: threadId,
+      title: "Private customer",
+      projectId: "p",
+      archivedAt: null,
+      deletedAt: null,
+      latestRun: { runId: "run" },
+    },
+    status,
+    attention: failed ? `run:${status}` : `${status}:req`,
+    requestId: failed ? null : "req",
+    settled: false,
+    completedAt: null,
+  };
+  const action = makeAction("mirror", {
+    threadId,
+    environmentId: ENV_A,
+    kind: failed ? "failed" : "input",
+    source: failed ? "engine" : "t3_request",
+    sourceRef: failed ? "run" : "req",
+    dedupeKey: failed ? "failed:run" : "request:req",
+    steps: [
+      { id: "private", kind: "secret", heading: "PIN", question: "Enter the verification code" },
+    ],
+  });
+  return { state, action };
+}
+
 function makeState(actions: ReadonlyArray<Action>): EchoClientState {
   return {
     ...emptyEchoState(),
@@ -96,6 +128,8 @@ function createHarness(initialActions: readonly Action[] = []) {
   let mode: "off" | "notifications" | "sound" | "notifications-and-sound" =
     "notifications-and-sound";
   let inApp = true;
+  let language: string | undefined = "en";
+  let desktopPreview: "minimal" | "preview" | undefined;
   let pathname = "/echo";
   let windows = true;
   let toastSeq = 0;
@@ -122,6 +156,7 @@ function createHarness(initialActions: readonly Action[] = []) {
     id: string;
     title: unknown;
     description: unknown;
+    actionLabel?: unknown;
     onClick?: () => void;
     onRemove?: () => void;
   }> = [];
@@ -129,6 +164,7 @@ function createHarness(initialActions: readonly Action[] = []) {
   const revealWindow = vi.fn(() => Promise.resolve());
   const focusWindow = vi.fn();
   const onWorkspaceSwitch = vi.fn();
+  const nativeFocused = vi.fn(() => false);
   const watched = new Map<ThreadId, NativeThreadStateLike>();
 
   vi.stubGlobal("Notification", FakeNotification);
@@ -151,7 +187,12 @@ function createHarness(initialActions: readonly Action[] = []) {
 
   const coordinator = attachEchoNotifications({
     router,
-    getClientSettings: () => ({ notificationMode: mode, inAppNotificationsEnabled: inApp }),
+    getClientSettings: () => ({
+      notificationMode: mode,
+      inAppNotificationsEnabled: inApp,
+      ...(language !== undefined ? { language } : {}),
+      ...(desktopPreview !== undefined ? { desktopNotificationPreview: desktopPreview } : {}),
+    }),
     setNotificationBadge: (count) => {
       badges.push(count);
     },
@@ -166,6 +207,9 @@ function createHarness(initialActions: readonly Action[] = []) {
           id,
           title: opts.title,
           description: opts.description,
+          ...(opts.actionProps?.children !== undefined
+            ? { actionLabel: opts.actionProps.children }
+            : {}),
           ...(opts.actionProps?.onClick ? { onClick: opts.actionProps.onClick } : {}),
           ...(opts.onRemove ? { onRemove: opts.onRemove } : {}),
         });
@@ -179,6 +223,7 @@ function createHarness(initialActions: readonly Action[] = []) {
     getProjects: () => [],
     getHiddenThreadKeys: () => new Set(),
     inProjectScope: () => true,
+    isNativeThreadFocused: nativeFocused,
     getWatchedThread: (_, id) => watched.get(id) ?? null,
     isSnoozed: () => false,
     onWorkspaceSwitch,
@@ -187,6 +232,7 @@ function createHarness(initialActions: readonly Action[] = []) {
   return {
     owner,
     watched,
+    nativeFocused,
     coordinator,
     badges,
     sounds,
@@ -209,6 +255,18 @@ function createHarness(initialActions: readonly Action[] = []) {
         state: makeState(actions),
       });
     },
+    publishState: (
+      state: EchoClientState,
+      sessionOwner = owner,
+      workspaceId = ENV_A,
+      serverOffsetMs = 0,
+    ) => {
+      publishEchoNotificationSnapshot(sessionOwner, {
+        workspaceId,
+        serverOffsetMs,
+        state,
+      });
+    },
     setFocused: (value: boolean) => {
       focused = value;
     },
@@ -221,6 +279,14 @@ function createHarness(initialActions: readonly Action[] = []) {
     },
     setInApp: (next: boolean) => {
       inApp = next;
+      coordinator.syncSettings();
+    },
+    setLanguage: (next: string | undefined) => {
+      language = next;
+      coordinator.syncSettings();
+    },
+    setDesktopPreview: (next: "minimal" | "preview" | undefined) => {
+      desktopPreview = next;
       coordinator.syncSettings();
     },
     setPath: (next: string) => {
@@ -261,8 +327,8 @@ describe("echoNotificationCoordinator", () => {
       expect(h.badges).toEqual([1]);
       expect(FakeNotification.sent).toHaveLength(1);
       const notif = FakeNotification.sent[0]!;
-      expect(notif.title).toBe("Review ready");
-      expect(notif.options.body).toBe("Review PR #42");
+      expect(notif.title).toBe("Echo");
+      expect(notif.options.body).toBe("A review is ready");
       expect(notif.options.silent).toBe(true);
       expect(notif.options.tag).toHaveLength(16);
       expect(notif.options.requireInteraction).toBe(true);
@@ -595,4 +661,495 @@ describe("echoNotificationCoordinator", () => {
       }
     },
   );
+
+  it.each(["approval", "input", "request", "failed", "limited"] as const)(
+    "redacts a native-first %s even with previews enabled and redirects only its exact mirror",
+    (status) => {
+      const h = createHarness();
+      try {
+        h.setDesktopPreview("preview");
+        h.setLanguage("fr-FR");
+        const desktop = status !== "input" && status !== "request";
+        h.setFocused(!desktop);
+        if (!desktop) h.setPath("/echo/orbit");
+        const { state, action } = nativeDecision(status);
+        h.watched.set(state.thread.id, state);
+        const { coordinator } = h;
+        expect(coordinator.shouldPresentNative(ENV_A, state, "input")).toBe(true);
+        const preview = coordinator.nativeAttentionPreview("input")!;
+        expect(preview).toEqual({
+          title: "Echo",
+          body: "Une décision demande votre attention",
+          open: "Ouvrir",
+        });
+        expect(coordinator.nativeAttentionPreview("completion")).toBeNull();
+        const notification = desktop
+          ? new Notification(preview.title!, { body: preview.body })
+          : null;
+        const current = coordinator.recordNativePresented(
+          ENV_A,
+          state,
+          "input",
+          notification,
+          desktop,
+        );
+        if (!desktop) coordinator.trackNativeToast("native", current);
+        expect(coordinator.openMirroredAction(ENV_A, state, "input", desktop)).toBe(false);
+        h.publish([action]);
+        expect(h.addedToasts).toHaveLength(0);
+        expect(FakeNotification.sent).toHaveLength(desktop ? 1 : 0);
+        expect(h.sounds).toEqual([]);
+        expect(current()).toBe(true);
+        expect(coordinator.openMirroredAction(ENV_A, state, "input", desktop)).toBe(true);
+        expect(h.navigate).toHaveBeenCalledWith({
+          to: desktop ? "/echo/actions/$actionId" : "/echo/orbit/actions/$actionId",
+          params: { actionId: action.id },
+        });
+        expect(h.revealWindow).toHaveBeenCalledTimes(desktop ? 1 : 0);
+        // An old click must not fall through to a worker after access disappears.
+        h.publish([]);
+        expect(current()).toBe(false);
+        if (desktop) expect(FakeNotification.sent[0]!.close).toHaveBeenCalledTimes(1);
+        else expect(h.closedToasts).toEqual(["native"]);
+      } finally {
+        h.cleanup();
+      }
+    },
+  );
+
+  it("does not suppress the first visible alert after a badge-only native update", () => {
+    const h = createHarness();
+    try {
+      h.setMode("notifications");
+      const { state, action } = nativeDecision("input");
+      h.watched.set(state.thread.id, state);
+      // The OS denied the notification. No sound or toast was presented.
+      h.coordinator.recordNativePresented(ENV_A, state, "input", null, true);
+      expect(h.badges).toEqual([1]);
+      h.setFocused(true);
+      h.publish([action]);
+      expect(h.addedToasts).toHaveLength(1);
+      expect(h.badges).toEqual([1]);
+      expect(h.sounds).toHaveLength(0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("keeps the active native thread or popout quiet when the Action arrives first", () => {
+    const h = createHarness();
+    try {
+      h.setMode("notifications");
+      const { state, action } = nativeDecision("input");
+      h.watched.set(state.thread.id, state);
+      h.nativeFocused.mockReturnValue(true);
+      h.publish([action]);
+      expect(FakeNotification.sent).toHaveLength(0);
+      expect(h.badges).toEqual([]);
+      expect(h.coordinator.shouldPresentNative(ENV_A, state, "input")).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it.each([true, false])(
+    "retains a visible decision through late thread hydration, then revokes it on archive (focused=%s)",
+    (focused) => {
+      const h = createHarness();
+      try {
+        h.setFocused(focused);
+        h.setDesktopPreview("preview");
+        const { state, action } = nativeDecision("input");
+        const safe = { ...action, steps: [], ask: "Which day?" };
+        h.publish([safe]);
+        const desktop = FakeNotification.sent[0];
+        const toast = h.addedToasts[0];
+        expect(focused ? toast!.title : desktop!.title).toBe("Alpha");
+        for (const title of ["Untitled thread", "Guide review", "Updated guide review"]) {
+          h.watched.set(state.thread.id, { ...state, thread: { ...state.thread, title } });
+          h.coordinator.reconcileNativeEnvironment(ENV_A, h.watched, T0);
+        }
+        expect(h.closedToasts).toEqual([]);
+        if (desktop) expect(desktop.close).not.toHaveBeenCalled();
+        expect(h.sounds).toEqual(["input"]);
+        expect(FakeNotification.sent.length + h.addedToasts.length).toBe(1);
+
+        h.watched.set(state.thread.id, {
+          ...state,
+          thread: { ...state.thread, archivedAt: new Date(T0).toISOString() },
+        });
+        h.coordinator.reconcileNativeEnvironment(ENV_A, h.watched, T0);
+        if (desktop) {
+          expect(desktop.close).toHaveBeenCalledTimes(1);
+          desktop.dispatchEvent(new Event("click"));
+        } else {
+          expect(h.closedToasts).toEqual([toast!.id]);
+          toast!.onClick?.();
+        }
+        expect(h.navigate).not.toHaveBeenCalled();
+      } finally {
+        h.cleanup();
+      }
+    },
+  );
+
+  it("shows distinct authorized subjects in focused toasts and minimal private desktop previews in background (#33)", () => {
+    const h = createHarness();
+    try {
+      const guideThread = "thread_guide" as ThreadId;
+      const glossaryThread = "thread_glossary" as ThreadId;
+      h.watched.set(guideThread, {
+        thread: {
+          id: guideThread,
+          projectId: "proj_1",
+          title: "Guide review",
+          archivedAt: null,
+          deletedAt: null,
+          latestRun: null,
+        },
+        status: "waiting",
+        attention: "input:req_guide",
+        requestId: "req_guide",
+        settled: false,
+        completedAt: null,
+      });
+      h.watched.set(glossaryThread, {
+        thread: {
+          id: glossaryThread,
+          projectId: "proj_1",
+          title: "Glossary draft",
+          archivedAt: null,
+          deletedAt: null,
+          latestRun: null,
+        },
+        status: "waiting",
+        attention: "input:req_glossary",
+        requestId: "req_glossary",
+        settled: false,
+        completedAt: null,
+      });
+
+      const guideAction = makeAction("act-guide", {
+        source: "t3_request",
+        sourceRef: "req_guide",
+        environmentId: ENV_A,
+        threadId: guideThread,
+        kind: "input",
+        ask: "Which day?",
+        evidence: [
+          {
+            kind: "excerpt",
+            title: "Internal note",
+            markdown: "Evidence secret phrase",
+            provenance: { source: "t3_thread", readAt: new Date(T0).toISOString() as IsoDateTime },
+          },
+        ],
+      });
+      const glossaryAction = makeAction("act-glossary", {
+        source: "t3_request",
+        sourceRef: "req_glossary",
+        environmentId: ENV_A,
+        threadId: glossaryThread,
+        kind: "input",
+        ask: "Which day?",
+      });
+
+      // Focused: distinct authorized subjects + concise decision + "Open decision" CTA.
+      h.setFocused(true);
+      h.publish([guideAction, glossaryAction]);
+      expect(h.addedToasts).toHaveLength(2);
+      expect(h.addedToasts[0]).toMatchObject({
+        title: "Guide review",
+        description: "Which day?",
+        actionLabel: "Open decision",
+      });
+      expect(h.addedToasts[1]).toMatchObject({
+        title: "Glossary draft",
+        description: "Which day?",
+        actionLabel: "Open decision",
+      });
+      expect(String(h.addedToasts[0]!.description)).not.toContain("Evidence secret phrase");
+
+      // Background: minimal private desktop preview leaks no question, source, evidence, answers, or IDs.
+      h.setFocused(false);
+      const grouped = makeAction("act-grouped", {
+        source: "t3_request",
+        sourceRef: "req_grouped",
+        environmentId: ENV_A,
+        threadId: guideThread,
+        kind: "input",
+        ask: "Guide review · Include guide examples? + 1 more",
+        steps: [
+          {
+            id: "s1",
+            kind: "choice",
+            heading: "Question",
+            question: "Include guide examples?",
+            choices: [{ label: "Yes" }, { label: "No" }],
+          },
+          {
+            id: "s2",
+            kind: "choice",
+            heading: "Question",
+            question: "Share a preview?",
+            choices: [{ label: "Yes" }, { label: "No" }],
+          },
+        ],
+        resolution: { answers: { s1: "Yes" } },
+      });
+      h.publish([guideAction, glossaryAction, grouped]);
+      expect(FakeNotification.sent).toHaveLength(1);
+      const desktop = FakeNotification.sent[0]!;
+      expect(desktop.title).toBe("Echo");
+      expect(desktop.options.body).toBe("A decision needs your attention");
+      const desktopText = `${desktop.title} ${desktop.options.body}`;
+      for (const forbidden of [
+        "Guide review",
+        "Alpha",
+        "Include guide examples",
+        "Share a preview",
+        "act-grouped",
+        "thread_guide",
+        "req_grouped",
+        "Yes",
+      ]) {
+        expect(desktopText).not.toContain(forbidden);
+      }
+
+      // Focused grouped input shows subject + first label + count without duplicating subject.
+      h.setFocused(true);
+      const groupedFocused = makeAction("act-grouped-focused", {
+        ...grouped,
+        id: "act-grouped-focused" as ActionId,
+        sourceRef: "req_grouped_2",
+        dedupeKey: "dk:grouped_2",
+      });
+      h.publish([guideAction, glossaryAction, grouped, groupedFocused]);
+      expect(h.addedToasts[2]).toMatchObject({
+        title: "Guide review",
+        description: "Include guide examples? + 1 more",
+        actionLabel: "Open decision",
+      });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("localizes in-app and minimal desktop notifications in French, bounds 491-char prompts, and handles unidentified sources", () => {
+    const h = createHarness();
+    try {
+      h.setLanguage("fr");
+      const longPrompt =
+        "Veuillez confirmer quelles sections du guide de publication doivent rester dans le résumé public alpha après avoir vérifié les permissions de l'espace, les compteurs de la barre latérale, les règles de confidentialité des notifications bureau, les libellés français, les raccourcis clavier et la mise en forme de l'historique enregistré sur ordinateur et navigateur afin que chaque relecteur puisse valider la portée exacte sans répéter les vérifications manuelles restantes avant sortie ?";
+      expect(longPrompt.length).toBeGreaterThanOrEqual(480);
+
+      // Unidentified source (no Space, no thread) in French while focused.
+      h.setFocused(true);
+      const longUnidentified = makeAction("act-long-fr", {
+        spaceId: null,
+        kind: "input",
+        ask: longPrompt,
+      });
+      const groupedFr = makeAction("act-group-fr", {
+        spaceId: null,
+        source: "t3_request",
+        kind: "input",
+        ask: "Question",
+        steps: [
+          { id: "q1", kind: "text", heading: "Question", question: "Inclure des exemples ?" },
+          { id: "q2", kind: "text", heading: "Question", question: "Partager un aperçu ?" },
+        ],
+      });
+      h.publish([longUnidentified, groupedFr]);
+      expect(h.addedToasts[0]).toMatchObject({
+        title: "Décision requise",
+        actionLabel: "Ouvrir la décision",
+      });
+      expect(String(h.addedToasts[0]!.description).length).toBeLessThanOrEqual(98);
+      expect(String(h.addedToasts[0]!.description).endsWith("…")).toBe(true);
+      expect(h.addedToasts[1]).toMatchObject({
+        title: "Décision requise",
+        description: "Inclure des exemples ? + 1 autre",
+        actionLabel: "Ouvrir la décision",
+      });
+
+      // Background in French stays minimal and private even for the 491-char prompt.
+      h.setFocused(false);
+      h.publish([
+        longUnidentified,
+        groupedFr,
+        makeAction("act-bg-fr", { spaceId: null, kind: "input", ask: longPrompt }),
+      ]);
+      expect(FakeNotification.sent).toHaveLength(1);
+      expect(FakeNotification.sent[0]!.title).toBe("Echo");
+      expect(FakeNotification.sent[0]!.options.body).toBe("Une décision demande votre attention");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("keeps private and native-only Actions minimal on desktop even with opt-in previews, and closes stale rich alerts on change", () => {
+    const h = createHarness();
+    try {
+      const threadId = "thread_priv" as ThreadId;
+      h.watched.set(threadId, {
+        thread: {
+          id: threadId,
+          projectId: "proj_1",
+          title: "Deploy setup",
+          archivedAt: null,
+          deletedAt: null,
+          latestRun: null,
+        },
+        status: "waiting",
+        attention: "input:req_priv",
+        requestId: "req_priv",
+        settled: false,
+        completedAt: null,
+      });
+
+      // Explicit opt-in enables richer desktop previews ONLY for safe public content.
+      h.setDesktopPreview("preview");
+      const safePublic = makeAction("act-safe", {
+        source: "t3_request",
+        sourceRef: "req_safe",
+        environmentId: ENV_A,
+        threadId,
+        kind: "input",
+        ask: "Choose the publication day",
+      });
+      const secretAction = makeAction("act-secret", {
+        source: "t3_request",
+        sourceRef: "req_priv",
+        environmentId: ENV_A,
+        threadId,
+        kind: "input",
+        ask: "Enter production token",
+        steps: [
+          { id: "sec", kind: "secret", heading: "Token", question: "Paste production API key" },
+        ],
+      });
+      const nativeOnlyAction = makeAction("act-native", {
+        source: "t3_request",
+        sourceRef: "req_nat",
+        environmentId: ENV_A,
+        threadId,
+        kind: "input",
+        ask: "Continue in worker thread",
+        steps: [
+          { id: "nat", kind: "native", heading: "Native", question: "Internal native prompt" },
+        ],
+      });
+      h.publish([safePublic, secretAction, nativeOnlyAction]);
+
+      expect(FakeNotification.sent).toHaveLength(3);
+      expect(FakeNotification.sent[0]!.title).toBe("Deploy setup");
+      expect(FakeNotification.sent[0]!.options.body).toBe("Choose the publication day");
+      expect(FakeNotification.sent[1]!.title).toBe("Echo");
+      expect(FakeNotification.sent[1]!.options.body).toBe("A decision needs your attention");
+      expect(FakeNotification.sent[2]!.title).toBe("Echo");
+      expect(FakeNotification.sent[2]!.options.body).toBe("A decision needs your attention");
+
+      // If the safe Action downgrades to a secret step before click, the rich desktop alert closes and refuses click.
+      const downgraded = {
+        ...safePublic,
+        steps: [{ id: "sec", kind: "secret" as const, heading: "Token", question: "API key" }],
+      };
+      h.publish([downgraded, secretAction, nativeOnlyAction]);
+      expect(FakeNotification.sent[0]!.close).toHaveBeenCalledTimes(1);
+      FakeNotification.sent[0]!.dispatchEvent(new Event("click"));
+      expect(h.navigate).not.toHaveBeenCalled();
+
+      // Focused: private & native-only toasts show safe copy without leaking prompt text.
+      h.setFocused(true);
+      const focusedSecret = makeAction("act-focused-secret", {
+        ...secretAction,
+        id: "act-focused-secret" as ActionId,
+        sourceRef: "req_priv_2",
+        dedupeKey: "dk:priv_2",
+      });
+      const focusedPublic = makeAction("act-focused-edit", {
+        source: "t3_request",
+        sourceRef: "req_edit",
+        environmentId: ENV_A,
+        threadId,
+        kind: "input",
+        ask: "Ship on Tuesday?",
+      });
+      h.publish([downgraded, secretAction, nativeOnlyAction, focusedSecret, focusedPublic]);
+      expect(h.addedToasts[0]).toMatchObject({
+        title: "Deploy setup",
+        description: "Private step in worker thread",
+        actionLabel: "Open decision",
+      });
+      expect(String(h.addedToasts[0]!.description)).not.toContain("API key");
+      expect(h.addedToasts[1]).toMatchObject({
+        title: "Deploy setup",
+        description: "Ship on Tuesday?",
+      });
+
+      // Editing the open Action in place closes the stale toast and blocks stale clicks.
+      h.publish([
+        downgraded,
+        secretAction,
+        nativeOnlyAction,
+        focusedSecret,
+        { ...focusedPublic, ask: "Ship on Friday?" },
+      ]);
+      expect(h.closedToasts).toContain(h.addedToasts[1]!.id);
+      h.addedToasts[1]!.onClick?.();
+      expect(h.navigate).not.toHaveBeenCalled();
+
+      // Clicking a fresh focused toast inside Orbit routes to Orbit's Action page.
+      h.setPath("/echo/orbit");
+      const orbitToastAction = makeAction("act-orbit-toast", {
+        source: "t3_request",
+        sourceRef: "req_orbit_toast",
+        environmentId: ENV_A,
+        threadId,
+        kind: "input",
+        ask: "Confirm launch notes?",
+      });
+      h.publish([
+        downgraded,
+        secretAction,
+        nativeOnlyAction,
+        focusedSecret,
+        { ...focusedPublic, ask: "Ship on Friday?" },
+        orbitToastAction,
+      ]);
+      h.addedToasts[2]!.onClick?.();
+      expect(h.navigate).toHaveBeenCalledWith({
+        to: "/echo/orbit/actions/$actionId",
+        params: { actionId: "act-orbit-toast" },
+      });
+
+      // Toggling desktop preview back to minimal closes an open rich desktop alert immediately.
+      h.setFocused(false);
+      const richDesktop = makeAction("act-rich-toggle", {
+        source: "t3_request",
+        sourceRef: "req_rich_toggle",
+        environmentId: ENV_A,
+        threadId,
+        kind: "input",
+        ask: "Approve release checklist?",
+      });
+      h.publish([
+        downgraded,
+        secretAction,
+        nativeOnlyAction,
+        focusedSecret,
+        { ...focusedPublic, ask: "Ship on Friday?" },
+        orbitToastAction,
+        richDesktop,
+      ]);
+      const richNotif = FakeNotification.sent.at(-1)!;
+      expect(richNotif.title).toBe("Deploy setup");
+      expect(richNotif.options.body).toBe("Approve release checklist?");
+      h.setDesktopPreview("minimal");
+      expect(richNotif.close).toHaveBeenCalledTimes(1);
+    } finally {
+      h.cleanup();
+    }
+  });
 });

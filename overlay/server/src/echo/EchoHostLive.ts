@@ -79,6 +79,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { ExecutionRoles, restrictedProject, sameModelSelection } from "./executionRoles.ts";
+import { readLiveSupervisedBrowserStatus } from "./integration/supervisedPreview.ts";
 import { readOrchestratorHistory } from "./orchestratorHistory.ts";
 import {
   clarificationMessage,
@@ -1866,6 +1867,9 @@ export const makeEchoHostLive = Effect.gen(function* () {
         throw new Error("The file resolves outside the project workspace.");
       return true;
     },
+
+    readMasterSupervisedBrowserStatus: async (threadId) =>
+      readLiveSupervisedBrowserStatus(threadId),
   };
 
   return host;

@@ -66,12 +66,31 @@ export const ActionStepChoice = Schema.Struct({
 });
 export type ActionStepChoice = typeof ActionStepChoice.Type;
 
+/** Fetch report claims on demand under the source thread's current permissions.
+ * These fields never enter the shared Action snapshot or notification payload. */
+export const WorkerQuestionContext = Schema.Struct({
+  stepId: TrimmedNonEmptyString,
+  redacted: Schema.optionalKey(Schema.Boolean),
+  subject: Schema.optionalKey(TrimmedNonEmptyString),
+  facts: Schema.Array(Schema.String),
+  consequences: Schema.Array(Schema.Struct({ label: Schema.String, detail: Schema.String })),
+  previous: Schema.optionalKey(
+    Schema.Struct({
+      actionId: ActionId,
+      change: Schema.String,
+      answer: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
+export type WorkerQuestionContext = typeof WorkerQuestionContext.Type;
+
 export const ActionStep = Schema.Struct({
   id: TrimmedNonEmptyString,
   kind: ActionStepKind,
   heading: TrimmedNonEmptyString,
   question: TrimmedNonEmptyString,
   help: Schema.optionalKey(Schema.String),
+  workerContext: Schema.optionalKey(Schema.Boolean),
   placeholder: Schema.optionalKey(Schema.String),
   draft: Schema.optionalKey(Schema.String),
   choices: Schema.optionalKey(Schema.Array(ActionStepChoice)),
@@ -82,6 +101,13 @@ export const ActionStep = Schema.Struct({
   secretLabel: Schema.optionalKey(Schema.String),
 });
 export type ActionStep = typeof ActionStep.Type;
+
+/** Only Echo-created report decisions can reference scoped worker facts. */
+export function withoutWorkerContext(step: ActionStep): ActionStep {
+  if (step.workerContext === undefined) return step;
+  const { workerContext: _workerContext, ...publicStep } = step;
+  return publicStep;
+}
 
 export function acceptsStepAnswer(step: ActionStep, answer: string): boolean {
   if (step.kind === "secret" || step.kind === "native") return false;
@@ -215,15 +241,60 @@ export function assistanceWindowClosed(deadline: number, now: number): boolean {
   return !(now >= deadline - ASSISTANCE_TTL_MS && now < deadline);
 }
 
-/** A recovery choice already resumed or retired the work it concerned. */
-export function isResolvedRecovery(action: Action): boolean {
+export function isWorkerRecovery(action: Action): boolean {
+  return action.source === "engine" && action.dedupeKey.startsWith("worker-recovery:");
+}
+
+export function isRouteRecovery(action: Action): boolean {
+  return action.source === "engine" && action.dedupeKey.startsWith("route-recovery:");
+}
+
+export function isRecoveryChoice(action: Action): boolean {
+  return isWorkerRecovery(action) || isRouteRecovery(action);
+}
+
+export function acceptsRecoveryChoice(action: Action, resolution: ActionResolution): boolean {
   return (
-    action.status === "resolved" &&
-    action.source === "engine" &&
-    (action.dedupeKey.startsWith("worker-recovery:") ||
-      action.dedupeKey.startsWith("route-recovery:"))
+    isRecoveryChoice(action) &&
+    (resolution.optionId === "retry" || resolution.optionId === "dismiss") &&
+    action.options.some((option) => option.id === resolution.optionId) &&
+    Object.keys(resolution).every((key) => key === "optionId")
   );
 }
+
+/** A recovery choice already resumed or retired the work it concerned. */
+export function isResolvedRecovery(action: Action): boolean {
+  return action.status === "resolved" && isRecoveryChoice(action);
+}
+
+/** Root also dismisses the notice when it acknowledges the response itself. */
+export function isTerminalRecovery(action: Action): boolean {
+  return isResolvedRecovery(action) || (action.status === "dismissed" && isRouteRecovery(action));
+}
+
+/** Full recovery details are permission-checked at read time, outside the Action feed. */
+export const RecoveryPage = Schema.Struct({
+  version: TrimmedNonEmptyString,
+  /** Detect a change of visible origins while paging without invalidating the decision. */
+  visibility: TrimmedNonEmptyString,
+  status: ActionStatus,
+  reportCount: NonNegativeInt,
+  itemCount: NonNegativeInt,
+  unavailable: NonNegativeInt,
+  unavailableAtDecision: Schema.optionalKey(NonNegativeInt),
+  reports: Schema.Array(
+    Schema.Struct({
+      key: TrimmedNonEmptyString,
+      title: Schema.String,
+      environmentId: EnvironmentId,
+      threadId: Schema.NullOr(ThreadId),
+      items: Schema.Array(Schema.String),
+      summary: Schema.String,
+    }),
+  ),
+  next: Schema.NullOr(NonNegativeInt),
+});
+export type RecoveryPage = typeof RecoveryPage.Type;
 
 /** Only explicit choices on ordinary coordinator questions can carry a report stop. */
 export function isReportDecision(action: Action): boolean {
