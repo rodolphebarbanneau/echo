@@ -1,16 +1,18 @@
-import { useRecoveryAccess } from "./recoverySubjects";
+import { useReportAccess } from "./recoverySubjects";
 import {
   ECHO_RPC_METHODS,
   PENDING_REPORT_PAGE_SIZE,
   isReportDecision,
+  scopedThreadIdentityKey,
   type Action,
   type OrchestratorWork,
   type PendingReportCursor,
   type ReportItemSelection,
 } from "@echo/contracts";
-import { ListChecksIcon, RotateCcwIcon } from "lucide-react";
+import { ListChecksIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { canBeginAction } from "./ActionView.logic";
+import { ConfirmReportChange } from "./ConfirmReportChange";
 import { useRecoveryDecision } from "./RecoveryDecision";
 import { useEcho } from "../EchoProvider";
 import { useDecisionReports, type ReportClient } from "./useDecisionReports";
@@ -57,7 +59,7 @@ interface OptionChoice {
   readonly optionId: string;
   readonly phase: "checking" | "ready" | "saving" | "refreshing" | "submitting";
   readonly work?: OrchestratorWork | undefined;
-  readonly access: number;
+  readonly access: ReturnType<typeof useReportAccess>;
   readonly afterFailure?: boolean;
 }
 
@@ -116,7 +118,7 @@ export function useHostReportDecision(
   const [historyVersion, setHistoryVersion] = useState(0);
   const pending = eligible?.status === "open" && canOperate ? eligible : null;
   const connected = client.status === "connected" && !!client.activeHostEnvironmentId;
-  const access = useRecoveryAccess(client.state, !!pending && connected);
+  const access = useReportAccess(client.state, connected ? pending : null);
   const key = JSON.stringify([
     client.activeHostEnvironmentId,
     canOperate,
@@ -249,6 +251,16 @@ export function useHostReportDecision(
     ordinaryResolved?.createdAt,
     ordinaryResolved?.resolvedAt,
   ]);
+  const history =
+    eligible?.status === "resolved" ? (
+      <ReportHistory
+        key={key}
+        client={client}
+        action={eligible}
+        canOperate={canOperate}
+        onChanged={() => setHistoryVersion((previous) => previous + 1)}
+      />
+    ) : null;
   return {
     loading: !!current,
     recoveryDisabled: recovery.disabled,
@@ -272,18 +284,15 @@ export function useHostReportDecision(
         client={client}
         action={ordinaryResolved}
         version={historyVersion}
+        controls={history}
       />
     ) : null,
     controls: recovery.active ? (
       recovery.controls
     ) : eligible?.status === "resolved" ? (
-      <ReportHistory
-        key={key}
-        client={client}
-        action={eligible}
-        canOperate={canOperate}
-        onChanged={() => setHistoryVersion((previous) => previous + 1)}
-      />
+      ordinaryResolved ? null : (
+        history
+      )
     ) : readOnly ? (
       <p role="status" className="my-2 text-xs text-muted-foreground">
         You need permission to operate this workspace to answer this Action.
@@ -339,56 +348,101 @@ export function ReportHistory({
   readonly canOperate: boolean;
   readonly onChanged?: () => void;
 }) {
+  const owner =
+    action.threadId && action.environmentId
+      ? client.state.threadAssignments.get(
+          scopedThreadIdentityKey(action.environmentId, action.threadId),
+        )
+      : undefined;
+  const moved = owner !== undefined && owner.spaceId !== action.spaceId;
   const [open, setOpen] = useState(false);
   // Null is linked history. For other work, keep only the boundaries, never
   // cached report content. Going back rechecks ownership and current revisions.
   const [pages, setPages] = useState<readonly PendingReportCursor[] | null>(null);
   const other = pages !== null;
+  const [selectedPendingId, setSelectedPendingId] = useState<string>();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [submitted, setSubmitted] = useState(0);
-  const reports = useDecisionReports(client, open ? action : null, {
+  const reports = useDecisionReports(client, open && !moved ? action : null, {
     includePending: other,
     pendingCursor: pages?.at(-1),
+    selectedPendingId,
   });
   const next = reports.next;
   const optionId = action.resolution?.optionId;
   const option = action.options.find((item) => item.id === optionId);
   if (!option) return null;
+  const visible = decisionReports(client.state, action, reports.results, other);
+  const displaced = reports.selected
+    ? decisionReports(client.state, action, [reports.selected], true)[0]
+    : undefined;
   const changePage = (next: readonly PendingReportCursor[] | null) => {
     // A quick round trip can return to the same key before the other read
     // finishes. Each visit needs its own revision of the report.
     reports.reload();
+    setSelectedPendingId(undefined);
     setPages(next);
   };
-  const control = async (operation: "stop" | "restart", selection: ReportItemSelection) => {
-    if (submitting.current || !canOperate) return;
+  const control = async (
+    operation: "stop" | "restart",
+    selections: readonly ReportItemSelection[],
+  ) => {
+    const first = selections[0];
+    if (
+      submitting.current ||
+      !canOperate ||
+      moved ||
+      !first ||
+      !reports.connected ||
+      reports.loading ||
+      reports.error
+    )
+      return;
+    const count = selections.reduce((n, selected) => n + selected.itemIds.length, 0);
+    if (operation === "stop" && selections.length !== 1) return;
     submitting.current = true;
     setBusy(true);
     try {
-      await client.mutate(ECHO_RPC_METHODS.orchestratorControlReportItems, {
-        spaceId: action.spaceId,
-        actionId: action.id,
-        optionId,
-        operation,
-        ...selection,
-      });
+      const scope = { spaceId: action.spaceId, actionId: action.id, optionId };
+      if (operation === "restart" && count > 1) {
+        await client.mutate(ECHO_RPC_METHODS.orchestratorRestartReportItems, {
+          ...scope,
+          selections,
+        });
+      } else {
+        await client.mutate(ECHO_RPC_METHODS.orchestratorControlReportItems, {
+          ...scope,
+          operation,
+          ...first,
+        });
+      }
       setSubmitted((count) => count + 1);
       onChanged?.();
       setPages(null);
+      setSelectedPendingId(undefined);
       toastManager.add({
         title:
           operation === "restart"
-            ? "Item restarted"
-            : selection.itemIds.length === 1
+            ? count === 1
+              ? "Item returned to the queue"
+              : `${count} items returned to the queue`
+            : count === 1
               ? "Item stopped"
               : "Items stopped",
         type: "success",
       });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const unsupported =
+        operation === "restart" &&
+        count > 1 &&
+        /unknown (?:echo )?rpc method|method not found/i.test(message);
       toastManager.add({
         title: "Couldn't update report items",
-        description: error instanceof Error ? error.message : String(error),
+        description: unsupported
+          ? "Update the workspace host to restart several items together. You can still restart one at a time."
+          : message,
         type: "error",
       });
     } finally {
@@ -397,6 +451,12 @@ export function ReportHistory({
       reports.reload();
     }
   };
+  if (moved)
+    return (
+      <p role="status" className="text-xs text-muted-foreground">
+        The original thread moved. Report controls are unavailable here.
+      </p>
+    );
   return (
     <>
       <Button
@@ -419,7 +479,9 @@ export function ReportHistory({
           key={submitted}
           action={action}
           optionLabel={option.label}
-          reports={decisionReports(client.state, action, reports.results, other)}
+          reports={displaced ? [displaced, ...visible] : visible}
+          displacedId={displaced?.id}
+          onPendingSelection={other ? setSelectedPendingId : undefined}
           disabled={busy || !canOperate}
           saving={busy}
           loading={reports.loading}
@@ -439,10 +501,9 @@ export function ReportHistory({
           close={() => {
             setOpen(false);
             setPages(null);
+            setSelectedPendingId(undefined);
           }}
-          onSubmit={(selection) => {
-            if (selection[0]) void control("stop", selection[0]);
-          }}
+          onSubmit={(selection) => void control("stop", selection)}
           onRestart={(selection) => void control("restart", selection)}
         />
       )}
@@ -462,6 +523,8 @@ export function ReportItemsDialog({
   toggleOther,
   paging,
   other,
+  displacedId,
+  onPendingSelection,
   close,
   onSubmit,
   onRestart,
@@ -484,26 +547,40 @@ export function ReportItemsDialog({
       }
     | undefined;
   readonly other?: boolean;
+  readonly displacedId?: string | undefined;
+  readonly onPendingSelection?: ((reportId: string | undefined) => void) | undefined;
   readonly close: () => void;
   readonly onSubmit: (selection: readonly ReportItemSelection[]) => void;
-  readonly onRestart?: (selection: ReportItemSelection) => void;
+  readonly onRestart?: (selection: readonly ReportItemSelection[]) => void;
 }) {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
-  const selection = selectedItems(action, reports, checked);
+  const [operation, setOperation] = useState<"stop" | "restart">("stop");
+  const selection = selectedItems(action, reports, checked, operation);
   const history = action.status === "resolved";
   const locked = disabled || loading || !!retry;
-  const available = new Set(
-    reports.flatMap((report) =>
-      report.items
-        .filter((item) => canStopItem(action, item))
-        .map((item) => reportItemKey(report, item)),
-    ),
-  );
+  const restart = operation === "restart";
+  const keysFor = (eligible: typeof canStopItem) =>
+    new Set(
+      reports.flatMap((report) =>
+        report.items
+          .filter((item) => eligible(action, item))
+          .map((item) => reportItemKey(report, item)),
+      ),
+    );
+  const restartable = history && onRestart ? keysFor(canRestartItem) : new Set<string>();
+  const available = restart ? restartable : keysFor(canStopItem);
+  function check(keys: ReadonlySet<string>, next = operation, keepVisible?: string) {
+    setChecked(keys);
+    setOperation(keys.size ? next : "stop");
+    onPendingSelection?.(
+      reports.find((r) => r.items.some((item) => keys.has(reportItemKey(r, item))))?.id ??
+        keepVisible,
+    );
+  }
   const retained = new Set([...checked].filter((key) => available.has(key)));
   const count = retained.size;
   const outdated = count !== checked.size;
-  const stop = count > 0;
-  const allowUnchecked = !history && !!retry && !loading && !disabled && checked.size === 0;
+  const allowUnchecked = !history && !!retry && !loading && !disabled;
   const preview = !history
     ? buildPendingDecisionPreview({
         optionLabel,
@@ -522,22 +599,22 @@ export function ReportItemsDialog({
         if (!next && !saving) close();
       }}
     >
-      <DialogPopup className="max-w-lg">
+      <DialogPopup className="max-w-lg [@media(max-height:420px)]:overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
             {other
               ? "Other pending items in this Space"
               : history
                 ? "Linked report items"
-                : "Stop any follow-ups?"}
+                : "Review linked work"}
           </DialogTitle>
           <DialogDescription>
-            Check the reminders and retries you want to stop. Unchecked items can come back. Running
-            workers and Goal checks stay unchanged.
-            {history && " Restarting an item returns it to Echo’s queue."}
+            {history
+              ? "Select items to stop or return to the queue. Your saved answer stays the same."
+              : "Continue without stopping saves only your answer. To stop work, select items and choose Review stops."}
           </DialogDescription>
         </DialogHeader>
-        <DialogPanel>
+        <DialogPanel className="[@media(max-height:420px)]:shrink-0">
           <div className="space-y-4 text-sm wrap-anywhere">
             {preview ? (
               <PendingDecisionPreviewBlock ask={action.ask} preview={preview} />
@@ -559,8 +636,26 @@ export function ReportItemsDialog({
             )}
             {history && reports.length > 1 && (
               <p className="text-xs text-muted-foreground">
-                Select items from one report at a time.
+                Stop items from one report at a time.
+                {restartable.size > 1 && " You can restart items from multiple reports together."}
               </p>
+            )}
+            {history && (checked.size > 0 || restartable.size > 1) && !locked && !outdated && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span role="status">
+                  {count} selected to {restart ? "restart" : "stop"}
+                </span>
+                {restartable.size > 1 && (!checked.size || restart) && count < restartable.size && (
+                  <Button size="xs" variant="ghost" onClick={() => check(restartable, "restart")}>
+                    Select all stopped items
+                  </Button>
+                )}
+                {checked.size > 0 && (
+                  <Button size="xs" variant="ghost" onClick={() => check(new Set())}>
+                    Clear selection
+                  </Button>
+                )}
+              </div>
             )}
             {paging?.olderHost && (
               <p role="status" className="text-xs text-muted-foreground">
@@ -578,7 +673,7 @@ export function ReportItemsDialog({
                     variant="ghost"
                     size="xs"
                     disabled={locked}
-                    onClick={() => setChecked(count === available.size ? new Set() : available)}
+                    onClick={() => check(count === available.size ? new Set() : available)}
                   >
                     {count === available.size ? "Clear selection" : "Select all"}
                   </Button>
@@ -590,7 +685,7 @@ export function ReportItemsDialog({
             ) : retry ? (
               <p role="status">
                 Couldn't verify all follow-ups.{" "}
-                {allowUnchecked && "Saving the answer alone will leave every follow-up active. "}
+                {allowUnchecked && "You can still save your answer without stopping any work. "}
                 <Button
                   size="xs"
                   variant="outline"
@@ -614,22 +709,25 @@ export function ReportItemsDialog({
               labelDecisionReports(reports).map(({ report, heading, time, items }) => (
                 <fieldset key={report.id} className="min-w-0 space-y-2 border-t border-border pt-2">
                   <legend className="mb-1 text-xs font-medium text-muted-foreground wrap-anywhere">
+                    {report.id === displacedId && "Selected on another page · "}
                     {heading} · <time dateTime={report.completedAt}>{time}</time>
                   </legend>
                   {items.map(({ item, text, label }) => {
                     const key = reportItemKey(report, item);
-                    const restart = canRestartItem(action, item);
+                    const canRestart = restartable.has(key);
                     const canStop = canStopItem(action, item);
                     const blocked =
                       history &&
                       checked.size > 0 &&
-                      (outdated || selection?.[0]?.resultId !== report.id);
+                      (outdated ||
+                        canRestart !== restart ||
+                        (!restart && selection?.[0]?.resultId !== report.id));
                     return (
                       <div key={key} className="space-y-1">
                         <label className="flex items-start gap-2">
-                          {canStop && (
+                          {(canStop || canRestart) && (
                             <Checkbox
-                              aria-label={label}
+                              aria-label={canRestart ? `Restart ${label}` : label}
                               className="mt-0.5"
                               disabled={locked || blocked}
                               checked={checked.has(key)}
@@ -637,18 +735,19 @@ export function ReportItemsDialog({
                                 const updated = new Set(checked);
                                 if (next) updated.add(key);
                                 else updated.delete(key);
-                                setChecked(updated);
+                                check(updated, canRestart ? "restart" : "stop");
                               }}
                             />
                           )}
                           <span className="wrap-anywhere">
                             <span className="text-xs text-muted-foreground">
+                              {canRestart ? "Restart · " : history && canStop ? "Stop · " : ""}
                               {item.kind === "task" ? "Task" : "Blocker"} ·{" "}
                             </span>
                             {text}
                           </span>
                         </label>
-                        {history && !canStop && !restart && (
+                        {history && !canStop && !canRestart && (
                           <p className="text-xs text-muted-foreground">
                             {item.disposition?.kind === "blocked" &&
                             item.disposition.reference !== action.id
@@ -676,23 +775,6 @@ export function ReportItemsDialog({
                             </p>
                           );
                         })}
-                        {restart && onRestart && (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={locked || checked.size > 0}
-                            aria-label={`Restart ${label}`}
-                            onClick={() =>
-                              onRestart({
-                                resultId: report.id,
-                                revision: report.revision,
-                                itemIds: [item.id],
-                              })
-                            }
-                          >
-                            <RotateCcwIcon className="size-3" /> Restart item
-                          </Button>
-                        )}
                       </div>
                     );
                   })}
@@ -706,16 +788,18 @@ export function ReportItemsDialog({
                   variant="outline"
                   size="xs"
                   disabled={locked}
-                  onClick={() => setChecked(retained)}
+                  onClick={() => check(retained, operation, displacedId)}
                 >
                   Clear outdated checks
                 </Button>
               </div>
             ) : !loading && !retry && !selection ? (
               <p role="alert" className="text-xs text-warning-foreground">
-                {history
-                  ? "Select up to 256 items from one report at a time."
-                  : "Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By you."}
+                {restart
+                  ? "Select up to 256 reports with 256 items each."
+                  : history
+                    ? "Select up to 256 items from one report at a time."
+                    : "Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By you."}
               </p>
             ) : (
               afterFailure &&
@@ -728,7 +812,7 @@ export function ReportItemsDialog({
             )}
           </div>
         </DialogPanel>
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           {paging && (paging.previous || paging.next) && (
             <nav aria-label="Pending reports" className="mr-auto flex flex-wrap items-center gap-2">
               <Button
@@ -759,19 +843,20 @@ export function ReportItemsDialog({
               </Button>
             }
           />
-          {(!history || stop) && (
-            <Button
-              disabled={disabled || loading || (!!retry && !allowUnchecked) || !selection}
-              onClick={() => {
-                if (!selection || disabled || loading || (retry && !allowUnchecked)) return;
-                onSubmit(selection);
-              }}
-            >
-              {stop
-                ? (history ? "Stop " : "Save and stop ") +
-                  count +
-                  (count === 1 ? " item" : " items")
-                : "Save answer only"}
+          {!locked && selection?.length && checked.size ? (
+            <ConfirmReportChange
+              key={JSON.stringify([operation, selection, optionLabel])}
+              history={history}
+              restart={restart}
+              reports={reports}
+              checked={checked}
+              optionLabel={optionLabel}
+              confirm={() => (restart ? onRestart?.(selection) : onSubmit(selection))}
+            />
+          ) : null}
+          {!history && (
+            <Button disabled={!!locked && !allowUnchecked} onClick={() => onSubmit([])}>
+              Continue without stopping
             </Button>
           )}
         </DialogFooter>

@@ -16,7 +16,14 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
     rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, { spaceId }),
   );
   const limits = spaceId === null ? state.rootBudgets : state.policies.get(spaceId)?.budgets;
+  // A restart updates the report without rewriting the saved Action.
+  const reportActivity = spaceId
+    ? state.recentActivity.find(
+        (entry) => entry.subjectType === "worker_result" && entry.detail.spaceId === spaceId,
+      )?.id
+    : undefined;
   const currentSources = useEffectEvent(() => [
+    reportActivity,
     state.actions,
     state.threadAssignments,
     state.managedThreads,
@@ -29,6 +36,7 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
     // Drop a response if an accepted mutation changed its authority or
     // contents between the RPC and the next effect cleanup.
     const sources = [
+      reportActivity,
       state.actions,
       state.threadAssignments,
       state.managedThreads,
@@ -66,6 +74,7 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
   }, [
     connected,
     key,
+    reportActivity,
     state.actions,
     state.threadAssignments,
     state.managedThreads,

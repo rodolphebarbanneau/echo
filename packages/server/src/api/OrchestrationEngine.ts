@@ -80,8 +80,13 @@ import { createWorkspaceHandlers } from "./workspaceRpc.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
-const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
+const REPORT_CONTROLS = new Set<EchoRpcMethod>([
   ECHO_RPC_METHODS.orchestratorControlReportItems,
+  ECHO_RPC_METHODS.orchestratorRestartReportItems,
+]);
+
+const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
+  ...REPORT_CONTROLS,
   ECHO_RPC_METHODS.actionsResolve,
   ECHO_RPC_METHODS.actionsReopen,
   ECHO_RPC_METHODS.actionsDismiss,
@@ -910,9 +915,8 @@ export class OrchestrationEngine {
           });
         const cached = this.store.mutations.getCachedMutation<unknown>(mutationId, method, actor);
         if (cached !== null) {
-          if (method === ECHO_RPC_METHODS.orchestratorControlReportItems) {
-            // Stop and restart both return a revision. A stale receipt for the
-            // opposite operation must never look like a successful change.
+          if (REPORT_CONTROLS.has(method)) {
+            // A retry must identify the exact operation, selection and revisions.
             if (
               typeof cached !== "object" ||
               !("requestDigest" in cached) ||
@@ -1046,9 +1050,7 @@ export class OrchestrationEngine {
                   mutationId,
                   method,
                   actor,
-                  method === ECHO_RPC_METHODS.orchestratorControlReportItems
-                    ? { requestDigest, receipt: value }
-                    : value,
+                  REPORT_CONTROLS.has(method) ? { requestDigest, receipt: value } : value,
                 )
             : undefined,
         );

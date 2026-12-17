@@ -208,7 +208,8 @@ export function createContextTools({
   store,
   mirror,
   budgets,
-}: Pick<ToolServices, "store" | "mirror" | "budgets">) {
+  dispatcher,
+}: Pick<ToolServices, "store" | "mirror" | "budgets" | "dispatcher">) {
   function actionText(action: Action, value: string) {
     return action.threadId
       ? wrapUntrustedWorkerOutput("worker action", value)
@@ -424,6 +425,7 @@ export function createContextTools({
         status: a.status,
         resolvedBy: a.resolvedBy,
         resolutionOptionId: a.resolution?.optionId ?? null,
+        ...(a.resolution?.stopItems?.length ? { hasReportStopHistory: true } : {}),
         resolutionNote: a.resolution?.note
           ? truncateChars(redactCredentials(a.resolution.note), 120)
           : null,
@@ -664,6 +666,15 @@ export function createContextTools({
       }
 
       const action = actionForContext(record);
+      const history = action.resolution?.stopItems?.length
+        ? dispatcher.inbox.reportStopHistory(action)
+        : null;
+      const resolution = history
+        ? {
+            ...action.resolution,
+            stopItems: history.stopItems.length ? history.stopItems : undefined,
+          }
+        : action.resolution;
       const includeEvidence = args.includeEvidence !== false;
       const evidenceIndex =
         args.evidenceIndex === undefined ? null : requireInteger(args, "evidenceIndex");
@@ -742,9 +753,10 @@ export function createContextTools({
             effectKind: expiredAssistance ? null : (action.effect?.kind ?? null),
             ...assistanceTiming(action),
             resolvedBy: action.resolvedBy,
-            resolution: action.resolution
-              ? JSON.parse(redactCredentialsForJson(action.resolution))
-              : null,
+            ...(history
+              ? { reportRecovery: JSON.parse(redactCredentialsForJson(history.reportRecovery)) }
+              : {}),
+            resolution: resolution ? JSON.parse(redactCredentialsForJson(resolution)) : null,
             undo: JSON.parse(redactCredentialsForJson(action.undo)),
             createdAt: action.createdAt,
             resolvedAt: action.resolvedAt,

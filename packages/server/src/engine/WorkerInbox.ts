@@ -20,7 +20,6 @@ import type {
 import {
   EchoRpcError,
   PENDING_REPORT_PAGE_SIZE,
-  isReportDecision,
   reportDecisionContext,
   workerThreadTitle,
 } from "@echo/contracts";
@@ -48,6 +47,12 @@ import {
 import { routeWorkerDecisions } from "./WorkerDecisions.ts";
 import { RootRoutes, type RouteOptions } from "./RootRoutes.ts";
 import { decisionState } from "./WorkerDependencies.ts";
+import {
+  canManageReportDecision,
+  canRestartReportItem,
+  checkReportStop,
+  reportStopHistory,
+} from "./ReportDecision.ts";
 import { correctCandidates } from "./WorkerCorrections.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 import {
@@ -599,6 +604,7 @@ export class WorkerInbox {
     if (!row) return null;
     const report = reportOf(row);
     const pending = this.actionable(row);
+    const restarted = pending.filter((item) => item.userDecisions?.at(-1)?.operation === "restart");
     const priority = (item: ReportItem) =>
       item.kind === "decision" || item.kind === "blocker" ? 0 : item.kind === "task" ? 1 : 2;
     pending.sort((a, b) => priority(a) - priority(b));
@@ -614,6 +620,12 @@ export class WorkerInbox {
         : this.summaryFor(row);
     return {
       ...base,
+      ...(restarted.length
+        ? {
+            restartedCount: restarted.length,
+            restartedItemIds: restarted.slice(0, 32).map((item) => item.id),
+          }
+        : {}),
       outstanding: pending.slice(0, 32).map((i) => i.id),
       remaining: pending.length,
       next: pending
@@ -975,13 +987,20 @@ export class WorkerInbox {
 
   operationSource(spaceId: SpaceId, resultId: string, itemId: string) {
     const row = this.row(spaceId, resultId);
-    const item = row && itemsOf(row).find((i) => i.id === itemId);
+    const items = row ? itemsOf(row) : [];
+    const item = items.find((i) => i.id === itemId);
+    if (item) checkReportStop(this.store, spaceId, item, false);
     if (!row || !item || !isPending(item) || item.kind !== "task")
       throw new Error("Reference a pending task in this Space.");
     if (needsAnalysis(item) && this.awaitingAnalysis(row))
       throw new Error("Wait for prerequisite analysis before starting this task.");
-    if (this.prerequisites(row, itemsOf(row), item) !== "ready")
+    if (this.prerequisites(row, items, item) !== "ready") {
+      for (const dependency of items) {
+        if (item.dependsOn?.includes(dependency.id))
+          checkReportStop(this.store, spaceId, dependency, true);
+      }
       throw new Error("A prerequisite is still open. Continue independent work.");
+    }
     return { resultId, itemId, ownerRevision: row.assignment_revision, runId: row.run_id };
   }
 
@@ -1148,6 +1167,7 @@ export class WorkerInbox {
     action?: Action,
     includePending = false,
     before?: PendingReportCursor,
+    selectedPendingId?: string,
   ) {
     const released = action?.status === "resolved" ? this.releasedItems(action) : undefined;
     const wasReleased = (row: ResultRow, item: ReportItem) =>
@@ -1193,7 +1213,7 @@ export class WorkerInbox {
         resultId: last.id,
       };
     }
-    const results = rows.map((row) => {
+    const project = (row: ResultRow) => {
       const report = reportOf(row);
       const items = itemsOf(row);
       const source = id && this.ownsSource(row);
@@ -1292,8 +1312,18 @@ export class WorkerInbox {
         changes: source ? report.changes : [],
         evidence: source ? report.evidence : [],
       };
-    });
-    return { results, nextPendingCursor };
+    };
+    // Keep the cursor and the page size independent of selection. A selection is
+    // never a grant to read a detail view, a linked sibling, or a moved worker.
+    const selected =
+      pending && selectedPendingId && !rows.some((row) => row.id === selectedPendingId)
+        ? this.row(pending.spaceId, selectedPendingId)
+        : null;
+    return {
+      results: rows.map(project),
+      nextPendingCursor,
+      selectedPendingReport: selected && matches?.(selected) ? project(selected) : null,
+    };
   }
 
   /** Only version selectable follow-ups. A new link can leave the Action and
@@ -1329,16 +1359,7 @@ export class WorkerInbox {
   ) {
     const option = action.options.find((choice) => choice.id === action.resolution?.optionId);
     const { spaceId } = action;
-    if (
-      !spaceId ||
-      this.store.getSpace(spaceId)?.status !== "active" ||
-      action.status !== "resolved" ||
-      !isReportDecision(action) ||
-      !option ||
-      (action.threadId &&
-        (!action.environmentId ||
-          this.store.resolveThreadSpace(action.environmentId, action.threadId) !== spaceId))
-    )
+    if (!spaceId || !option || !canManageReportDecision(this.store, action))
       throw new EchoRpcError({
         code: "conflict",
         reason: "Choose an existing user decision in this Space.",
@@ -1355,7 +1376,7 @@ export class WorkerInbox {
       row.revision !== selection.revision ||
       !ids.size ||
       ids.size !== selection.itemIds.length ||
-      (operation === "restart" && (linkedOnly || ids.size !== 1))
+      (operation === "restart" && linkedOnly)
     )
       throw conflict();
     const decision: ReportItemDecision = {
@@ -1372,15 +1393,7 @@ export class WorkerInbox {
       const { disposition, ...pending } = item;
       const userDecisions = [...(item.userDecisions ?? []), decision];
       if (operation === "restart") {
-        const last = item.userDecisions?.at(-1);
-        if (
-          disposition?.kind !== "stopped" ||
-          disposition.reference !== action.id ||
-          last?.operation !== "stop" ||
-          last.actionId !== action.id ||
-          last.optionId !== option.id
-        )
-          throw conflict();
+        if (!canRestartReportItem(action, item)) throw conflict();
         return { ...pending, userDecisions };
       }
       if ((linkedOnly && disposition?.kind !== "blocked") || !this.canStop(row, item, action))
@@ -1405,6 +1418,15 @@ export class WorkerInbox {
     });
     for (const id of recoveries) this.refreshRecovery(spaceId, id);
     return { revision: row.revision + 1 };
+  }
+
+  reportStopHistory(action: Action) {
+    const { spaceId } = action;
+    const visible = canManageReportDecision(this.store, action);
+    return reportStopHistory(action, (id) => {
+      const row = spaceId && visible && this.row(spaceId, id);
+      return row ? itemsOf(row) : undefined;
+    });
   }
 
   account(
@@ -1833,15 +1855,21 @@ export class WorkerInbox {
       },
       () => {
         this.history(row);
+        // A report restart creates new work for review. A queued or delivered
+        // wake for the older revision must not suppress or count that review.
+        // The dispatcher still serializes turns and deduplicates queued events.
         const changed = this.db
           .prepare(
-            "UPDATE worker_result SET items_json=?,handled_at=?,revision=revision+1,progress=progress+?,attempts=CASE WHEN ?=1 THEN 0 ELSE attempts END WHERE id=? AND revision=?",
+            `UPDATE worker_result SET items_json=?,handled_at=?,revision=revision+1,
+              progress=progress+?,attempts=CASE WHEN ?=1 THEN 0 ELSE attempts END,
+              wake_id=CASE WHEN ?=1 THEN NULL ELSE wake_id END WHERE id=? AND revision=?`,
           )
           .run(
             JSON.stringify(items),
             done ? nowIso() : null,
             progress ? 1 : 0,
             progress ? 1 : 0,
+            change?.decision.operation === "restart" ? 1 : 0,
             row.id,
             row.revision,
           );

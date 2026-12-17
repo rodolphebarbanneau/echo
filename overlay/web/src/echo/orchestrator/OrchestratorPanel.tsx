@@ -23,6 +23,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { AlertCircleIcon, BrainIcon, InboxIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EchoOfflineBanner, useEcho } from "../EchoProvider";
+import { useConversationActionLink } from "../actions/useActionOrigin";
 import { createLazyBoundary } from "../lazyBoundary";
 import { WorkspaceLoadingIndicator } from "../components/WorkspaceLoadingIndicator";
 import { EchoCornerMenu } from "../components/EchoCornerMenu";
@@ -232,6 +233,7 @@ export function EchoOrchestratorBody({
   }, []);
 
   const activeSpaceId = overrideSpaceId !== undefined ? overrideSpaceId : effective;
+  const openConversationAction = useConversationActionLink(activeSpaceId);
   const [composing, setComposing] = useState(false);
   const draftInput = useRef<HTMLTextAreaElement>(null);
   const draftFocused = useRef(false);
@@ -474,6 +476,7 @@ export function EchoOrchestratorBody({
             <div
               data-side-chat-pane={effectiveThreadId}
               data-echo-orchestrator-chat=""
+              onClickCapture={openConversationAction}
               data-echo-orchestrator-empty={isThreadEmpty ? "true" : undefined}
               data-echo-locked-composer=""
               className={cn(

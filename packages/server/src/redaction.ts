@@ -36,6 +36,9 @@ export function redactCredentials(output: string): string {
   if (!output) return output;
   let result = output;
   if (PROSE_CREDENTIAL_GUARD.test(result)) {
+    // This complete status contains no value. Any additional text still goes
+    // through normal redaction, including values starting with "available".
+    if (/^no credentials are available[.!]?$/iu.test(result.trim())) return result;
     result = result.replace(PROSE_CREDENTIAL_RE, "$1[redacted]");
   }
   if (result.includes("PRIVATE KEY-----")) {

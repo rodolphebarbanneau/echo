@@ -11,6 +11,7 @@ import {
 import { ArrowLeftIcon, ChevronRightIcon, HistoryIcon, SearchIcon, XIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useEcho } from "../EchoProvider";
+import { useConversationActionLink } from "../actions/useActionOrigin";
 import { isSideChatOf, type PreviousConversation } from "../routes/orchestratorThread";
 import { resolveOrchestratorThreadId } from "../sidebar/scope";
 import {
@@ -100,6 +101,7 @@ function HistoryBrowser({
   readonly onReturnToLive: () => void;
 }) {
   const { rpc } = useEcho();
+  const openConversationAction = useConversationActionLink(spaceId);
   const [page, setPage] = useState<OrchestratorHistoryPage | null>(null);
   const [pagesLoaded, setPagesLoaded] = useState(0);
   const [request, setRequest] = useState<{ cursor: string | null } | null>({ cursor: null });
@@ -154,7 +156,11 @@ function HistoryBrowser({
         return terms.every((term) => searchText.includes(term));
       });
   return (
-    <div data-echo-orchestrator-history="" className="flex min-h-0 flex-1 flex-col">
+    <div
+      data-echo-orchestrator-history=""
+      onClickCapture={openConversationAction}
+      className="flex min-h-0 flex-1 flex-col"
+    >
       {selected && (selectedItem || selected === initialConversation?.threadId) ? (
         <>
           <div className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5">

@@ -70,7 +70,12 @@ it("forbids helper viewer diagnostics while preserving genuine choices and priva
 
 it("distinguishes a saved answer from an explicit stop without requesting a repeat review", () => {
   const brief = buildSpaceOrchestratorBrief({ spaceId: "test", spaceName: "Test" });
-  expect(brief).toContain("Save answer only leaves the items pending");
+  expect(brief).toContain(
+    "Continue without stopping saves the answer and leaves the items pending",
+  );
+  expect(brief).toContain("reportRecovery.path");
+  expect(brief).toContain("choose Review restart and confirm");
+  expect(brief).toContain("Verify existing external results and authorization before any write");
   expect(brief).toContain("Do not reopen the same review");
   expect(brief).toContain("Show other pending items in this Space");
 });

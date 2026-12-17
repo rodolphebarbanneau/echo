@@ -21,7 +21,8 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { EchoContext, type EchoContextValue } from "../EchoProvider";
 import { createOrbitLayoutStore } from "../stores/orbitLayoutStore";
-import { SidebarProvider } from "../t3";
+import { ChatMarkdown, SidebarProvider } from "../t3";
+import { useConversationActionLink } from "./useActionOrigin";
 import { OrbitActionStage } from "../orbit/OrbitActionStage";
 import type { OrbitMetrics, OrbitWorldModel } from "../orbit/orbitTypes";
 import { ActionView } from "./ActionView";
@@ -189,7 +190,8 @@ it("reads on choice, includes late siblings and requires explicit confirmation w
   expect(submit).not.toHaveBeenCalled();
   await dialog.getByRole("button", { name: "Select all" }).click();
   await dialog.getByRole("checkbox", { name: first.id }).click();
-  await dialog.getByRole("button", { name: "Save and stop 1 item" }).click();
+  await dialog.getByRole("button", { name: "Review stops (1)" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Save and stop 1 item" }).click();
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     review,
     {
@@ -197,6 +199,50 @@ it("reads on choice, includes late siblings and requires explicit confirmation w
       stopItems: [{ resultId: "Late task", revision: 1, itemIds: ["follow-up"] }],
     },
     { reportVersion: "current", answerOnly: false },
+  );
+});
+
+it("keeps an independent continuation after checking all tasks and backing out of stop confirmation", async () => {
+  const { Picker, rpc, submit } = fixture();
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  await using viewport = {
+    resize: () => page.viewport(360, 640),
+    [Symbol.asyncDispose]: () => page.viewport(width, height),
+  };
+  await viewport.resize();
+  const action = {
+    ...review,
+    options: [{ id: "first", label: "Reprendre les trois publications" }],
+  };
+  rpc.mockResolvedValue({
+    results: [report("Publish on GitHub"), report("Check the issue")],
+    reportVersion: "current",
+    reportItemCount: 2,
+  });
+  await using screen = await render(<Picker action={action} />);
+  await screen.getByRole("button", { name: "Choose" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Select all" }).click();
+  await dialog.getByRole("button", { name: "Review stops (2)" }).click();
+  const confirm = page.getByRole("alertdialog");
+  await expect.element(confirm.getByText("Reprendre les trois publications")).toBeVisible();
+  await expect.element(confirm.getByText(/cannot run until you restart/)).toBeVisible();
+  expect(confirm.getByRole("listitem").elements()).toHaveLength(2);
+  await expect.element(confirm.getByRole("button", { name: "Back" })).toHaveFocus();
+  const confirmButton = confirm.getByRole("button", { name: "Save and stop 2 items" });
+  await expect.element(confirmButton).toBeInViewport();
+  expect(confirm.element().scrollWidth).toBeLessThanOrEqual(confirm.element().clientWidth);
+  await page.viewport(640, 320);
+  await expect.element(confirmButton).toBeInViewport();
+  expect(submit).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog.getByRole("checkbox", { name: "Publish on GitHub" })).toBeChecked();
+  await dialog.getByRole("button", { name: "Continue without stopping" }).click();
+  expect(submit).toHaveBeenCalledExactlyOnceWith(
+    action,
+    { optionId: "first" },
+    { reportVersion: "current", answerOnly: true },
   );
 });
 
@@ -219,7 +265,7 @@ it("checks an empty response at commit, then presents new work if the host repor
     { optionId: "first" },
     { reportVersion: "empty", answerOnly: false },
   );
-  await dialog.getByRole("button", { name: "Save answer only" }).click();
+  await dialog.getByRole("button", { name: "Continue without stopping" }).click();
   expect(submit).toHaveBeenLastCalledWith(
     review,
     { optionId: "first" },
@@ -244,7 +290,7 @@ it("offers retry for failed and incomplete lookups and never interprets either a
   await retry.click();
   await expect.element(dialog.getByText(/Couldn't verify all follow-ups/)).toBeVisible();
   expect(submit).not.toHaveBeenCalled();
-  await dialog.getByRole("button", { name: "Save answer only" }).click();
+  await dialog.getByRole("button", { name: "Continue without stopping" }).click();
   // The host responded, so even this explicit fallback checks the returned version.
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     review,
@@ -263,7 +309,7 @@ it("offers an explicit answer without a version only when the report read failed
   const dialog = page.getByRole("dialog");
   await expect.element(dialog.getByRole("button", { name: "Retry" })).toBeVisible();
   expect(submit).not.toHaveBeenCalled();
-  await dialog.getByRole("button", { name: "Save answer only" }).click();
+  await dialog.getByRole("button", { name: "Continue without stopping" }).click();
   await expect.element(dialog.getByRole("button", { name: "Retry" })).toBeDisabled();
   saving.resolve(true);
   expect(submit).toHaveBeenCalledExactlyOnceWith(
@@ -334,7 +380,7 @@ it("requires a fresh read instead of auto-saving a late empty result after an ac
   late.resolve({ results: [], reportVersion: "old", reportItemCount: 0 });
   await late.promise;
   await expect
-    .element(page.getByRole("dialog").getByRole("button", { name: "Save answer only" }))
+    .element(page.getByRole("dialog").getByRole("button", { name: "Continue without stopping" }))
     .toBeEnabled();
   expect(rpc).toHaveBeenCalledTimes(2);
   expect(submit).not.toHaveBeenCalled();
@@ -371,6 +417,9 @@ it("hides the preview on access changes and only restores checked items after a 
   await screen.rerender(<Picker state={moved} />);
   const retry = dialog.getByRole("button", { name: "Retry" });
   await expect.element(retry).toBeVisible();
+  await expect
+    .element(dialog.getByRole("button", { name: "Continue without stopping" }))
+    .toBeEnabled();
   await expect.element(page.getByText(/Confidential source/)).not.toBeInTheDocument();
   await expect.element(page.getByText(/Confidential follow-up/)).not.toBeInTheDocument();
   const restored = Promise.withResolvers<unknown>();
@@ -413,18 +462,27 @@ it("validates a blank rule before collecting checks and preserves unchanged sele
   await choose.click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Select all" }).click();
-  const save = dialog.getByRole("button", { name: "Save and stop 2 items" });
+  const save = dialog.getByRole("button", { name: "Review stops (2)" });
   await save.click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Save and stop 2 items" })
+    .click();
   await expect.element(dialog.getByText(/Follow-ups refreshed/)).toBeVisible();
   await expect.element(dialog.getByRole("checkbox", { name: first.id })).toBeChecked();
   await expect.element(dialog.getByRole("checkbox", { name: edited.id })).toBeChecked();
   await save.click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Save and stop 2 items" })
+    .click();
   await expect.element(dialog.getByRole("checkbox", { name: first.id })).toBeChecked();
   await expect.element(dialog.getByRole("checkbox", { name: edited.id })).not.toBeChecked();
-  const stopOne = dialog.getByRole("button", { name: "Save and stop 1 item" });
-  await expect.element(stopOne).toBeDisabled();
+  const stopOne = dialog.getByRole("button", { name: "Review stops (1)" });
+  await expect.element(stopOne).not.toBeInTheDocument();
   await dialog.getByRole("button", { name: "Clear outdated checks" }).click();
   await stopOne.click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Save and stop 1 item" }).click();
   expect(submit).toHaveBeenLastCalledWith(
     review,
     {
@@ -453,7 +511,7 @@ it("accepts a suggested rule and the keyboard path without silently stopping ite
   const dialog = page.getByRole("dialog");
   await expect.element(dialog.getByRole("checkbox", { name: "First" })).not.toBeChecked();
   expect(submit).not.toHaveBeenCalled();
-  await dialog.getByRole("button", { name: "Save answer only" }).click();
+  await dialog.getByRole("button", { name: "Continue without stopping" }).click();
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     action,
     { optionId: "first" },
@@ -607,6 +665,34 @@ function EchoSurfaceProvider({
   );
 }
 
+it.each([
+  ["/echo/spaces/team/orchestrator", "/echo/actions/act_restore"],
+  ["/echo/orbit/spaces/team", "/echo/orbit/actions/act_restore"],
+])("opens a saved decision from Markdown within %s", async (path, expected) => {
+  const saved = { ...review, id: "act_restore" as ActionId, status: "resolved" as const };
+  function Conversation() {
+    const open = useConversationActionLink(saved.spaceId);
+    return (
+      <div onClickCapture={open}>
+        <ChatMarkdown
+          text="[View saved decision](/echo/actions/act_restore)"
+          cwd={undefined}
+          renderInsights={false}
+        />
+      </div>
+    );
+  }
+  await using screen = await render(
+    <EchoSurfaceProvider value={createEchoSurfaceContext({ actions: [saved] })}>
+      <Conversation />
+    </EchoSurfaceProvider>,
+    { router: path },
+  );
+  await screen.getByRole("link", { name: "View saved decision" }).click();
+  await expect.poll(() => screen.router?.state.location.pathname).toBe(expected);
+  expect(screen.router?.state.location.state.echoAction?.origin.collection.kind).toBe("history");
+});
+
 const ORBIT_WORLD: OrbitWorldModel = {
   spaces: [],
   spacesById: new Map(),
@@ -694,7 +780,7 @@ it("shows three distinct live preview lines before committing and distinguishes 
   await expect
     .element(
       dialog.getByText(
-        /Stop reminders and retries for “Prepare public preview”\. Leave “Check internal links” eligible\./,
+        /If you confirm the stop, “Prepare public preview” cannot run until restarted\. Leave “Check internal links” eligible\./,
       ),
     )
     .toBeVisible();
@@ -703,7 +789,7 @@ it("shows three distinct live preview lines before committing and distinguishes 
   await expect
     .element(
       dialog.getByText(
-        /Stop reminders and retries for “Prepare public preview” and “Check internal links”\./,
+        /If you confirm the stop, “Prepare public preview” and “Check internal links” cannot run until restarted\./,
       ),
     )
     .toBeVisible();
@@ -712,7 +798,7 @@ it("shows three distinct live preview lines before committing and distinguishes 
   await expect
     .element(
       dialog.getByText(
-        /Stop reminders and retries for “Check internal links”\. Leave “Prepare public preview” eligible\./,
+        /If you confirm the stop, “Check internal links” cannot run until restarted\. Leave “Prepare public preview” eligible\./,
       ),
     )
     .toBeVisible();
@@ -788,9 +874,13 @@ it.each([
     await expect
       .poll(() => preview.element().textContent)
       .toContain(
-        `Stop reminders and retries for “${chosen.label}”. Leave “${other.label}” eligible.`,
+        `If you confirm the stop, “${chosen.label}” cannot run until restarted. Leave “${other.label}” eligible.`,
       );
-    await dialog.getByRole("button", { name: "Save and stop 1 item" }).click();
+    await dialog.getByRole("button", { name: "Review stops (1)" }).click();
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "Save and stop 1 item" })
+      .click();
     expect(submit).toHaveBeenCalledExactlyOnceWith([
       { resultId: chosen.report.id, revision: 2, itemIds: ["task"] },
     ]);
@@ -1058,8 +1148,8 @@ it("distinguishes written reply, answer-only, one stop, several stops, and live 
     .element(listScreen.getByText("Written reply saved · No follow-ups stopped"))
     .toBeVisible();
   await expect.element(listScreen.getByText("Answer saved · No follow-ups stopped")).toBeVisible();
-  await expect.element(listScreen.getByText("Answer saved · 1 follow-up stopped")).toBeVisible();
-  await expect.element(listScreen.getByText("Answer saved · 2 follow-ups stopped")).toBeVisible();
+  await expect.element(listScreen.getByText("Answer saved · 1 stop recorded")).toBeVisible();
+  await expect.element(listScreen.getByText("Answer saved · 2 stops recorded")).toBeVisible();
 
   // 2. Full Actions: written reply shows receipt without querying orchestratorWork.
   const writtenRpc = vi.fn();
@@ -1194,10 +1284,12 @@ it("distinguishes written reply, answer-only, one stop, several stops, and live 
 
   await stopScreen.getByRole("button", { name: "Report items and stop history" }).click();
   const historyDialog = page.getByRole("dialog");
-  await historyDialog.getByRole("button", { name: "Restart Prepare public preview" }).click();
+  await historyDialog.getByRole("checkbox", { name: "Restart Prepare public preview" }).click();
+  await historyDialog.getByRole("button", { name: "Review restart (1)" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Restart 1 item" }).click();
   await historyDialog.getByText("Close", { exact: true }).click();
 
-  await expect.element(stopScreen.getByText("Answer saved · 1 follow-up stopped")).toBeVisible();
+  await expect.element(stopScreen.getByText("Answer saved · 1 stop recorded")).toBeVisible();
   await expect.element(stopScreen.getByText(/Stopped with this answer/)).toBeVisible();
   await expect.element(stopScreen.getByText(/Restarted later/)).toBeVisible();
 
@@ -1225,7 +1317,7 @@ it("distinguishes written reply, answer-only, one stop, several stops, and live 
       />
     </EchoSurfaceProvider>,
   );
-  await expect.element(orbitScreen.getByText("Answer saved · 1 follow-up stopped")).toBeVisible();
+  await expect.element(orbitScreen.getByText("Answer saved · 1 stop recorded")).toBeVisible();
   await expect.element(orbitScreen.getByText(/Prepare public preview/)).toBeVisible();
   await expect.element(orbitScreen.getByText(/Stopped with this answer/)).toBeVisible();
   await expect.element(orbitScreen.getByText(/Restarted later/)).toBeVisible();
@@ -1392,7 +1484,7 @@ it("keeps the saved decision visible on read failure, respects access changes, a
       <ActionView selectedActionId={movedStop.id} />
     </EchoSurfaceProvider>,
   );
-  await expect.element(movedScreen.getByText("Answer saved · 1 follow-up stopped")).toBeVisible();
+  await expect.element(movedScreen.getByText("Answer saved · 1 stop recorded")).toBeVisible();
   await expect.element(movedScreen.getByText(/no longer accessible in this Space/)).toBeVisible();
   await expect.element(movedScreen.getByText("Confidential preview")).not.toBeInTheDocument();
 

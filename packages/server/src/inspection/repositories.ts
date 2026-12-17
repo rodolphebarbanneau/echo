@@ -41,6 +41,36 @@ const isIdentity = Schema.is(
   }),
 );
 const isVcsEvent = Schema.is(VcsStatusStreamEvent);
+const WINDOWS_DRIVE_ROOT = /^[A-Za-z]:[\\/]/;
+const INVALID_WINDOWS_SEGMENT = /[:*?"<>|\p{Cc}]/u;
+
+// Git reports forward slashes on Windows while the VCS driver normalizes to backslashes.
+// Compare separators only for unambiguous absolute Windows drive roots, independent of the
+// inspector's OS, preserving case, raw paths and POSIX literal backslashes.
+function isAbsoluteWindowsRoot(value: string): boolean {
+  if (!WINDOWS_DRIVE_ROOT.test(value)) return false;
+  const rest = value.slice(3);
+  if (rest.length === 0) return true;
+  if (/[\\/]$/.test(rest)) return false;
+  return rest
+    .split(/[\\/]/)
+    .every(
+      (segment) =>
+        segment.length > 0 &&
+        segment !== "." &&
+        segment !== ".." &&
+        !INVALID_WINDOWS_SEGMENT.test(segment),
+    );
+}
+
+function sameRepositoryRoot(left: string, right: string): boolean {
+  if (left === right) return true;
+  return (
+    isAbsoluteWindowsRoot(left) &&
+    isAbsoluteWindowsRoot(right) &&
+    left.replaceAll("\\", "/") === right.replaceAll("\\", "/")
+  );
+}
 
 // Repository identifiers are selectors, never remote URLs or credentials. Reject rather than
 // shortening one and accidentally selecting a different repository on a numbered read.
@@ -134,7 +164,7 @@ async function repositoryAt(ctx: InspectionContext, cwd: string) {
     isIdentity(identity) &&
     identity.rootPath &&
     tree.rootPath &&
-    identity.rootPath !== tree.rootPath;
+    !sameRepositoryRoot(identity.rootPath, tree.rootPath);
   return {
     ...base,
     status: "available",

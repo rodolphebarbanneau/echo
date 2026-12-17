@@ -182,6 +182,337 @@ describe("Repository inventory", () => {
     expect((await inspectRepositories(ctx)).status).toBe("unverifiable");
     expect((await inspectRepositories(ctx)).status).toBe("unverifiable");
   });
+
+  it("matches Windows drive roots across separator orientations for root and nested projects while preserving raw paths", async () => {
+    const forwardRoot = "C:/GitHub/synthetic/.build/demo repo";
+    const backwardRoot = "C:\\GitHub\\synthetic\\.build\\demo repo";
+    const mixedRoot = "C:/GitHub\\synthetic/.build\\demo repo";
+    const winIdentity = {
+      displayName: "echo-synthetic/demo",
+      canonicalKey: "github.com/echo-synthetic/demo",
+      provider: "github",
+      owner: "echo-synthetic",
+      name: "demo",
+      rootPath: forwardRoot,
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: "https://user:secret@github.com/echo-synthetic/demo.git",
+      },
+    };
+    const projectRoots = [
+      backwardRoot,
+      `${backwardRoot}\\packages\\client`,
+      `${forwardRoot}/packages/client`,
+    ];
+    const matchingPairs: ReadonlyArray<
+      readonly [shellRoot: string | undefined, treeRoot: string | undefined]
+    > = [
+      [forwardRoot, backwardRoot],
+      [backwardRoot, forwardRoot],
+      [forwardRoot, forwardRoot],
+      [backwardRoot, backwardRoot],
+      [mixedRoot, backwardRoot],
+      [forwardRoot, mixedRoot],
+      ["C:/", "C:\\"],
+      ["C:\\", "C:/"],
+      ["c:/GitHub/demo", "c:\\GitHub\\demo"],
+      [forwardRoot, undefined],
+      [undefined, backwardRoot],
+    ];
+
+    for (const workspaceRoot of projectRoots) {
+      for (const [shellRoot, treeRoot] of matchingPairs) {
+        const winProject = {
+          name: "Windows demo",
+          workspaceRoot,
+          repositoryIdentity:
+            shellRoot === undefined
+              ? {
+                  displayName: winIdentity.displayName,
+                  canonicalKey: winIdentity.canonicalKey,
+                  provider: winIdentity.provider,
+                  owner: winIdentity.owner,
+                  name: winIdentity.name,
+                  locator: winIdentity.locator,
+                }
+              : { ...winIdentity, rootPath: shellRoot },
+        };
+        const workingTree =
+          treeRoot === undefined
+            ? { files: [], fileCount: 0, insertions: 0, deletions: 0 }
+            : { ...snapshot.local.workingTree, rootPath: treeRoot };
+        const winSnapshot = { ...snapshot, local: { ...snapshot.local, workingTree } };
+        const { ctx, calls } = context([winSnapshot], { project: winProject });
+        const page = await inspectRepositories(ctx);
+
+        expect(repositoryAssociation(winProject)).toEqual({
+          status: "available",
+          source: "project_shell",
+          repository: "echo-synthetic/demo",
+          canonicalKey: "github.com/echo-synthetic/demo",
+          provider: "github",
+        });
+        expect(page.status).toBe("available");
+        expect(page.items).toMatchObject([
+          {
+            workspaceRoot,
+            role: "root",
+            status: "available",
+            repositoryRoot: treeRoot ?? null,
+            association: {
+              status: "available",
+              source: "project_shell",
+              repository: "echo-synthetic/demo",
+              canonicalKey: "github.com/echo-synthetic/demo",
+              provider: "github",
+            },
+          },
+        ]);
+        expect(calls).toEqual([
+          [
+            WS_METHODS.subscribeVcsStatus,
+            { cwd: workspaceRoot, includeRemote: false, omitWorkingTreeFiles: true },
+            { stream: true, firstChunkOnly: true },
+          ],
+        ]);
+        expect(JSON.stringify(page)).not.toContain("https://");
+        expect(JSON.stringify(page)).not.toContain("secret");
+      }
+    }
+  });
+
+  it("preserves case, POSIX literal backslashes and canonical boundaries without false root conflation", async () => {
+    const forwardRoot = "C:/GitHub/Synthetic/Demo Repo";
+    const backwardRoot = "C:\\GitHub\\Synthetic\\Demo Repo";
+    const winIdentity = {
+      displayName: "echo-synthetic/demo",
+      canonicalKey: "github.com/echo-synthetic/demo",
+      provider: "github",
+      rootPath: forwardRoot,
+    };
+
+    const rejectedPairs: ReadonlyArray<
+      readonly [label: string, shellRoot: string, treeRoot: string, workspaceRoot?: string]
+    > = [
+      ["lowercase all segments", forwardRoot, backwardRoot.toLowerCase()],
+      ["single segment case change", forwardRoot, "C:\\GitHub\\Synthetic\\demo Repo"],
+      ["drive letter case change", forwardRoot, `c:${backwardRoot.slice(2)}`],
+      ["bare drive case change", "C:/", "c:\\"],
+      ["different drive", forwardRoot, `Z:${backwardRoot.slice(2)}`],
+      ["different bare drive", "C:/", "D:\\"],
+      ["different sibling checkout", forwardRoot, `${backwardRoot}-other`],
+      ["parent shell vs nested child tree", forwardRoot, `${backwardRoot}\\packages\\client`],
+      ["nested child shell vs parent tree", `${forwardRoot}/packages/client`, backwardRoot],
+      ["trailing forward slash", forwardRoot, `${forwardRoot}/`],
+      ["trailing backslash", forwardRoot, `${backwardRoot}\\`],
+      ["both trailing separators", `${forwardRoot}/`, `${backwardRoot}\\`],
+      ["double bare drive forward", "C:/", "C://"],
+      ["double bare drive backward", "C:\\", "C:\\\\"],
+      ["duplicate forward separator", "C:/GitHub//Synthetic/Demo Repo", backwardRoot],
+      [
+        "duplicate separators on both",
+        "C:/GitHub//Synthetic/Demo Repo",
+        "C:\\GitHub\\\\Synthetic\\Demo Repo",
+      ],
+      ["dot segment vs canonical", "C:/GitHub/./Synthetic/Demo Repo", backwardRoot],
+      [
+        "dot segment on both",
+        "C:/GitHub/./Synthetic/Demo Repo",
+        "C:\\GitHub\\.\\Synthetic\\Demo Repo",
+      ],
+      ["parent traversal vs canonical", "C:/GitHub/other/../Synthetic/Demo Repo", backwardRoot],
+      [
+        "parent traversal on both",
+        "C:/GitHub/other/../Synthetic/Demo Repo",
+        "C:\\GitHub\\other\\..\\Synthetic\\Demo Repo",
+      ],
+      ["UNC forward vs backward", "//server/share/team", "\\\\server\\share\\team"],
+      ["extended-length prefix", "\\\\?\\C:\\GitHub\\Synthetic\\Demo Repo", forwardRoot],
+      ["device prefix", "\\\\.\\C:\\GitHub\\Synthetic\\Demo Repo", forwardRoot],
+      ["drive-relative path", "C:GitHub/Demo", "C:GitHub\\Demo"],
+      ["relative path", "GitHub/Demo", "GitHub\\Demo"],
+      ["POSIX literal backslash", "/tmp/demo\\repo", "/tmp/demo/repo", "/tmp/demo\\repo"],
+      ["POSIX path starting with /C:", "/C:/GitHub/Demo", "/C:\\GitHub\\Demo", "/C:/GitHub/Demo"],
+      ["MSYS path vs Windows drive", "/c/GitHub/Demo", "C:\\GitHub\\Demo", "/c/GitHub/Demo"],
+      ["alternate data stream colon", "C:/GitHub/demo:ads", "C:\\GitHub\\demo:ads"],
+      ["control char NUL", "C:/GitHub/demo\0x", "C:\\GitHub\\demo\0x"],
+      ["control char newline", "C:/GitHub/demo\nx", "C:\\GitHub\\demo\nx"],
+    ];
+
+    for (const defaultWorkspace of [backwardRoot, `${backwardRoot}\\packages\\client`]) {
+      for (const [label, shellRoot, treeRoot, customWorkspace] of rejectedPairs) {
+        const workspaceRoot = customWorkspace ?? defaultWorkspace;
+        const winProject = {
+          name: label,
+          workspaceRoot,
+          repositoryIdentity: { ...winIdentity, rootPath: shellRoot },
+        };
+        const winSnapshot = {
+          ...snapshot,
+          local: {
+            ...snapshot.local,
+            workingTree: { ...snapshot.local.workingTree, rootPath: treeRoot },
+          },
+        };
+        const { ctx } = context([winSnapshot], { project: winProject });
+        const page = await inspectRepositories(ctx);
+        expect(page.status, label).toBe("available");
+        expect(page.items, label).toMatchObject([
+          {
+            workspaceRoot,
+            status: "available",
+            repositoryRoot: treeRoot,
+            association: { status: "unverifiable" },
+          },
+        ]);
+      }
+    }
+
+    // Exact identical POSIX literal backslash and identical UNC paths still match.
+    for (const identicalRoot of ["/tmp/demo\\repo", "\\\\server\\share\\team"]) {
+      const exactProject = {
+        name: "Exact non-drive root",
+        workspaceRoot: identicalRoot,
+        repositoryIdentity: { ...winIdentity, rootPath: identicalRoot },
+      };
+      const exactSnapshot = {
+        ...snapshot,
+        local: {
+          ...snapshot.local,
+          workingTree: { ...snapshot.local.workingTree, rootPath: identicalRoot },
+        },
+      };
+      const { ctx } = context([exactSnapshot], { project: exactProject });
+      expect((await inspectRepositories(ctx)).items).toMatchObject([
+        {
+          workspaceRoot: identicalRoot,
+          repositoryRoot: identicalRoot,
+          association: {
+            status: "available",
+            canonicalKey: "github.com/echo-synthetic/demo",
+          },
+        },
+      ]);
+    }
+  });
+
+  it("preserves cold-cache, stale-identity and tracked-folder boundaries on Windows root and nested projects", async () => {
+    const forwardRoot = "C:/GitHub/synthetic/demo repo";
+    const backwardRoot = "C:\\GitHub\\synthetic\\demo repo";
+    const winIdentity = {
+      displayName: "echo-synthetic/demo",
+      canonicalKey: "github.com/echo-synthetic/demo",
+      provider: "github",
+      rootPath: forwardRoot,
+    };
+    const withTree = (treeRoot: string, overrides: Record<string, unknown> = {}) => ({
+      ...snapshot,
+      local: {
+        ...snapshot.local,
+        workingTree: { ...snapshot.local.workingTree, rootPath: treeRoot },
+        ...overrides,
+      },
+    });
+
+    for (const workspaceRoot of [backwardRoot, `${backwardRoot}\\packages\\client`]) {
+      const baseProject = {
+        name: "Windows boundary check",
+        workspaceRoot,
+        repositoryIdentity: winIdentity,
+      };
+      // Cold identity + primary remote stays unverifiable.
+      const coldRemote = context([withTree(backwardRoot)], {
+        project: { ...baseProject, repositoryIdentity: null },
+      });
+      expect(repositoryAssociation(coldRemote.ctx.project)).toEqual({ status: "unverifiable" });
+      expect((await inspectRepositories(coldRemote.ctx)).items).toMatchObject([
+        { status: "available", association: { status: "unverifiable" } },
+      ]);
+
+      // Cold identity + no primary remote confirms not_associated.
+      const coldNoRemote = context([withTree(backwardRoot, { hasPrimaryRemote: false })], {
+        project: { ...baseProject, repositoryIdentity: null },
+      });
+      expect((await inspectRepositories(coldNoRemote.ctx)).items).toMatchObject([
+        { status: "available", association: { status: "not_associated" } },
+      ]);
+
+      // Stale identity + no primary remote stays unverifiable even when Windows roots match.
+      const staleNoRemote = context([withTree(backwardRoot, { hasPrimaryRemote: false })], {
+        project: baseProject,
+      });
+      expect((await inspectRepositories(staleNoRemote.ctx)).items).toMatchObject([
+        { status: "available", association: { status: "unverifiable" } },
+      ]);
+
+      // Non-repo checkout: cold -> absent, stale identity -> unverifiable.
+      const coldMissing = context([withTree(backwardRoot, { isRepo: false })], {
+        project: { ...baseProject, repositoryIdentity: null },
+      });
+      expect((await inspectRepositories(coldMissing.ctx)).status).toBe("absent");
+      const staleMissing = context([withTree(backwardRoot, { isRepo: false })], {
+        project: baseProject,
+      });
+      expect((await inspectRepositories(staleMissing.ctx)).status).toBe("unverifiable");
+
+      // Tracked folders never borrow project.repositoryIdentity, even when they report the same
+      // repository root or match workspaceRoot with swapped separators.
+      const trackedPaths = [
+        `${workspaceRoot}-folder`,
+        `${backwardRoot}\\packages\\shared`,
+        workspaceRoot.replaceAll("\\", "/"),
+      ];
+      const trackedProject = {
+        ...baseProject,
+        trackedFolders: trackedPaths.map((path) => ({ path })),
+      };
+      const tracked = context(
+        [
+          withTree(backwardRoot),
+          withTree(forwardRoot),
+          withTree(backwardRoot),
+          withTree(backwardRoot, { hasPrimaryRemote: false }),
+        ],
+        { project: trackedProject },
+      );
+      const page = await inspectRepositories(tracked.ctx);
+      expect(page.status).toBe("available");
+      expect(page.items).toMatchObject([
+        {
+          workspaceRoot,
+          role: "root",
+          repositoryRoot: backwardRoot,
+          association: {
+            status: "available",
+            canonicalKey: "github.com/echo-synthetic/demo",
+          },
+        },
+        {
+          workspaceRoot: trackedPaths[0],
+          role: "tracked_folder",
+          repositoryRoot: forwardRoot,
+          association: { status: "unverifiable" },
+        },
+        {
+          workspaceRoot: trackedPaths[1],
+          role: "tracked_folder",
+          repositoryRoot: backwardRoot,
+          association: { status: "unverifiable" },
+        },
+        {
+          workspaceRoot: trackedPaths[2],
+          role: "tracked_folder",
+          repositoryRoot: backwardRoot,
+          association: { status: "not_associated" },
+        },
+      ]);
+      expect(tracked.calls.map((call) => (call as [string, { cwd: string }])[1].cwd)).toEqual([
+        workspaceRoot,
+        ...trackedPaths,
+      ]);
+    }
+  });
 });
 
 describe("Pull request inventory", () => {
@@ -540,5 +871,34 @@ describe("Pull request inventory", () => {
     expect(page.status).toBe("available");
     expect(page.nextCursor).toBeDefined();
     expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(17_000);
+  });
+
+  it("keeps pull-request detail workspaceRoot checks strict on Windows root and nested projects", async () => {
+    const forwardRoot = "C:/GitHub/synthetic/demo repo";
+    const backwardRoot = "C:\\GitHub\\synthetic\\demo repo";
+    for (const workspaceRoot of [backwardRoot, `${backwardRoot}\\packages\\client`]) {
+      const winProject = {
+        ...project,
+        workspaceRoot,
+        repositoryIdentity: {
+          ...project.repositoryIdentity,
+          rootPath: forwardRoot,
+        },
+      };
+      const { ctx } = context(
+        [
+          summary,
+          { ...detail, workspaceRoot },
+          summary,
+          { ...detail, workspaceRoot: workspaceRoot.replaceAll("\\", "/") },
+          summary,
+          { ...detail, workspaceRoot: `${workspaceRoot}-other` },
+        ],
+        { project: winProject, pullRequestNumber: first.number },
+      );
+      expect((await inspectPullRequests(ctx)).status).toBe("available");
+      expect((await inspectPullRequests(ctx)).status).toBe("unverifiable");
+      expect((await inspectPullRequests(ctx)).status).toBe("unverifiable");
+    }
   });
 });

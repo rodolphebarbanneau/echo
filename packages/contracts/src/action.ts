@@ -136,6 +136,12 @@ export const ReportItemSelection = Schema.Struct({
 });
 export type ReportItemSelection = typeof ReportItemSelection.Type;
 
+/** A user-confirmed restart groups the selected items by current report revision. */
+export const ReportRestartSelections = Schema.Array(ReportItemSelection).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(256),
+);
+
 export const ActionResolution = Schema.Struct({
   optionId: Schema.optionalKey(Schema.String),
   /** Exact report items the user selected when applying this decision. */

@@ -99,16 +99,29 @@ const scenarioHeaderCell =
   /^(?:scénario|scenario|cas|case|situation|exemple|example|sample|input|entrée|prompt|question)(?![\p{L}\p{N}])/iu;
 
 const rubricScoreHeaderCell =
-  /(?<![\p{L}\p{N}])(?:simul[ée]e?s?|simulated|ficti(?:f|ve)s?|fictional|hypoth[ée]tiques?|hypothetical|synth[ée]tiques?|synthetic|score|lisibilité|readability|clarity|clarté|rating|bar[èe]me|rubric|expected|attendue?s?|crit[èe]re|criteria)(?![\p{L}\p{N}])/iu;
+  /(?<![\p{L}\p{N}])(?:simul[ée]e?s?|simulated|ficti(?:f|ve)s?|fictional|hypoth[ée]tiques?|hypothetical|synth[ée]tiques?|synthetic|score|lisibilité|readability|clarity|clarté|rating|bar[èe]me|rubric|crit[èe]re|criteria)(?![\p{L}\p{N}])/iu;
 
 const testCaseHeaderCell = /^(?:test cases?|cas de test)$/iu;
-const scheduleHeaderCell =
-  /^(?:expected (?:eta|date|time|deadline)|(?:date|heure|échéance) attendue)$/iu;
+const expectationHeaderCell = /(?<![\p{L}\p{N}])(?:expected|attendue?s?)(?![\p{L}\p{N}])/iu;
+const timeUnit =
+  /(?<![\p{L}\p{N}])(?:eta|dates?|times?|deadlines?|heures?|échéances?|délais?|horaires?)(?![\p{L}\p{N}])/iu;
+const deliveryTerm =
+  /(?<![\p{L}\p{N}])(?:delivery|release|ship(?:ping)?|completion|window|schedule|livraison|sortie|déploiement|mise en production)(?![\p{L}\p{N}])/iu;
+const expectedAnswer =
+  /(?<![\p{L}\p{N}])(?:answers?|results?|outputs?|responses?|réponses?|résultats?)(?![\p{L}\p{N}])/iu;
 const noteHeaderCell = /(?<![\p{L}\p{N}])note(?![\p{L}\p{N}])/iu;
 const gradingScale = /(?:\/|\bsur|\d\s*(?:-|–|à|to))\s*\d/iu;
 
 export const statusHeaderCell = /(?<![\p{L}\p{N}])(?:status|state|statut|état)(?![\p{L}\p{N}])/iu;
 export const blockerHeaderColumn = /^(?:blockers?|blocages?|obstacles?|blocking(?: issues?)?)$/iu;
+export const taskHeaderColumn =
+  /^(?:actions?(?: attendue?s?)?|expected actions?|tasks?|next steps?|to[- ]?do|tâches?|à faire|prochaines? étapes?)$/iu;
+export const decisionHeaderColumn = /^(?:expected decisions?|d[ée]cisions?(?: attendue?s?)?)$/iu;
+
+export function isScheduleHeader(cell: string) {
+  // Release notes and delivery status can contain actual work.
+  return timeUnit.test(cell) || (expectationHeaderCell.test(cell) && deliveryTerm.test(cell));
+}
 
 export function isNonOperationalTableHeader(headers: readonly string[]): boolean {
   const cleaned = headers.map((cell) => cell.replace(/\*\*/gu, "").trim()).filter(Boolean);
@@ -127,11 +140,17 @@ export function isNonOperationalTableHeader(headers: readonly string[]): boolean
     return true;
   if (!cleaned.some((cell) => scenarioHeaderCell.test(cell) || testCaseHeaderCell.test(cell)))
     return false;
-  // French “Note” can be a grade or a comment. Beside a status or blocker,
-  // treat it as a comment unless the header gives a scale (e.g. Note /5).
+  // Only the same cell's meaning can qualify "expected". A Date column
+  // beside Expected answer cannot hide a rubric.
+  const workColumn = (cell: string) =>
+    taskHeaderColumn.test(cell) || decisionHeaderColumn.test(cell);
+  const scheduledWork = operational || cleaned.some(workColumn);
   return cleaned.some(
     (cell) =>
-      (rubricScoreHeaderCell.test(cell) && !(operational && scheduleHeaderCell.test(cell))) ||
+      rubricScoreHeaderCell.test(cell) ||
+      (expectationHeaderCell.test(cell) &&
+        (expectedAnswer.test(cell) ||
+          !(workColumn(cell) || (scheduledWork && isScheduleHeader(cell))))) ||
       (noteHeaderCell.test(cell) && (!operational || gradingScale.test(cell))),
   );
 }
@@ -207,12 +226,83 @@ export function isReportedCopy(sentence: string): boolean {
 const negatedBlocker =
   /(?:(?<![\p{L}\p{N}])(?:no (?:real |actual |known |remaining |current |active |further |more |other )?blockers?|no (?:real |actual |remaining |other )?blocking(?![\p{L}\p{N}])|not(?: currently)? blocked|no longer blocked|nothing(?: is)? blocked|without blockers?|zero blockers?|unblocked|blockers?\s*:\s*(?:none|0|n\/a)|blocked\s*:\s*no)(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:aucun(?:e)?\s+(?:autre\s+)?(?:blocage|obstacle|point\s+bloquant|élément\s+bloqué)|pas\s+(?:de\s+blocage|bloqué[es]?)|non\s+bloqué[es]?|n['’](?:est|sommes|sont)\s+(?:plus\s+|pas\s+)?bloqué[es]?|plus\s+bloqué[es]?|sans\s+blocage|débloqué[es]?|blocages?\s*:\s*(?:aucun|néant|0|ras))(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:sin\s+bloqueos?|no\s+(?:está|estamos)\s+bloquead[oa]s?|ningún\s+bloqueo)(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:keine?\s+(?:blocker|blockade)|nicht\s+(?:mehr\s+)?blockiert)(?![\p{L}\p{N}]))/iu;
 
-const contrastiveClause =
-  /(?<![\p{L}\p{N}])(?:but|however|except|though|yet|mais|cependant|toutefois|sauf|par contre)(?![\p{L}\p{N}])/iu;
+// Preserve the conditional clause in the quoted task. A plan is never an
+// approval. The coordinator must check the condition before delegating work.
+export const taskVerb =
+  /^(?:add|deploy|test|implement|fix|investigate|run|verify|update|remove|check|review|migrate|archive|back up|restore|publish|ajouter|vérifier|corriger|déployer|examiner|archiver|sauvegarder|restaurer|publier|añadir|corregir|verificar|actualizar|implementar|überprüfen|aktualisieren|beheben|ergänzen)\b/iu;
+
+export const contrastiveClause =
+  /(?<![\p{L}\p{N}])(?:but|however|except|though|(?<!not )yet(?=\s+\p{L})|mais|cependant|toutefois|sauf|par contre|néanmoins|pourtant)(?![\p{L}\p{N}])/iu;
+
+// A requirement belongs to its own clause. In "aucun nouvel accès, aucune
+// suite nécessaire", the adjective describes "suite". Keep the complete
+// sentence for evidence, but do not infer a dependency between the two.
+const accessClauseBoundary =
+  /[,;|]|:(?!\s*(?:missing|pending|required|needed|denied|unavailable|manquant|refusé|nécessaire|requis))|\s+(?:and|et|[\u2013\u2014-])\s+/iu;
+const accessSubject =
+  /(?<![\p{L}\p{N}])(?:access|credentials?|permissions?|sign[ -]?in|tokens?|connexion|accès|autorisations?|authorizations?)(?![\p{L}\p{N}])/iu;
+const negativeDeterminer =
+  /(?:^|[\s'’])(?:(?:no|aucune?|pas de)\s+|pas d['’])(?:(?<change>new|additional|extra|further|other|nouvel(?:les?)?|nouveaux?|autres?)\s+)?(?:(?:[\p{L}\p{N}-]+\s+){0,2}|droits? d['’])$/iu;
+const negatedRequirement =
+  /\b(?:(?:not|no longer|isn['’]t|aren['’]t|pas|plus|non)\s+(?:required|needed|necessary|missing|pending|requis(?:es?)?|nécessaires?|manquante?s?)|ne manque(?:nt)? (?:pas|plus))\b/iu;
+const requirement =
+  /(?<![\p{L}\p{N}])(?:required|needed|necessary|nécessaires?|requis(?:es?)?)(?![\p{L}\p{N}])/iu;
+const accessObstacle =
+  /(?<![\p{L}\p{N}])(?:missing|pending|denied|unavailable|not (?:yet )?(?:available|granted)|manqu(?:e|ent|ante?s?)|refusée?s?|indisponibles?|(?:pas|plus|non) (?:encore )?(?:disponibles?|accordée?s?|autorisée?s?))(?![\p{L}\p{N}])/iu;
+const unavailableAccess =
+  /^(?:(?:(?:is|are) )?available|(?:n['’](?:est|sont) )?disponibles?|to|for|in|on|aux?|à|pour|en|sur)(?![\p{L}\p{N}])/iu;
+
+function accessClauses(text: string) {
+  return text
+    .split(contrastiveClause)
+    .flatMap((part) => part.split(accessClauseBoundary))
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+export function accessDependency(unquoted: string): "blocked" | "clear" | undefined {
+  if (!accessSubject.test(unquoted)) return;
+  let clear = false;
+  for (const clause of accessClauses(unquoted)) {
+    const subject = accessSubject.exec(clause);
+    if (!subject) continue;
+    const before = clause.slice(0, subject.index);
+    const after = clause.slice(subject.index + subject[0].length).trim();
+    const negative = negativeDeterminer.exec(before);
+    if (negative && /^to (?:the |a )?(?:required|necessary) \p{L}/iu.test(after)) return "blocked";
+    if (
+      negatedRequirement.test(after) ||
+      (negative &&
+        (requirement.test(after) ||
+          /\b(?:missing|manquante?s?)\b/iu.test(after) ||
+          (negative.groups?.change && /^[.!]*$/u.test(after))))
+    ) {
+      clear = true;
+      continue;
+    }
+    // Lack of access can itself be the obstacle. "No access to the
+    // registry" is materially different from "No access required".
+    if (
+      requirement.test(after) ||
+      accessObstacle.test(after) ||
+      (negative && unavailableAccess.test(after)) ||
+      /\b(?:waiting (?:for|on)\b|en attente d['’e])/iu.test(before) ||
+      /\b(?:missing access|without credentials|requires sign-in)\b/iu.test(clause)
+    )
+      return "blocked";
+  }
+  return clear ? "clear" : undefined;
+}
 
 export function isNegatedBlocker(sentence: string): boolean {
   const unquoted = stripInlineQuotes(sentence).trim();
-  return !contrastiveClause.test(unquoted) && negatedBlocker.test(unquoted);
+  if (contrastiveClause.test(unquoted)) return false;
+  // This guard also applies to an explicit Blocker cell. Never mask a
+  // positive status or another dependency elsewhere in the row.
+  if (negatedBlocker.test(unquoted)) return true;
+  if (accessDependency(unquoted) !== "clear") return false;
+  const clauses = accessClauses(unquoted);
+  return clauses.length === 1 || clauses.every((part) => /^(?:no|aucune?|pas)\s/iu.test(part));
 }
 
 const completionStatement =

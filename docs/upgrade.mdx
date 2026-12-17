@@ -22,6 +22,12 @@ If automatic updates are unavailable, [download and verify the installer](/docs/
 
 For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
 
+## Upgrading to Alpha 19
+
+Alpha 19 keeps Alpha 18’s database schema. Update the workspace host and connected clients, then reload browser tabs. Restarting several items together and keeping a selection across pages both require the updated host.
+
+Existing answers and stopped work stay in place. If you meant to continue work that was stopped, open **Actions → By you**, choose the saved decision and select **Report items and stop history**. Check what has already happened before [restarting selected items](/docs/actions). Echo returns them for review without repeating a previous operation.
+
 ## Upgrading to Alpha 18
 
 Alpha 18 keeps Alpha 17’s database schema. Update the workspace host and clients, then reload browser tabs. In **Actions → By you**, open a saved decision and choose **Manage report items** or **Report items and stop history**. Under **Show other pending items in this Space**, use **Older reports** to reach work beyond the first 80 reports. If Echo asks you to update the host, the older host can only return the first page.

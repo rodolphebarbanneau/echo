@@ -5,6 +5,7 @@ import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { OrchestratorWakeNotification } from "../fleet/T3Gateway.ts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import type { WorkerInbox } from "./WorkerInbox.ts";
 
 export const ROOT_ROUTE_PREFIX = "Routed from Root:";
 export const MAX_WAKE_PACKET_CHARS = 28_000; // ~7,000 tokens, strictly under the 8,000 token budget
@@ -232,7 +233,7 @@ export function buildWakePacket(input: {
   readonly reason: string;
   readonly events: ReadonlyArray<FleetEvent>;
   readonly compact?: boolean;
-  readonly reports?: readonly unknown[];
+  readonly reports?: readonly ReturnType<WorkerInbox["wakeSummary"]>[];
   readonly routes?: readonly unknown[];
 }): string {
   const space = input.spaceId ? input.store.getSpace(input.spaceId) : null;
@@ -262,6 +263,10 @@ export function buildWakePacket(input: {
     for (const route of input.routes)
       lines.push(wrapUntrustedWorkerOutput("route", JSON.stringify(route)));
   }
+  if (input.reports?.some((report) => report?.restartedCount))
+    lines.push(
+      "The user restarted selected follow-ups for review. Read the current report and check each item's latest user decision. Earlier stop notices can be outdated. Keep other stops in effect. Before any external write, check the destination for an existing result and verify current authorization. If a prior write is unconfirmed, reconcile it first. Never replay a write based on a restart alone.",
+    );
   if (input.reports?.some(Boolean))
     lines.push(
       "For EACH resultId inspect echo_read_worker_result. Handle outstanding items with echo_account_item, including review. Group related reviews or tasks waiting on the same Action or active run with relatedItemIds. Use blocked with the pending Action ID for a pending decision, or waiting with the current revision and executed worker effect ID (or run) for an active independent run in this Space. Each effect ID covers only its original task. Fetch missing evidence with the exact runId.",

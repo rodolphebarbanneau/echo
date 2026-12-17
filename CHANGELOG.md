@@ -4,6 +4,21 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.19] - 2026-12-17
+
+### Decisions and follow-ups
+
+- **Continue without stopping** saves your answer and leaves work eligible. Stopping items takes a separate confirmation showing your answer and the affected work. You can now restart selected items across reports together from the saved decision. Restarting returns them for review without replaying previous operations. [#49](https://github.com/rodolphebarbanneau/echo/issues/49)
+- A checked item stays visible when new reports push it onto another page. Echo rechecks permissions and revisions on refresh and reconnect. [#51](https://github.com/rodolphebarbanneau/echo/issues/51)
+
+### Worker reports and Windows projects
+
+- Echo recognizes when a French or English status says no new access is needed. It still flags missing access and keeps private setup on the worker. [#52](https://github.com/rodolphebarbanneau/echo/issues/52)
+- Delivery dates in Markdown tables no longer hide blockers, tasks or questions. A resolved incident on a completed row stays out of the queue, while ongoing problems remain visible. [#53](https://github.com/rodolphebarbanneau/echo/issues/53) · [#54](https://github.com/rodolphebarbanneau/echo/issues/54)
+- Windows projects keep their GitHub association when Git and the workspace report the same checkout with different path separators. [#50](https://github.com/rodolphebarbanneau/echo/issues/50)
+
+[Manage follow-ups](docs/actions.mdx) · [Upgrade Echo](docs/upgrade.mdx)
+
 ## [0.1.0-alpha.18] - 2026-12-17
 
 ### Worker reports and saved decisions

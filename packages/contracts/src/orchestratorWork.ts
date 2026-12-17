@@ -164,6 +164,8 @@ export const OrchestratorWork = Schema.Struct({
   results: Schema.Array(WorkerResult),
   /** Present for other pending reports. Null marks the last page. */
   nextPendingCursor: Schema.optionalKey(Schema.NullOr(PendingReportCursor)),
+  /** One selected report that moved off this page, rechecked with the same pending filters. */
+  selectedPendingReport: Schema.optionalKey(Schema.NullOr(WorkerResult)),
   /** Present for an open report decision, including one with no linked items. */
   reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
   reportItemCount: Schema.optionalKey(NonNegativeInt),

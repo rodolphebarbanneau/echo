@@ -1054,7 +1054,7 @@ export function createActionHandlers({
                     : null;
           const stopped = resolution.stopItems?.flatMap(({ itemIds }) => itemIds);
           const stopNote = stopped?.length
-            ? ` The user stopped ${stopped.length} report item(s), including [${stopped.slice(0, 5).join(", ")}]. Check the full selection in the decision. Do not retry stopped items.`
+            ? ` The user stopped ${stopped.length} report item(s), including [${stopped.slice(0, 5).join(", ")}]. Check reportRecovery in echo_read_action for subsequent restarts. Do not retry stopped items.`
             : reports?.reportItemCount
               ? " The user saved the answer only. No linked follow-ups were stopped. This is a completed decision, not a request for another review."
               : "";
@@ -1221,7 +1221,7 @@ export function createActionHandlers({
       if (action.resolution?.stopItems?.length)
         throw new EchoRpcError({
           code: "conflict",
-          reason: "This decision stopped report items. Restart individual items from the report.",
+          reason: "Open Report items and stop history to review and restart selected items.",
         });
       if (action.status !== "resolved" && action.status !== "dismissed") {
         throw new EchoRpcError({

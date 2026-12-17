@@ -322,8 +322,13 @@ function ReportDialog({
                               <RelativeTime timestamp={item.disposition.at} />
                             </p>
                           )}
-                          {item.userDecisions?.map((decision) => {
+                          {item.userDecisions?.map((decision, index, history) => {
                             const review = state.actions.get(decision.actionId);
+                            const currentStop =
+                              index === history.length - 1 &&
+                              decision.operation === "stop" &&
+                              item.disposition?.kind === "stopped" &&
+                              item.disposition.reference === decision.actionId;
                             return (
                               <p
                                 key={JSON.stringify([
@@ -344,6 +349,7 @@ function ReportDialog({
                                     }}
                                   >
                                     {decision.label}
+                                    {currentStop && " · View stop history"}
                                   </button>
                                 ) : (
                                   decision.label

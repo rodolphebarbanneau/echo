@@ -16,6 +16,7 @@ import {
   RecoveryPage,
   ReportDecisionContext,
   ReportItemSelection,
+  ReportRestartSelections,
   WorkerQuestionContext,
 } from "./action.ts";
 import {
@@ -303,6 +304,7 @@ export const ECHO_RPC_METHODS = {
   orchestratorWork: "echo.orchestrator.work",
   orchestratorControlWorker: "echo.orchestrator.worker.control",
   orchestratorControlReportItems: "echo.orchestrator.reportItems.control",
+  orchestratorRestartReportItems: "echo.orchestrator.reportItems.restart",
   orchestratorControlAutomation: "echo.orchestrator.automation.control",
   orchestratorSetWorkerRuntimeMode: "echo.orchestrator.worker.setRuntimeMode",
   orchestratorHistory: "echo.orchestrator.history",
@@ -397,6 +399,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.orchestratorWork]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.orchestratorControlWorker]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorControlReportItems]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorRestartReportItems]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorControlAutomation]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
@@ -946,6 +949,17 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Struct({ revision: NonNegativeInt }),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorRestartReportItems, {
+    payload: Schema.Struct({
+      mutationId: ClientMutationId,
+      spaceId: SpaceId,
+      actionId: ActionId,
+      optionId: TrimmedNonEmptyString,
+      selections: ReportRestartSelections,
+    }),
+    success: Schema.Struct({ restarted: NonNegativeInt }),
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode, {
     payload: Schema.Struct({
       mutationId: ClientMutationId,
@@ -966,6 +980,7 @@ export const EchoRpcs = RpcGroup.make(
       actionId: Schema.optionalKey(ActionId),
       includePending: Schema.optionalKey(Schema.Boolean),
       pendingCursor: Schema.optionalKey(PendingReportCursor),
+      selectedPendingId: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: OrchestratorWork,
     error: EchoRpcError,

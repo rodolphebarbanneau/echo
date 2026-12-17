@@ -1,6 +1,8 @@
 import type { EchoHost } from "../host/EchoHost.ts";
 import { itemKey, proseLines, type ReportItem, unsafeCandidate } from "./WorkerReport.ts";
 import {
+  accessDependency,
+  contrastiveClause,
   decisionQuestion,
   explicitDecisionRequest,
   isNegatedBlocker,
@@ -8,6 +10,7 @@ import {
   isPostCompletionOffer,
   isReportedCopy,
   stripInlineQuotes,
+  taskVerb,
 } from "./WorkerQuestions.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import {
@@ -98,11 +101,6 @@ function features(s: string) {
 const prototypes = Object.entries(examples).flatMap(([kind, texts]) =>
   texts.map((text) => ({ kind: kind as CandidateKind, features: features(text) })),
 );
-// Preserve the conditional clause in the quoted task. A plan is never an
-// approval. The coordinator must check the condition before delegating work.
-const taskVerb =
-  /^(?:add|deploy|test|implement|fix|investigate|run|verify|update|remove|check|review|migrate|archive|back up|restore|publish|ajouter|vérifier|corriger|déployer|examiner|archiver|sauvegarder|restaurer|publier|añadir|corregir|verificar|actualizar|implementar|überprüfen|aktualisieren|beheben|ergänzen)\b/iu;
-
 // Distinguish an inability to proceed from a failed test or a past incident.
 // Require both an obstacle and a present-tense dependency, in either order.
 const cannotProceed = [
@@ -113,11 +111,14 @@ const cannotProceed = [
 ];
 const outstandingTask =
   /^(?:still (?:to do|outstanding)|(?:what )?remains? to (?:be )?|(?:the )?next step (?:is|requires)|il (?:nous )?reste à|reste à|queda(?:n)? por|hay que|(?:als nächstes |noch )?(?:müssen wir|muss ich))\s*[^?]+$/iu;
-function classify(quote: string): CandidateKind {
-  if (isOptionalOffer(quote) || isReportedCopy(quote)) return "information";
-  const unquoted = stripInlineQuotes(quote).trim();
+const unresolved =
+  /(?<![\p{L}\p{N}])(?:not (?:yet )?(?:fixed|resolved|cleared)|(?:non|pas) (?:encore )?(?:résolue?s?|corrigée?s?)|no fix yet)(?![\p{L}\p{N}])/iu;
+const outstandingDependency =
+  /(?:^(?:blocked|blocker)\b|\b(?:is|are|remains?|still)\s+blocked\b|\bblocked\s+(?:by|on)\b|(?<![\p{L}\p{N}])bloqué[es]?(?![\p{L}\p{N}])|(?:waiting (?:for|on)|en attente d['’e])\s+[^,.?]*\bcertificats?\b|^(?:waiting for|en attente de validation)\b|\bstill waiting (?:for|on)\b|(?:\byour|^manual) intervention (?:is )?(?:still )?(?:required|needed)|(?:votre|ton) intervention (?:est )?(?:(?:toujours|encore) )?(?:nécessaire|requise)|\bcertificate (?:has |is )?expired\b)/iu;
+
+function classifyClause(unquoted: string): CandidateKind | undefined {
   if (!unquoted) return "information";
-  if (explicitDecisionRequest(quote)) return "decision";
+  if (explicitDecisionRequest(unquoted)) return "decision";
   if (
     outstandingTask.test(unquoted) &&
     !/\b(?:choose|decide|choisir|trancher|décider|choix|entscheidung|elegir|decidir)\b/iu.test(
@@ -131,8 +132,9 @@ function classify(quote: string): CandidateKind {
     )
   )
     return "uncertain";
+  const negated = isNegatedBlocker(unquoted);
   if (
-    !isNegatedBlocker(quote) &&
+    !negated &&
     /(?:falta(?:n)? (?:el |los )?(?:acceso|permisos)|acceso (?:denegado|bloqueado)|(?:zugriff|berechtigung(?:en)?) (?:verweigert|fehlt|fehlen))/iu.test(
       unquoted,
     )
@@ -148,26 +150,45 @@ function classify(quote: string): CandidateKind {
     /\b(?:tests?|build|suite|checks?)\b/iu.test(unquoted)
   )
     return "verification";
+  if (negated || /^(?:ready|done|ok|finished|complete|terminé)[.! ]*$/iu.test(unquoted))
+    return "information";
   if (
-    isNegatedBlocker(quote) ||
-    (/(?:ajout(?:é| de)|corrigé|créé|implémenté|mis à jour)/iu.test(unquoted) &&
+    !unresolved.test(unquoted) &&
+    ((/(?:ajout(?:é| de)|corrigé|créé|implémenté|mis à jour)/iu.test(unquoted) &&
       !/(?:reste|toujours|encore|en attente|est bloqué|bloquée? par|accès (?:refusé|manquant))/iu.test(
         unquoted,
       )) ||
-    /^(?:ready|done|ok|finished|complete|terminé)[.! ]*$/iu.test(unquoted) ||
-    /(?<![\p{L}\p{N}])(?:already|decided|chose|selected|completed|checked|fixed|déjà|décidé|choisi|terminé)(?![\p{L}\p{N}])/iu.test(
-      unquoted,
-    )
+      /(?<![\p{L}\p{N}])(?:already|decided|chose|selected|completed|checked|fixed|resolved|déjà|décidé|choisi|terminé|résolue?s?)(?![\p{L}\p{N}])/iu.test(
+        unquoted,
+      ))
   )
     return "information";
-  if (
-    /(?:\b(?:access|credentials?|permissions?|sign[ -]?in|token|connexion|accès|autorisation)\b.*(?:missing|pending|required|denied|needed|unavailable|manqu|nécessaire|requis)|(?:waiting (?:for|on)|en attente d['’e])\s+[^.?]*\b(?:access|credentials?|permissions?|sign[ -]?in|token|connexion|accès|autorisation|certificat\w*)\b|(?:^(?:blocked|blocker)\b|\b(?:is|are|remains?|still)\s+blocked\b|\bblocked\s+(?:by|on)\b|(?<![\p{L}\p{N}])bloqué[es]?(?![\p{L}\p{N}])|missing access|without credentials|requires sign-in))/iu.test(
-      unquoted,
-    )
-  )
-    return "blocker";
+  const access = accessDependency(unquoted);
+  if (access === "blocked" || outstandingDependency.test(unquoted)) return "blocker";
   if (cannotProceed.some((pattern) => pattern.test(unquoted))) return "blocker";
   if (taskVerb.test(unquoted)) return "task";
+  if (access === "clear") return "information";
+}
+
+function classify(quote: string): CandidateKind {
+  if (isOptionalOffer(quote) || isReportedCopy(quote)) return "information";
+  const unquoted = stripInlineQuotes(quote).trim();
+  // A completion or negation applies to its own clause. Preserve the whole
+  // source span but look for explicit work after a contrast before letting
+  // the earlier status settle the sentence. Do not score isolated fragments.
+  const clauses = unquoted.split(contrastiveClause);
+  for (const clause of clauses.slice(1).reverse()) {
+    const tail = clause.trim().replace(/^,\s*/u, "");
+    if (isOptionalOffer(tail) || isReportedCopy(tail)) continue;
+    const current = classifyClause(tail);
+    if (current === "blocker" || current === "task" || current === "decision") return current;
+    if (accessDependency(tail) === "clear" && /\b(?:was|were|était|étaient)\b/iu.test(clauses[0]!))
+      return "information";
+  }
+  const ongoing = /,\s*((?:still |now )?(?:waiting (?:for|on)|blocked by)\b.+)$/iu.exec(unquoted);
+  if (ongoing && classifyClause(ongoing[1]!) === "blocker") return "blocker";
+  const explicit = classifyClause(unquoted);
+  if (explicit) return explicit;
   const tokens = features(unquoted);
   let best = 0,
     kind: CandidateKind = "uncertain";

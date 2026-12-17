@@ -4,6 +4,7 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  WS_METHODS,
 } from "@t3tools/contracts";
 import {
   ECHO_RPC_METHODS as methods,
@@ -659,5 +660,214 @@ describe("Space inspection", () => {
         relativePath: "README.md",
       }),
     ).toMatchObject({ status: "inaccessible", items: [] });
+  });
+
+  it("resolves Windows repository associations across project and repository tools while preserving access and grant boundaries", async () => {
+    const winEnv = "env_win" as EnvironmentId;
+    const winProject = "p_win" as ProjectId;
+    const forwardRoot = "C:/GitHub/synthetic/demo repo";
+    const backwardRoot = "C:\\GitHub\\synthetic\\demo repo";
+    const winIdentity = {
+      displayName: "echo-synthetic/demo",
+      canonicalKey: "github.com/echo-synthetic/demo",
+      provider: "github",
+      owner: "echo-synthetic",
+      name: "demo",
+      rootPath: forwardRoot,
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: "https://user:secret@github.com/echo-synthetic/demo.git",
+      },
+    };
+
+    let currentRoot = backwardRoot;
+    let cold = false;
+    let hasPrimaryRemote = true;
+    let revokeMidRead = false;
+    let opens = 0;
+    let rpcCalls = 0;
+    let fileReads = 0;
+
+    const { engine } = createMcpHarness(undefined, async () => {
+      opens++;
+      let called = false;
+      return {
+        project: {
+          name: "Windows demo",
+          workspaceRoot: currentRoot,
+          repositoryIdentity: cold ? null : winIdentity,
+        },
+        createdAt: "2026-01-01T00:00:00.000Z",
+        checkFileSupport: async () => {},
+        ensureCurrent: () => {
+          if (revokeMidRead && called) {
+            throw InspectionError.fromStatus("inaccessible", "revoked");
+          }
+        },
+        readThread: async () => null,
+        rpc: async <T>(method: string, payload: unknown) => {
+          called = true;
+          rpcCalls++;
+          expect(method).toBe(WS_METHODS.subscribeVcsStatus);
+          expect(payload).toEqual({
+            cwd: currentRoot,
+            includeRemote: false,
+            omitWorkingTreeFiles: true,
+          });
+          return {
+            _tag: "snapshot",
+            local: {
+              isRepo: true,
+              hasPrimaryRemote,
+              isDefaultRef: true,
+              refName: "main",
+              hasWorkingTreeChanges: false,
+              workingTree: {
+                rootPath: backwardRoot,
+                files: [],
+                insertions: 0,
+                deletions: 0,
+              },
+            },
+            remote: null,
+          } as T;
+        },
+        readFile: async () => {
+          fileReads++;
+          return "safe";
+        },
+      };
+    });
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "Win Space", color: "#333" });
+    const baseEnv = {
+      environmentId: winEnv,
+      name: "remote-win",
+      role: "worker" as const,
+      endpointUrl: "http://127.0.0.1:4101",
+      sessionSecretRef: "worker:win-secret",
+      scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope],
+      status: "connected" as const,
+      t3Version: "0.1.16",
+      capabilities: ["threads", "projects"],
+      versionWarning: null,
+      lastSeenAt: "2026-01-01T00:00:00.000Z",
+    };
+    engine.store.fleet.saveEnvironment("test", baseEnv);
+    engine.store.addSpaceProject("test", space.id, winEnv, winProject);
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const targetArgs = { environmentId: winEnv, projectId: winProject };
+    const call = (tool: string, args: Record<string, unknown>) =>
+      engine.mcpServer.callTool(binding, tool, args) as Promise<InspectionPage>;
+
+    for (const workspaceRoot of [backwardRoot, `${backwardRoot}\\packages\\client`]) {
+      currentRoot = workspaceRoot;
+      cold = false;
+      hasPrimaryRemote = true;
+      revokeMidRead = false;
+      engine.store.fleet.saveEnvironment("test", baseEnv);
+      if (!engine.store.hasSpaceProject(space.id, winEnv, winProject)) {
+        engine.store.addSpaceProject("test", space.id, winEnv, winProject);
+      }
+
+      // 1. Project and repository inspection both surface the GitHub association with raw paths.
+      opens = 0;
+      rpcCalls = 0;
+      const projects = await call("echo_list_projects", targetArgs);
+      const repos = await call("echo_list_repositories", targetArgs);
+      expect(projects.items).toMatchObject([
+        {
+          workspaceRoot,
+          status: "available",
+          repository: {
+            status: "available",
+            source: "project_shell",
+            repository: "echo-synthetic/demo",
+            canonicalKey: "github.com/echo-synthetic/demo",
+            provider: "github",
+          },
+        },
+      ]);
+      expect(repos.status).toBe("available");
+      expect(repos.items).toMatchObject([
+        {
+          workspaceRoot,
+          role: "root",
+          status: "available",
+          repositoryRoot: backwardRoot,
+          association: {
+            status: "available",
+            source: "project_shell",
+            repository: "echo-synthetic/demo",
+            canonicalKey: "github.com/echo-synthetic/demo",
+            provider: "github",
+          },
+        },
+      ]);
+      expect(opens).toBe(2);
+      expect(rpcCalls).toBe(1);
+      expect(JSON.stringify(repos)).not.toContain("https://");
+      expect(JSON.stringify(repos)).not.toContain("secret");
+
+      // 2. Cold identity stays unverifiable when a remote exists, and not_associated without one.
+      cold = true;
+      expect((await call("echo_list_projects", targetArgs)).items).toMatchObject([
+        { repository: { status: "unverifiable" } },
+      ]);
+      expect((await call("echo_list_repositories", targetArgs)).items).toMatchObject([
+        { status: "available", association: { status: "unverifiable" } },
+      ]);
+      hasPrimaryRemote = false;
+      expect((await call("echo_list_repositories", targetArgs)).items).toMatchObject([
+        { status: "available", association: { status: "not_associated" } },
+      ]);
+      cold = false;
+      hasPrimaryRemote = true;
+
+      // 3. Revocation mid-read discards late repository data.
+      revokeMidRead = true;
+      expect(await call("echo_list_repositories", targetArgs)).toMatchObject({
+        status: "inaccessible",
+        items: [],
+      });
+      revokeMidRead = false;
+
+      // 4. Missing scope, offline worker and unlinked project stop before opening or querying RPC.
+      opens = 0;
+      rpcCalls = 0;
+      engine.store.fleet.saveEnvironment("test", { ...baseEnv, scopes: [] });
+      expect(await call("echo_list_repositories", targetArgs)).toMatchObject({
+        status: "inaccessible",
+        items: [],
+      });
+      engine.store.fleet.saveEnvironment("test", { ...baseEnv, status: "retrying" });
+      expect(await call("echo_list_repositories", targetArgs)).toMatchObject({
+        status: "unverifiable",
+        items: [],
+      });
+      engine.store.fleet.saveEnvironment("test", baseEnv);
+      engine.store.removeSpaceProject("test", space.id, winEnv, winProject);
+      expect(await call("echo_list_repositories", targetArgs)).toMatchObject({
+        status: "not_associated",
+        items: [],
+      });
+      expect(opens).toBe(0);
+      expect(rpcCalls).toBe(0);
+    }
+
+    // 5. File-access grant pinning still requires exact workspaceRoot equality on Windows.
+    currentRoot = backwardRoot;
+    engine.store.fleet.saveEnvironment("test", baseEnv);
+    engine.store.addSpaceProject("test", space.id, winEnv, winProject);
+    expect(
+      await call("echo_read_file", { ...targetArgs, relativePath: "README.md" }),
+    ).toMatchObject({ status: "available" });
+    expect(fileReads).toBe(1);
+    currentRoot = forwardRoot;
+    expect(
+      await call("echo_read_file", { ...targetArgs, relativePath: "README.md" }),
+    ).toMatchObject({ status: "inaccessible", items: [] });
+    expect(fileReads).toBe(1);
   });
 });

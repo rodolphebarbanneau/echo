@@ -15,6 +15,7 @@ import { sha256Hex } from "../recordIdentity.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import {
   blockerHeaderColumn,
+  decisionHeaderColumn,
   decisionQuestion,
   explicitDecisionRequest,
   isCompletionStatement,
@@ -27,9 +28,12 @@ import {
   isOwnerReturnQuestion,
   isPostCompletionOffer,
   isReportedCopy,
+  isScheduleHeader,
   isSimulatedOrRubricContext,
   matchOwnerReturnPrefix,
   statusHeaderCell,
+  taskHeaderColumn,
+  taskVerb,
 } from "./WorkerQuestions.ts";
 
 export const WORKER_REPORT_INSTRUCTION = [
@@ -149,8 +153,6 @@ const emptyTableCell = /^(?:none|n\/a|na|-|—|–|0|no|non|aucune?s?|néant|ras
 const completedStatus =
   /^(?:ok|ready|clear|pass(?:ed)?|green|done|completed?|resolved|pr[êe]te?s?|résolue?s?|terminée?s?)$/iu;
 
-const taskHeaderColumn =
-  /^(?:actions?|tasks?|next steps?|to[- ]?do|tâches?|à faire|prochaines? étapes?)$/iu;
 const subjectHeaderColumn =
   /^(?:case|test cases?|cas(?: de test)?|subject|sujet|component|composant|area|module|service|name|nom|title|titre|feature|fonctionnalité)$/iu;
 
@@ -158,8 +160,16 @@ const subjectHeaderColumn =
 // still asks for work. Match a single observation, never the entire note.
 const finishedObservation =
   /^(?:tests?|checks?|reviews?|build|run|deploy(?:ment)?|mise à jour|revue) (?:has |have |is |are )?(?:passed|succeeded|completed|finished|done|terminée?s?|réussie?s?)[.!]?$/iu;
+// splitSentences retains punctuation, including the French space before a
+// semicolon. The resolution may be part of the same fragment or the next one.
 const historicalBlocker =
-  /^(?:blocked|bloquée?s?) (?:yesterday|previously|earlier|hier|auparavant)(?:,? (?:now |depuis )?(?:fixed|resolved|cleared|résolue?s?|corrigée?s?)(?: today| aujourd['’]hui)?)?[.!]?$/iu;
+  /^(?:blocked|bloquée?s?)\s+(?:yesterday|previously|earlier|hier|auparavant)(?![\p{L}\p{N}])(?:\s+(?:by|par)\s+[^,.;:\u2013\u2014!?]{1,80})?[\s,.;:!\u2013\u2014-]*/iu;
+const resolution =
+  /^(?:(?:now|depuis|désormais)\s+)?(?:fixed|resolved|cleared|résolue?s?|corrigée?s?)(?:\s+(?:today|this (?:morning|afternoon|evening)|aujourd['’]hui|ce (?:matin|soir)|(?:by|par) [^,.;!?]{1,80}))?\s*[.!;]?$/iu;
+const currentDependency =
+  /^(?:(?:still|now|currently)\s+(?:blocked|waiting (?:for|on))|(?:toujours|encore|maintenant)\s+(?:bloquée?s?|en attente))(?![\p{L}\p{N}])/iu;
+const stillUnresolved =
+  /^(?:(?:still )?(?:open|unresolved|no fix|not (?:yet )?(?:fixed|resolved|cleared))|missing|waiting (?:for|on)|en attente|(?:toujours )?(?:non |pas (?:encore )?)(?:résolue?s?|corrigée?s?))(?![\p{L}\p{N}])/iu;
 
 // Strip status decoration only for matching. All evidence uses the original span.
 function badgeText(text: string): string {
@@ -289,22 +299,46 @@ export function proseLines(
     isTodo: boolean,
     checkNextLineAnswer: boolean,
     completedRow = false,
+    output = lines,
   ) => {
     let answered = false;
+    let historyStart: number | undefined;
     for (const part of splitSentences(segment)) {
       const rawSentence = part.raw;
       const sentence = rawSentence.replace(/\*\*/gu, "");
+      const previousHistory = historyStart;
+      historyStart = undefined;
       if (answered) {
         answered = false;
         continue;
       }
       if (!sentence || /^["“«`]/u.test(sentence) || closedRequest.test(sentence)) continue;
-      if (
-        completedRow &&
-        purpose === "decisions" &&
-        (finishedObservation.test(sentence) || historicalBlocker.test(sentence))
-      )
-        continue;
+      if (completedRow && purpose === "decisions") {
+        if (finishedObservation.test(sentence)) continue;
+        const history = historicalBlocker.exec(sentence);
+        const tail = history ? sentence.slice(history[0].length) : sentence;
+        if (history && !tail) {
+          historyStart = part.start;
+          continue;
+        }
+        if ((history || previousHistory !== undefined) && resolution.test(tail)) continue;
+        // Quote a recurrence on its own. "Not fixed yet" needs the preceding
+        // incident for context. Keep both fragments in a single source span.
+        const start = currentDependency.test(tail)
+          ? part.start
+          : stillUnresolved.test(tail)
+            ? history
+              ? part.start
+              : previousHistory
+            : undefined;
+        if (
+          start !== undefined &&
+          !decisionQuestion(sentence) &&
+          !explicitDecisionRequest(sentence) &&
+          emitTableBlocker(segment.slice(start, part.end), base + start, output)
+        )
+          continue;
+      }
       if (
         checkNextLineAnswer &&
         sentence.endsWith("?") &&
@@ -334,7 +368,7 @@ export function proseLines(
       }
       const postCompletion = sawCompletion;
       if (isCompletionStatement(sentence)) sawCompletion = true;
-      lines.push({
+      output.push({
         line: sentence,
         raw: rawSentence,
         offset: base + part.start,
@@ -344,14 +378,14 @@ export function proseLines(
     }
   };
 
-  const emitTableBlocker = (rawSpan: string, offset: number) => {
+  const emitTableBlocker = (rawSpan: string, offset: number, output = lines) => {
     const cleanText = rawSpan.replace(/\*\*/gu, "").trim();
     if (!cleanText || closedRequest.test(cleanText) || isNegatedBlocker(cleanText)) return false;
     if (unsafeCandidate.test(cleanText)) {
       skippedRequest?.();
       return false;
     }
-    lines.push({
+    output.push({
       line: cleanText,
       raw: rawSpan,
       offset,
@@ -547,8 +581,12 @@ export function proseLines(
         blocker: blockerHeaderColumn.test(text),
         subject: subjectHeaderColumn.test(text),
         task: taskHeaderColumn.test(text),
+        decision: decisionHeaderColumn.test(text),
+        schedule: isScheduleHeader(text),
       }));
-      const hasStatus = columns.some((column) => column.status);
+      const structured = columns.some(
+        (column) => column.status || column.blocker || column.task || column.decision,
+      );
       let rowIndex = i + 2;
       while (rowIndex < entries.length) {
         const rowEntry = entries[rowIndex]!;
@@ -562,53 +600,75 @@ export function proseLines(
           break;
         if (!nonOperational) {
           const parsedRow = parseTableRow(rowEntry.raw, rowEntry.index);
-          const cells = parsedRow.cells.map((cell, index) => {
+          const completedRow = parsedRow.cells.some(
+            (cell, index) => columns[index]?.status && completedStatus.test(badgeText(cell.text)),
+          );
+          // Classify individual sentences before quoting the row. A blocker
+          // can share its cell with a task, a question or a resolved incident.
+          const fragments = parsedRow.cells.flatMap((cell, index) => {
             const column = columns[index];
             const statusField = column?.status || column?.blocker;
             const value = statusField ? badgeText(cell.text) : cell.text;
-            const completed = completedStatus.test(value);
-            const clear = !value || completed || emptyTableCell.test(value);
-            const badge = (!hasStatus || statusField) && bareBlockerBadge.test(value);
-            const blocker = badge || (column?.blocker && !clear && !isNegatedBlocker(value));
-            const decision = !!decisionQuestion(cell.text) || explicitDecisionRequest(cell.text);
-            return { ...cell, column, completed, clear, badge, blocker, decision };
-          });
-          // A note may contain a link, a closed request or an unrelated negation.
-          // Fall back to the safe cells rather than losing a positive status.
-          const quotedRow =
-            cells.some((cell) => cell.blocker) &&
-            !cells.some((cell) => cell.decision) &&
-            emitTableBlocker(parsedRow.innerRaw, parsedRow.innerOffset);
-          if (!quotedRow) {
-            const completedRow = cells.some((cell) => cell.column?.status && cell.completed);
-            for (let c = 0; c < cells.length; c++) {
-              const cell = cells[c]!;
-              if (cell.clear) continue;
-              const nextCell = cells[c + 1];
-              if (nextCell?.badge && !cell.decision) {
-                const spanRaw = rowEntry.raw.slice(
-                  cell.offset - rowEntry.index,
-                  nextCell.offset - rowEntry.index + nextCell.raw.length,
-                );
-                if (emitTableBlocker(spanRaw, cell.offset)) {
-                  c++;
-                  continue;
-                }
-              }
-              if (cell.blocker && !cell.decision) {
-                emitTableBlocker(cell.raw, cell.offset);
-                continue;
-              }
-              // A subject names the row. Its status and action cells carry the work.
-              if (hasStatus && cell.column?.subject && !cell.decision) continue;
+            if (!value || completedStatus.test(value) || emptyTableCell.test(value)) return [];
+            const badge = (!structured || statusField) && bareBlockerBadge.test(value);
+            const sentences: ProseLine[] = [];
+            if (badge) {
+              sentences.push({ line: value, raw: cell.raw, offset: cell.offset, todo: false });
+            } else {
               emitSentences(
                 cell.raw,
                 cell.offset,
                 cell.offset + cell.raw.length,
-                todo && !!cell.column?.task,
+                todo && !!column?.task,
                 false,
-                completedRow && !cell.column?.task,
+                completedRow,
+                sentences,
               );
+            }
+            return sentences.map((entry) => {
+              const { line } = entry;
+              const metadata = structured && (column?.subject || column?.schedule);
+              const decision = !!decisionQuestion(line) || explicitDecisionRequest(line);
+              const task =
+                !metadata &&
+                (entry.todo ||
+                  ((column?.task || sentences.length > 1) &&
+                    taskVerb.test(line) &&
+                    !finishedObservation.test(line)));
+              const work = task || decision;
+              const blocker =
+                !work &&
+                !entry.tableBlocker &&
+                (badge || (column?.blocker && !isNegatedBlocker(line)));
+              return { entry, metadata, work, blocker, badge };
+            });
+          });
+          const anchor = fragments.findIndex((part) => part.blocker);
+          if (anchor < 0) {
+            for (const { entry, metadata, work } of fragments)
+              if (!metadata || work) lines.push(entry);
+          } else if (
+            fragments.some((part) => part.work) ||
+            !emitTableBlocker(parsedRow.innerRaw, parsedRow.innerOffset)
+          ) {
+            // A status and its explanation describe one blocker. Preserve a
+            // contiguous source quote up to the nearest separate obligation,
+            // falling back to the badge itself if nearby text is unsafe.
+            const { entry: marker, badge } = fragments[anchor]!;
+            let start = marker.offset;
+            let end = marker.offset + marker.raw.length;
+            for (let j = anchor - 1; badge && j >= 0 && !fragments[j]!.work; j--)
+              start = fragments[j]!.entry.offset;
+            for (let j = anchor + 1; j < fragments.length && !fragments[j]!.work; j++) {
+              const { entry, metadata } = fragments[j]!;
+              if (!metadata) end = entry.offset + entry.raw.length;
+            }
+            for (const { entry, work } of fragments) {
+              if (work) lines.push(entry);
+              if (entry === marker && !emitTableBlocker(text.slice(start, end), start)) {
+                if (!emitTableBlocker(text.slice(start, marker.offset + marker.raw.length), start))
+                  emitTableBlocker(marker.raw, marker.offset);
+              }
             }
           }
         }

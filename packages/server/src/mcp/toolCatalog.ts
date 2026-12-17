@@ -966,7 +966,7 @@ export const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   echo_read_thread:
     "Read a bounded digest of a worker thread's latest messages, pending requests, and PRs.",
   echo_read_action:
-    "Read full metadata, options, and paginated evidence (diffs, excerpts, command outputs, CI checks) for a single Action in scope.",
+    "Read metadata, options and paginated evidence for an Action in scope. resolution.stopItems is history. Check reportRecovery for current stops, later restarts and the user's recovery path.",
   echo_create_action:
     "Create a self-contained Action in the user's language with specific subject, latest relevant fact or prior choice, why a decision is needed now, blocked step, next actor, option consequences, explicit uncertainty when facts are missing, and scoped server-resolved evidence refs. Ask only when standing instructions do not settle the choice.",
   echo_update_action:

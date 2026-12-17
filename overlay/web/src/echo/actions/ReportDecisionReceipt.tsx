@@ -1,4 +1,5 @@
 import { isReportDecision, type Action } from "@echo/contracts";
+import type { ReactNode } from "react";
 import { useDecisionReports, type ReportClient } from "./useDecisionReports";
 import { Button, RelativeTime } from "../t3";
 import {
@@ -27,10 +28,10 @@ export function OrdinaryReviewImpact({
         <strong className="font-medium text-foreground">Follow-ups</strong> ·{" "}
         {panel
           ? action.options.length > 0
-            ? "Choose an option to review linked follow-ups. Only the items you select will stop."
+            ? "Choose an option to review linked work. Only items you explicitly confirm can be stopped."
             : "Open this Action to reply. Linked follow-ups stay eligible."
           : action.options.length > 0
-            ? "Choosing an option checks linked follow-ups so you can decide whether to stop reminders and retries. A written reply leaves follow-ups eligible."
+            ? "You can keep linked work eligible or stop selected items until you restart them. A written reply leaves work eligible."
             : "A written reply leaves follow-ups eligible. Running workers and Goal checks stay unchanged."}
       </p>
     </section>
@@ -111,10 +112,12 @@ export function HostReportDecisionReceipt({
   client,
   action,
   version = 0,
+  controls,
 }: {
   readonly client: ReportClient;
   readonly action: Action;
   readonly version?: number;
+  readonly controls?: ReactNode;
 }) {
   const { state } = client;
   const needsLookup =
@@ -152,6 +155,7 @@ export function HostReportDecisionReceipt({
           {receipt.followUpsSummary}
         </p>
       </div>
+      {controls}
       {receipt.stoppedItems.length > 0 && (
         <ul aria-label="Stopped follow-ups" className="space-y-1.5 border-t border-border/60 pt-2">
           {receipt.stoppedItems.map((item) => (

@@ -4,6 +4,7 @@ import {
   ECHO_RPC_METHODS,
   EchoRpcError,
   ReportItemSelection,
+  ReportRestartSelections,
   isReportDecision,
   OrchestratorProfile,
   PendingReportCursor,
@@ -42,6 +43,7 @@ const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeRootModel = Schema.decodeUnknownSync(RootModelOverride);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 const isReportItemSelection = Schema.is(ReportItemSelection);
+const isReportRestartSelections = Schema.is(ReportRestartSelections);
 const isPendingCursor = Schema.is(PendingReportCursor);
 
 interface OrchestratorServices {
@@ -72,6 +74,21 @@ export function createOrchestratorHandlers({
   applyOrchestratorProfile,
 }: OrchestratorServices) {
   const permissions = workerPermissions(store, mirror, gateway);
+
+  function requireSavedDecision(payload: Record<string, unknown>) {
+    const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
+    const actionId = requireRpcString(payload, "actionId") as ActionId;
+    const optionId = requireRpcString(payload, "optionId");
+    requireActiveSpace(store, spaceId);
+    const action = store.actions.getAction(actionId);
+    const resolution = action?.resolution;
+    if (action?.spaceId !== spaceId || resolution?.optionId !== optionId)
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "The decision changed. Refresh and choose a current decision.",
+      });
+    return { action, resolution };
+  }
 
   function remoteWorkerControls(
     user: EchoAuthenticatedUser,
@@ -206,9 +223,6 @@ export function createOrchestratorHandlers({
     },
 
     [ECHO_RPC_METHODS.orchestratorControlReportItems]({ actor, commit, payload }) {
-      const spaceId = requireRpcString(payload, "spaceId") as SpaceId;
-      const actionId = requireRpcString(payload, "actionId") as ActionId;
-      const optionId = requireRpcString(payload, "optionId");
       const operation = requireRpcString(payload, "operation");
       const selection = {
         resultId: payload.resultId,
@@ -217,20 +231,20 @@ export function createOrchestratorHandlers({
       };
       if (!isReportItemSelection(selection) || (operation !== "stop" && operation !== "restart"))
         throw new EchoRpcError({ code: "invalid_input", reason: "Select current report items." });
-      requireActiveSpace(store, spaceId);
+      // Older clients confirm just one restart. Require the dedicated batch
+      // request for a larger selection rather than broadening that contract.
+      if (operation === "restart" && selection.itemIds.length !== 1)
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "Select one item or confirm a group restart.",
+        });
       const inbox = wakeDispatcher.inbox;
       const result = commit(() => {
-        const action = store.actions.getAction(actionId);
-        const resolution = action?.resolution;
-        if (action?.spaceId !== spaceId || resolution?.optionId !== optionId)
-          throw new EchoRpcError({
-            code: "conflict",
-            reason: "The decision changed. Refresh and choose a current decision.",
-          });
+        const { action, resolution } = requireSavedDecision(payload);
         const receipt = inbox.applyReportDecision(actor, action, selection, operation);
         if (operation === "stop") {
           // Keep the original reply and timestamp. Record the links added
-          // later so the decision remains visible after a single-item restart.
+          // later so the decision remains visible after a restart.
           const stopItems = [...(resolution.stopItems ?? []), selection];
           store.actions.updateAction(actor, {
             ...action,
@@ -240,6 +254,33 @@ export function createOrchestratorHandlers({
         return receipt;
       });
       if (operation === "restart") inbox.recover();
+      return result;
+    },
+
+    [ECHO_RPC_METHODS.orchestratorRestartReportItems]({ actor, commit, payload }) {
+      const { selections } = payload;
+      if (
+        !isReportRestartSelections(selections) ||
+        new Set(selections.map((report) => report.resultId)).size !== selections.length
+      )
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Group selected items once per current report.",
+        });
+      const inbox = wakeDispatcher.inbox;
+      const result = commit(() => {
+        const { action } = requireSavedDecision(payload);
+        let restarted = 0;
+        // All item, ownership, revision and last-decision checks run in the
+        // same transaction as the audit entries and the retry receipt.
+        for (const selection of selections) {
+          inbox.applyReportDecision(actor, action, selection, "restart");
+          restarted += selection.itemIds.length;
+        }
+        return { restarted };
+      });
+      // Only resume coordination. No worker operation is replayed here.
+      inbox.recover();
       return result;
     },
 
@@ -253,6 +294,10 @@ export function createOrchestratorHandlers({
           ? undefined
           : store.actions.getAction(requireRpcString(payload, "actionId") as ActionId);
       const { pendingCursor } = payload;
+      const selectedPendingId =
+        payload.selectedPendingId === undefined
+          ? undefined
+          : requireRpcString(payload, "selectedPendingId");
       const resultId =
         payload.resultId === undefined ? undefined : requireRpcString(payload, "resultId");
       if (
@@ -260,6 +305,7 @@ export function createOrchestratorHandlers({
         (action &&
           (action.spaceId !== spaceId || !isReportDecision(action) || resultId !== undefined)) ||
         (payload.includePending !== undefined && typeof payload.includePending !== "boolean") ||
+        (selectedPendingId !== undefined && payload.includePending !== true) ||
         (payload.includePending === true &&
           (action?.status !== "resolved" ||
             (action.threadId &&
@@ -275,12 +321,13 @@ export function createOrchestratorHandlers({
           code: "invalid_input",
           reason: "Choose a report decision in this Space.",
         });
-      const { results, nextPendingCursor } = inbox.activityPage(
+      const { results, nextPendingCursor, selectedPendingReport } = inbox.activityPage(
         spaceId,
         resultId,
         action,
         payload.includePending === true,
         pendingCursor,
+        selectedPendingId,
       );
       const canChangeMode = permissions.forWork(user, spaceId);
       const workers = store.activeWorkers(spaceId).flatMap((t) => {
@@ -330,6 +377,7 @@ export function createOrchestratorHandlers({
         workers,
         results,
         ...(payload.includePending === true ? { nextPendingCursor } : {}),
+        ...(selectedPendingId !== undefined ? { selectedPendingReport } : {}),
         ...(action?.status === "open" || action?.status === "snoozed"
           ? inbox.reportDecisionSnapshot(action, results)
           : {}),

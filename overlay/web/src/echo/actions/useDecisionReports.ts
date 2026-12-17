@@ -6,7 +6,7 @@ import {
   type PendingReportCursor,
   type WorkerResult,
 } from "@echo/contracts";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import type { EchoContextValue } from "../EchoProvider";
 import { useReportAccess } from "./recoverySubjects";
 
@@ -22,10 +22,12 @@ export function useDecisionReports(
   {
     includePending = false,
     pendingCursor,
+    selectedPendingId,
     revision = 0,
   }: {
     readonly includePending?: boolean;
     readonly pendingCursor?: PendingReportCursor | undefined;
+    readonly selectedPendingId?: string | undefined;
     readonly revision?: number;
   } = {},
 ) {
@@ -37,10 +39,14 @@ export function useDecisionReports(
     key: string;
     access: typeof access;
     results: readonly WorkerResult[] | null;
+    selected?: WorkerResult | undefined;
     next?: PendingReportCursor | null | undefined;
   }>();
   const actionId = action?.id;
   const spaceId = action?.spaceId;
+  // Checking an item must not trigger a new lookup. Revalidate it with the
+  // next page refresh or reconnect, even when it has moved past the cursor.
+  const readSelection = useEffectEvent(() => (includePending ? selectedPendingId : undefined));
   const key = JSON.stringify([
     activeHostEnvironmentId,
     spaceId,
@@ -58,14 +64,23 @@ export function useDecisionReports(
   useEffect(() => {
     if (!spaceId || !actionId || !connected) return;
     let disposed = false;
+    const selectedId = readSelection();
     void rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, {
       spaceId,
       actionId,
       ...(includePending ? { includePending: true } : {}),
       ...(pendingCursor ? { pendingCursor } : {}),
+      ...(selectedId ? { selectedPendingId: selectedId } : {}),
     }).then(
-      ({ results, nextPendingCursor }) => {
-        if (!disposed) setData({ key, access, results, next: nextPendingCursor });
+      ({ results, nextPendingCursor, selectedPendingReport }) => {
+        if (disposed) return;
+        const selected =
+          selectedPendingReport &&
+          selectedPendingReport.id === selectedId &&
+          !results.some((report) => report.id === selectedId)
+            ? selectedPendingReport
+            : undefined;
+        setData({ key, access, results, next: nextPendingCursor, selected });
       },
       () => {
         if (!disposed) setData({ key, access, results: null });
@@ -80,6 +95,10 @@ export function useDecisionReports(
   return {
     connected,
     results: results ?? [],
+    selected:
+      results && includePending && data?.selected?.id === selectedPendingId
+        ? data?.selected
+        : undefined,
     next: results && data?.next,
     olderHost:
       includePending && data?.next === undefined && results?.length === PENDING_REPORT_PAGE_SIZE,

@@ -210,7 +210,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       "Queue this decision for the coordinator. No automated operation is attached.",
     );
     expect(none.followUps).toBe(
-      "No follow-ups stopped. Leave “Prepare public preview” and “Check internal links” eligible for reminders and retries.",
+      "No follow-ups stopped. Leave “Prepare public preview” and “Check internal links” eligible.",
     );
 
     const one = buildPendingDecisionPreview({
@@ -223,7 +223,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       outdated: false,
     });
     expect(one.followUps).toBe(
-      "Stop reminders and retries for “Prepare public preview”. Leave “Check internal links” eligible.",
+      "If you confirm the stop, “Prepare public preview” cannot run until restarted. Leave “Check internal links” eligible.",
     );
 
     const both = buildPendingDecisionPreview({
@@ -236,7 +236,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       outdated: false,
     });
     expect(both.followUps).toBe(
-      "Stop reminders and retries for “Prepare public preview” and “Check internal links”.",
+      "If you confirm the stop, “Prepare public preview” and “Check internal links” cannot run until restarted.",
     );
 
     const failed = buildPendingDecisionPreview({
@@ -280,10 +280,10 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
         outdated: false,
       }).followUps;
     expect(preview(0)).toBe(
-      "Stop reminders and retries for “Check internal links (Amber guide)”. Leave “Check internal links (Indigo guide)” eligible.",
+      "If you confirm the stop, “Check internal links (Amber guide)” cannot run until restarted. Leave “Check internal links (Indigo guide)” eligible.",
     );
     expect(preview(1)).toBe(
-      "Stop reminders and retries for “Check internal links (Indigo guide)”. Leave “Check internal links (Amber guide)” eligible.",
+      "If you confirm the stop, “Check internal links (Indigo guide)” cannot run until restarted. Leave “Check internal links (Amber guide)” eligible.",
     );
   });
 
@@ -378,8 +378,8 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
 
     expect(reportDecisionListReceipt(written)).toBe("Written reply saved · No follow-ups stopped");
     expect(reportDecisionListReceipt(answerOnly)).toBe("Answer saved · No follow-ups stopped");
-    expect(reportDecisionListReceipt(oneStop)).toBe("Answer saved · 1 follow-up stopped");
-    expect(reportDecisionListReceipt(twoStops)).toBe("Answer saved · 2 follow-ups stopped");
+    expect(reportDecisionListReceipt(oneStop)).toBe("Answer saved · 1 stop recorded");
+    expect(reportDecisionListReceipt(twoStops)).toBe("Answer saved · 2 stops recorded");
     expect(reportDecisionListReceipt(makeReview())).toBeNull();
     expect(reportStopNotice(written)?.title).toBe(reportDecisionListReceipt(written));
     expect(reportStopNotice(answerOnly)?.title).toBe(reportDecisionListReceipt(answerOnly));
@@ -387,7 +387,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
     expect(
       buildSavedDecisionReceipt({ action: removed, reports: [], lookup: "not_needed" }),
     ).toMatchObject({
-      summaryHeadline: "Answer saved · 2 follow-ups stopped",
+      summaryHeadline: "Answer saved · 2 stops recorded",
       unavailableStoppedCount: 2,
       lookupState: "ready",
       stoppedItems: [],
@@ -619,7 +619,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       reports: decisionReports(state, action, [restartedReport]),
       lookup: "ready",
     })!;
-    expect(receipt.summaryHeadline).toBe("Answer saved · 1 follow-up stopped");
+    expect(receipt.summaryHeadline).toBe("Answer saved · 1 stop recorded");
     expect(receipt.followUpsSummary).toBe(
       "1 follow-up stopped with this answer (1 restarted later).",
     );
@@ -713,7 +713,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       reports: [],
       lookup: "error",
     })!;
-    expect(errorOne.summaryHeadline).toBe("Answer saved · 1 follow-up stopped");
+    expect(errorOne.summaryHeadline).toBe("Answer saved · 1 stop recorded");
     expect(errorOne.followUpsSummary).toContain("recorded as stopped");
     expect(errorOne.statusNotice).toContain("Couldn't load");
   });
@@ -779,7 +779,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       reports: visible,
       lookup: "ready",
     })!;
-    expect(movedReceipt.summaryHeadline).toBe("Answer saved · 1 follow-up stopped");
+    expect(movedReceipt.summaryHeadline).toBe("Answer saved · 1 stop recorded");
     expect(movedReceipt.stoppedItems).toEqual([]);
     expect(movedReceipt.unavailableStoppedCount).toBe(1);
     expect(movedReceipt.statusNotice).toContain("no longer accessible");

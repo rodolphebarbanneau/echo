@@ -1,4 +1,6 @@
 import { useOrderedActions } from "../sidebar/useSidebarOutline";
+import type { MouseEvent } from "react";
+import { toastManager } from "../t3";
 import type { Action, ActionId, SpaceId } from "@echo/contracts";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
@@ -119,6 +121,31 @@ export function useOpenAction() {
           ? { ...target, panel: { actionId: id, filter: panel.actionsFilter } }
           : target,
     });
+  };
+}
+
+// ChatMarkdown treats a relative link as a new browser window. Resolve
+// canonical Action links inside Echo, including hash-based desktop routes.
+export function useConversationActionLink(spaceId: SpaceId | null) {
+  const { state } = useEcho();
+  const openAction = useOpenAction();
+  return (event: MouseEvent<HTMLElement>) => {
+    if (event.defaultPrevented || !(event.target instanceof Element)) return;
+    const link = event.target.closest("a[href]");
+    if (!link || !event.currentTarget.contains(link)) return;
+    const match = /^\/echo\/(?:orbit\/)?actions\/([\w-]+)$/u.exec(link.getAttribute("href") ?? "");
+    if (!match) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const action = state.actions.get(match[1] as ActionId);
+    if (!action || action.spaceId !== spaceId) {
+      toastManager.add({
+        type: "error",
+        title: "This decision is unavailable in this conversation.",
+      });
+      return;
+    }
+    openAction(action.id, { spaceId });
   };
 }
 

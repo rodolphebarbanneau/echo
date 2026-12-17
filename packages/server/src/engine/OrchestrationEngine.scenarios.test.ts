@@ -2206,6 +2206,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     kind: "review" | "input",
     siblings: string[] = [],
     link = true,
+    originalLabel = "Keep the original",
   ) {
     const { h, space, shell, inbox, id, report } = await scenarioWorker(
       reportText(["Update the index", ...siblings]),
@@ -2224,7 +2225,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       options: [
         {
           id: "original",
-          label: "Keep the original",
+          label: originalLabel,
           hint: "Continue using the existing index format.",
         },
         {
@@ -2425,20 +2426,35 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       await mirror.pollEnvironment(shell.environmentId);
     }
     const work = ECHO_RPC_METHODS.orchestratorWork;
-    const pending = (pendingCursor?: unknown) =>
+    const pending = (pendingCursor?: unknown, selectedPendingId?: string) =>
       h.engine.handleRpc(ADMIN_USER, work, {
         spaceId,
         actionId,
         includePending: true,
         pendingCursor,
+        selectedPendingId,
       }) as Promise<OrchestratorWork>;
-    await add(79);
-    const eighty = await pending();
-    expect(eighty.results).toHaveLength(80);
-    expect(eighty.results.at(-1)?.id).toBe(id);
+    await add(78);
+    const original = (await pending()).results;
+    expect(original).toHaveLength(79);
+    const picked = selection();
+    expect(original.at(-1)).toMatchObject({ id, revision: picked.revision });
     await add(1);
-    const first = await pending();
+    const eighty = await pending(undefined, id);
+    expect(eighty.results).toHaveLength(80);
+    expect(eighty.results.at(-1)).toEqual(original.at(-1));
+    expect(eighty.selectedPendingReport).toBeNull();
+    await add(1);
+    const first = await pending(undefined, id);
     expect(first.results).toHaveLength(80);
+    expect(first.results.some((row) => row.id === id)).toBe(false);
+    expect(first.selectedPendingReport).toEqual(original.at(-1));
+    expect(first.selectedPendingReport?.sourceExcerpt).toBeUndefined();
+    expect((await pending(undefined, "unrelated")).selectedPendingReport).toBeNull();
+    await expect(pending(undefined, " ")).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, work, { spaceId, actionId, selectedPendingId: id }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
     expect(first.nextPendingCursor).toBeTruthy();
     expect(eighty.nextPendingCursor).toBeNull();
     expect((await pending()).nextPendingCursor).toEqual(first.nextPendingCursor);
@@ -2493,7 +2509,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       expectedRevision: boundary.assignmentRevision!,
     });
     expect((await pending(current.nextPendingCursor)).results).toEqual(remaining.results);
-    const picked = selection();
+    expect(
+      (await pending(current.nextPendingCursor, boundary.id)).selectedPendingReport,
+    ).toBeNull();
     const stop = (revision: number) =>
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
         spaceId,
@@ -2504,8 +2522,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         revision,
       });
     await expect(stop(picked.revision + 1)).rejects.toMatchObject({ code: "conflict" });
-    await stop(tail.results[0]!.revision!);
-    const after = await pending();
+    await stop(picked.revision);
+    const after = await pending(undefined, id);
+    expect(after.selectedPendingReport).toBeNull();
     expect(after.nextPendingCursor).toBeNull();
     expect(after.results).toHaveLength(80);
     expect(after.results.map((r) => r.id)).toEqual(
@@ -2528,6 +2547,299 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await expect(pending(current.nextPendingCursor)).rejects.toMatchObject({
       code: "invalid_input",
     });
+  });
+
+  it("explains a stopped dispatch and hides the recovery link after a move", async () => {
+    const { h, spaceId, actionId, itemId, id, shell, binding, selection, report, load } =
+      await pendingReportChoice("review", [], true, "Reprendre les publications");
+    const { mcpServer, store, wakeDispatcher } = h.engine;
+    const optionId = "original";
+    const stopItems = [selection()];
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId, stopItems },
+      reportVersion: (await load()).reportVersion,
+    });
+    const dispatch = (idempotencyKey: string) =>
+      mcpServer.callTool(binding, "echo_send_message", {
+        environmentId: shell.environmentId,
+        threadId: shell.threadId,
+        idempotencyKey,
+        message: "Resume the publications.",
+        resultId: id,
+        itemId,
+      });
+    const path = `/echo/actions/${actionId}`;
+    await expect(dispatch("stopped")).rejects.toThrow(path);
+    expect(() => wakeDispatcher.inbox.operationSource(spaceId, id, itemId)).toThrow(
+      "Only the user can restart",
+    );
+    expect(() =>
+      wakeDispatcher.inbox.account(spaceId, id, itemId, "restart", "The user asked to resume."),
+    ).toThrow(/Only a user/);
+    const read = () => mcpServer.callTool(binding, "echo_read_action", { actionId });
+    await expect(read()).resolves.toMatchObject({
+      action: {
+        resolution: { optionId, stopItems },
+        reportRecovery: { stoppedCount: 1, restartedCount: 0, unavailableCount: 0, path },
+      },
+    });
+    await expect(
+      mcpServer.callTool(binding, "echo_get_context", { sections: ["recentlyHandledActions"] }),
+    ).resolves.toMatchObject({
+      recentlyHandledActions: expect.arrayContaining([
+        expect.objectContaining({ id: actionId, hasReportStopHistory: true }),
+      ]),
+    });
+    expect(report().items[0]?.userDecisions).toMatchObject([
+      { operation: "stop", label: "Reprendre les publications" },
+    ]);
+    const selected = selection();
+    const other = store.createSpace({ actor: "test", name: "Other", color: "#222222" });
+    store.assignThread("test", {
+      environmentId: shell.environmentId,
+      threadId: shell.threadId,
+      spaceId: other.id,
+      mode: "move",
+      expectedRevision: store.getThreadAssignment(shell.environmentId, shell.threadId)!.revision,
+    });
+    await expect(dispatch("moved")).rejects.toThrow(/No worker report/);
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorRestartReportItems, {
+        spaceId,
+        actionId,
+        optionId,
+        selections: [selected],
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    const moved = await read();
+    expect(moved).toMatchObject({
+      action: { reportRecovery: { stoppedCount: 0, unavailableCount: 1 } },
+    });
+    expect(moved).not.toHaveProperty("action.reportRecovery.path");
+    expect(moved).not.toHaveProperty("action.reportRecovery.stoppedItems");
+    expect(moved).not.toHaveProperty("action.resolution.stopItems");
+    expect(h.executedEffects).toEqual([]);
+  });
+
+  it("queues a fresh review after restart while the older delivered wake is still active", async () => {
+    const { h, spaceId, actionId, id, itemId, selection, report, load, decisionWake } =
+      await pendingReportChoice("review");
+    const { wakeDispatcher, store } = h.engine;
+    const boundWake = () =>
+      store.database.db.prepare("SELECT wake_id FROM worker_result WHERE id=?").get(id)?.wake_id;
+    const first = wakeDispatcher.getActiveWake(spaceId)!;
+    expect(first.status).toBe("delivered");
+    expect(boundWake()).toBe(first.id);
+    const optionId = "original";
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId, stopItems: [selection()] },
+      reportVersion: (await load()).reportVersion,
+    });
+    const restart = {
+      mutationId: "restart",
+      actionId,
+      spaceId,
+      optionId,
+      operation: "restart",
+      ...selection(),
+    };
+    const rpc = ECHO_RPC_METHODS.orchestratorControlReportItems;
+    await h.engine.handleRpc(ADMIN_USER, rpc, restart);
+    await h.engine.handleRpc(ADMIN_USER, rpc, restart);
+    expect(boundWake()).toBeNull();
+    expect(wakeDispatcher.getActiveWake(spaceId)?.id).toBe(first.id);
+    expect(
+      store.pendingWakes().flatMap((wake) => wake.events.filter((event) => event.id === id)),
+    ).toHaveLength(1);
+    const prompt = await decisionWake();
+    expect(prompt).toContain(
+      "Before any external write, check the destination for an existing result",
+    );
+    expect(prompt).toContain(itemId);
+    expect(report().attempts).toBe(0);
+    await expect.poll(boundWake).toBeTruthy();
+    expect(boundWake()).not.toBe(first.id);
+    expect(wakeDispatcher.getActiveWake(spaceId)?.eventIds).toEqual([id]);
+    expect(wakeDispatcher.hasEvent(id)).toBe(false);
+    expect(h.executedEffects).toEqual([]);
+  });
+
+  it("restarts only explicitly selected stops across reports in one audited transaction", async () => {
+    const { h, spaceId, actionId, id, shell, binding, report, load } = await pendingReportChoice(
+      "review",
+      ["Publish changelog", "Leave this task stopped"],
+    );
+    const { store, mirror, wakeDispatcher, mcpServer } = h.engine;
+    const { inbox } = wakeDispatcher;
+    const tasks = report()
+      .items.filter((item) => item.kind === "task")
+      .map(({ id }) => id);
+    expect(tasks).toHaveLength(3);
+    inbox.account(
+      spaceId,
+      id,
+      tasks[1]!,
+      "blocked",
+      "Wait for the publication decision.",
+      actionId,
+      report().revision,
+      [tasks[2]!],
+    );
+    const worker = {
+      ...shell,
+      threadId: "second-worker" as ThreadId,
+      latestRunId: "second-run" as RunId,
+      latestReply: reportText([], ["The checklist requires a confirmation"]),
+    };
+    store.upsertManagedThread("test", {
+      environmentId: worker.environmentId,
+      threadId: worker.threadId,
+      spaceId,
+      managed: true,
+      launchedByEcho: true,
+      purpose: "work",
+      autoFollowUps: 0,
+      reviewRound: 0,
+    });
+    h.setShells([shell, worker]);
+    await mirror.pollEnvironment(worker.environmentId);
+    const other = inbox.recent(spaceId).find((row) => row.threadId === worker.threadId)!.resultId;
+    const second = () => inbox.read(spaceId, other);
+    const blockerId = second().items.find((item) => item.kind === "blocker")!.id;
+    inbox.account(
+      spaceId,
+      other,
+      blockerId,
+      "blocked",
+      "Wait for the publication decision.",
+      actionId,
+      second().revision,
+    );
+    const optionId = "original";
+    const stopItems = [
+      { resultId: id, revision: report().revision, itemIds: tasks },
+      { resultId: other, revision: second().revision, itemIds: [blockerId] },
+    ];
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId, stopItems },
+      reportVersion: (await load()).reportVersion,
+    });
+    const first = { resultId: id, revision: report().revision, itemIds: tasks.slice(0, 2) };
+    const last = { resultId: other, revision: second().revision, itemIds: [blockerId] };
+    const batch = {
+      mutationId: "resume-publication",
+      spaceId,
+      actionId,
+      optionId,
+      selections: [first, last],
+    };
+    const restart = ECHO_RPC_METHODS.orchestratorRestartReportItems;
+    const audit = () =>
+      store.database.db
+        .prepare(
+          "SELECT detail_json FROM activity WHERE verb='worker.item_restarted' ORDER BY rowid",
+        )
+        .all()
+        .map(({ detail_json }) => JSON.parse(String(detail_json)));
+    await expect(h.engine.handleRpc(READONLY_USER, restart, batch)).rejects.toMatchObject({
+      code: "insufficient_scope",
+    });
+    for (const invalid of [
+      { selections: [] },
+      { selections: [first, first] },
+      { selections: [first, { ...last, revision: last.revision - 1 }] },
+      { selections: [first, { ...last, itemIds: [blockerId, blockerId] }] },
+      { selections: [first, { ...last, itemIds: [blockerId, "unknown"] }] },
+      { optionId: "new" },
+    ]) {
+      await expect(
+        h.engine.handleRpc(ADMIN_USER, restart, { ...batch, ...invalid }),
+      ).rejects.toThrow();
+      expect(report().revision).toBe(first.revision);
+      expect(second().revision).toBe(last.revision);
+      expect(audit()).toEqual([]);
+    }
+    const recovery = () => mcpServer.callTool(binding, "echo_read_action", { actionId });
+    await expect(recovery()).resolves.toMatchObject({
+      action: { reportRecovery: { stoppedCount: 4, restartedCount: 0 } },
+    });
+    const automation = ECHO_RPC_METHODS.orchestratorControlAutomation;
+    await h.engine.handleRpc(ADMIN_USER, automation, { mutationId: "hold", operation: "pause" });
+    const pauseId = store.automationPause;
+    const receipt = await h.engine.handleRpc(ADMIN_USER, restart, batch);
+    expect(receipt).toEqual({ restarted: 3 });
+    await expect(h.engine.handleRpc(ADMIN_USER, restart, batch)).resolves.toEqual(receipt);
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, restart, { ...batch, selections: [last] }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(report().revision).toBe(first.revision + 1);
+    expect(second().revision).toBe(last.revision + 1);
+    expect(audit()).toMatchObject([
+      { actionId, optionId, itemIds: first.itemIds },
+      { actionId, optionId, itemIds: last.itemIds },
+    ]);
+    for (const itemId of first.itemIds)
+      expect(inbox.operationSource(spaceId, id, itemId)).toMatchObject({ itemId });
+    expect(report().items[2]?.disposition?.kind).toBe("stopped");
+    expect(second().items[0]?.disposition).toBeUndefined();
+    expect(second().items[0]?.userDecisions).toMatchObject([
+      { operation: "stop", phase: "initial" },
+      { operation: "restart", phase: "later" },
+    ]);
+    expect(store.actions.getAction(actionId)?.resolution?.stopItems).toEqual(stopItems);
+    await expect(recovery()).resolves.toMatchObject({
+      action: {
+        resolution: { optionId, stopItems },
+        reportRecovery: {
+          stoppedCount: 1,
+          restartedCount: 3,
+          unavailableCount: 0,
+          stoppedItems: [{ resultId: id, itemId: tasks[2] }],
+          hasMoreStoppedItems: false,
+        },
+      },
+    });
+    expect(h.executedEffects).toEqual([]);
+    // A current revision alone is insufficient. Report two has already been
+    // restarted. Its rejection must roll back the valid first change as well.
+    const remainder = { resultId: id, revision: report().revision, itemIds: [tasks[2]!] };
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, restart, {
+        ...batch,
+        mutationId: "already-resumed",
+        selections: [remainder, { ...last, revision: second().revision }],
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(report().revision).toBe(remainder.revision);
+    expect(report().items[2]?.disposition?.kind).toBe("stopped");
+    expect(audit()).toHaveLength(2);
+    expect(store.automationPause).toBe(pauseId);
+    const before = h.orchestratorWakeCalls.length;
+    wakeDispatcher.markWakeSettled(spaceId);
+    expect(await wakeDispatcher.flushScope(spaceId)).toBeNull();
+    expect(h.orchestratorWakeCalls).toHaveLength(before);
+    await h.engine.handleRpc(ADMIN_USER, automation, {
+      mutationId: "go",
+      operation: "resume",
+      pauseId,
+    });
+    await expect.poll(() => wakeDispatcher.getActiveWake(spaceId)?.status).toBe("delivered");
+    expect(wakeDispatcher.getActiveWake(spaceId)?.eventIds?.toSorted()).toEqual(
+      [id, other].toSorted(),
+    );
+    expect(h.orchestratorWakeCalls).toHaveLength(before + 1);
+    expect(h.orchestratorWakeCalls[before]?.prompt).toContain(
+      "Never replay a write based on a restart alone",
+    );
+    expect(inbox.wakeSummary(spaceId, id)).toMatchObject({
+      restartedCount: 2,
+      restartedItemIds: first.itemIds,
+    });
+    expect(report().items[2]?.disposition?.kind).toBe("stopped");
+    expect(h.executedEffects).toEqual([]);
   });
 
   it("rejects a stale label even when the lookup sees the latest report version", async () => {
@@ -3167,7 +3479,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       expect(restored.wakeSummary(spaceId, blockedId)?.outstanding).toEqual([]);
       expect(restored.wakeSummary(spaceId, id)?.outstanding).toEqual([unrelated]);
       for (const itemId of [first!, second!])
-        expect(() => restored.operationSource(spaceId, id, itemId)).toThrow(/pending task/);
+        expect(() => restored.operationSource(spaceId, id, itemId)).toThrow(/user stopped/);
     }
     expect(restored.operationSource(spaceId, id, unrelated!).itemId).toBe(unrelated);
     expect(after.engine.store.goals.getCheck(checkId)).toEqual(before);

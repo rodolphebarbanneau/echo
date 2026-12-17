@@ -106,7 +106,7 @@ export function reportStopNotice(action: Action, commit?: ReportCommit) {
   }
   return {
     title: `Decision saved · ${count} ${count === 1 ? "item" : "items"} stopped`,
-    description: "Open this decision in Actions → By you to restart an item.",
+    description: "Stopped items can’t run until restarted. Manage them in Actions → By you.",
     type: "success" as const,
   };
 }
@@ -263,20 +263,22 @@ export function selectedItems(
   action: Action,
   reports: readonly DecisionReport[],
   checked: ReadonlySet<string>,
+  operation: "stop" | "restart" = "stop",
 ): ReportItemSelection[] | null {
+  const eligible = operation === "restart" ? canRestartItem : canStopItem;
   const selection: ReportItemSelection[] = [];
   let count = 0;
   for (const report of reports) {
     const itemIds = report.items
-      .filter((item) => canStopItem(action, item) && checked.has(reportItemKey(report, item)))
+      .filter((item) => eligible(action, item) && checked.has(reportItemKey(report, item)))
       .map((item) => item.id);
     if (!itemIds.length) continue;
     if (itemIds.length > 256) return null;
     count += itemIds.length;
     selection.push({ resultId: report.id, revision: report.revision, itemIds });
   }
-  if (count !== checked.size || selection.length > (action.status === "resolved" ? 1 : 80))
-    return null;
+  const limit = operation === "restart" ? 256 : action.status === "resolved" ? 1 : 80;
+  if (count !== checked.size || selection.length > limit) return null;
   return selection;
 }
 
@@ -375,10 +377,10 @@ export function buildPendingDecisionPreview({
 
   const followUps =
     selectedNames.length === 0
-      ? `No follow-ups stopped. Leave ${formatItemNameList(remainingNames)} eligible for reminders and retries.`
+      ? `No follow-ups stopped. Leave ${formatItemNameList(remainingNames)} eligible.`
       : remainingNames.length === 0
-        ? `Stop reminders and retries for ${formatItemNameList(selectedNames)}.`
-        : `Stop reminders and retries for ${formatItemNameList(selectedNames)}. Leave ${formatItemNameList(remainingNames)} eligible.`;
+        ? `If you confirm the stop, ${formatItemNameList(selectedNames)} cannot run until restarted.`
+        : `If you confirm the stop, ${formatItemNameList(selectedNames)} cannot run until restarted. Leave ${formatItemNameList(remainingNames)} eligible.`;
   return {
     decision: optionLabel,
     work,
@@ -393,7 +395,7 @@ export function reportDecisionListReceipt(action: Action): string | null {
   if (action.status !== "resolved" || !isOrdinaryReviewDecision(action)) return null;
   const count = recordedStopCount(action);
   if (count > 0) {
-    return `Answer saved · ${count} ${count === 1 ? "follow-up" : "follow-ups"} stopped`;
+    return `Answer saved · ${count} ${count === 1 ? "stop" : "stops"} recorded`;
   }
   if (
     !action.resolution?.optionId &&
@@ -539,7 +541,7 @@ export function buildSavedDecisionReceipt({
     return {
       summaryHeadline:
         recordedCount > 0
-          ? `Answer saved · ${recordedCount} ${recordedCount === 1 ? "follow-up" : "follow-ups"} stopped`
+          ? reportDecisionListReceipt(action)!
           : "Answer saved · Checking follow-up status…",
       decisionKind: "option",
       workStatus,
@@ -557,7 +559,7 @@ export function buildSavedDecisionReceipt({
     return {
       summaryHeadline:
         recordedCount > 0
-          ? `Answer saved · ${recordedCount} ${recordedCount === 1 ? "follow-up" : "follow-ups"} stopped`
+          ? reportDecisionListReceipt(action)!
           : "Answer saved · Follow-up status unavailable",
       decisionKind: "option",
       workStatus,
@@ -681,12 +683,11 @@ export function buildSavedDecisionReceipt({
   const unknownPhaseCount = stoppedItems.length - withAnswerCount - laterOnlyCount;
 
   const summaryHeadline =
-    unavailableStoppedCount === 0 &&
-    withAnswerCount === 0 &&
-    unknownPhaseCount === 0 &&
-    laterOnlyCount > 0
-      ? `Answer saved · ${totalStopped} ${plural(totalStopped)} stopped later`
-      : `Answer saved · ${totalStopped} ${plural(totalStopped)} stopped`;
+    unavailableStoppedCount > 0 || restartedCount > 0
+      ? `Answer saved · ${totalStopped} ${totalStopped === 1 ? "stop" : "stops"} recorded`
+      : withAnswerCount === 0 && unknownPhaseCount === 0 && laterOnlyCount > 0
+        ? `Answer saved · ${totalStopped} ${plural(totalStopped)} stopped later`
+        : `Answer saved · ${totalStopped} ${plural(totalStopped)} stopped`;
 
   let followUpsSummary: string;
   let statusNotice: string | null = null;
