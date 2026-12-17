@@ -70,7 +70,16 @@ export function useReportAccess(state: EchoClientState, action: Action | null) {
         (entry) => entry.subjectType === "worker_result" && entry.detail.spaceId === action.spaceId,
       )?.id
     : undefined;
-  return JSON.stringify([grant, event]);
+  // Closing a recovery notice can release or retire an entire batch without
+  // a separate activity entry for each affected report.
+  const recoveries: string[] = [];
+  if (action?.spaceId) {
+    for (const candidate of state.actions.values()) {
+      if (candidate.spaceId === action.spaceId && isPending(candidate))
+        recoveries.push(candidate.id);
+    }
+  }
+  return JSON.stringify([grant, event, recoveries]);
 }
 
 function subject(page: RecoveryPage, fr: boolean) {

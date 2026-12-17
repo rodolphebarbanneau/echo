@@ -1,9 +1,12 @@
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   ActionId,
   EffectId,
   EnvironmentId,
   GoalCheckId,
+  IsoDateTime,
   NonNegativeInt,
   ProjectId,
   RunId,
@@ -12,6 +15,20 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./ids.ts";
+
+/** Exclusive boundary in the order reports were received, independent of later edits. */
+export const PendingReportCursor = Schema.Struct({
+  spaceId: SpaceId,
+  actionId: ActionId,
+  receivedAt: IsoDateTime.check(
+    Schema.makeFilter((value: string) =>
+      Option.exists(DateTime.make(value), (date) => DateTime.formatIso(date) === value),
+    ),
+  ),
+  resultId: TrimmedNonEmptyString,
+});
+export type PendingReportCursor = typeof PendingReportCursor.Type;
+export const PENDING_REPORT_PAGE_SIZE = 80;
 
 export const ReportItemRunWait = Schema.Struct({
   environmentId: EnvironmentId,
@@ -145,6 +162,8 @@ export const OrchestratorWork = Schema.Struct({
     }),
   ),
   results: Schema.Array(WorkerResult),
+  /** Present for other pending reports. Null marks the last page. */
+  nextPendingCursor: Schema.optionalKey(Schema.NullOr(PendingReportCursor)),
   /** Present for an open report decision, including one with no linked items. */
   reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
   reportItemCount: Schema.optionalKey(NonNegativeInt),

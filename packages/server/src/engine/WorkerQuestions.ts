@@ -99,15 +99,41 @@ const scenarioHeaderCell =
   /^(?:scénario|scenario|cas|case|situation|exemple|example|sample|input|entrée|prompt|question)(?![\p{L}\p{N}])/iu;
 
 const rubricScoreHeaderCell =
-  /(?<![\p{L}\p{N}])(?:simul[ée]e?s?|simulated|ficti(?:f|ve)s?|fictional|hypoth[ée]tiques?|hypothetical|synth[ée]tiques?|synthetic|score|note|lisibilité|readability|clarity|clarté|rating|bar[èe]me|rubric|expected|attendu|crit[èe]re|criteria)(?![\p{L}\p{N}])/iu;
+  /(?<![\p{L}\p{N}])(?:simul[ée]e?s?|simulated|ficti(?:f|ve)s?|fictional|hypoth[ée]tiques?|hypothetical|synth[ée]tiques?|synthetic|score|lisibilité|readability|clarity|clarté|rating|bar[èe]me|rubric|expected|attendue?s?|crit[èe]re|criteria)(?![\p{L}\p{N}])/iu;
+
+const testCaseHeaderCell = /^(?:test cases?|cas de test)$/iu;
+const scheduleHeaderCell =
+  /^(?:expected (?:eta|date|time|deadline)|(?:date|heure|échéance) attendue)$/iu;
+const noteHeaderCell = /(?<![\p{L}\p{N}])note(?![\p{L}\p{N}])/iu;
+const gradingScale = /(?:\/|\bsur|\d\s*(?:-|–|à|to))\s*\d/iu;
+
+export const statusHeaderCell = /(?<![\p{L}\p{N}])(?:status|state|statut|état)(?![\p{L}\p{N}])/iu;
+export const blockerHeaderColumn = /^(?:blockers?|blocages?|obstacles?|blocking(?: issues?)?)$/iu;
 
 export function isNonOperationalTableHeader(headers: readonly string[]): boolean {
   const cleaned = headers.map((cell) => cell.replace(/\*\*/gu, "").trim()).filter(Boolean);
   if (!cleaned.length) return false;
-  if (cleaned.some((cell) => nonOperationalHeaderCell.test(cell))) return true;
-  const hasScenario = cleaned.some((cell) => scenarioHeaderCell.test(cell));
-  const hasRubric = cleaned.some((cell) => rubricScoreHeaderCell.test(cell));
-  return hasScenario && hasRubric;
+  const operational = cleaned.some(
+    (cell) => statusHeaderCell.test(cell) || blockerHeaderColumn.test(cell),
+  );
+  // Test runs can carry a current status and date. Explicit simulations,
+  // expected answers and scoring columns still identify example material.
+  if (
+    cleaned.some(
+      (cell) =>
+        nonOperationalHeaderCell.test(cell) && !(operational && testCaseHeaderCell.test(cell)),
+    )
+  )
+    return true;
+  if (!cleaned.some((cell) => scenarioHeaderCell.test(cell) || testCaseHeaderCell.test(cell)))
+    return false;
+  // French “Note” can be a grade or a comment. Beside a status or blocker,
+  // treat it as a comment unless the header gives a scale (e.g. Note /5).
+  return cleaned.some(
+    (cell) =>
+      (rubricScoreHeaderCell.test(cell) && !(operational && scheduleHeaderCell.test(cell))) ||
+      (noteHeaderCell.test(cell) && (!operational || gradingScale.test(cell))),
+  );
 }
 
 export function isOptionalContext(text: string, isHeading: boolean): boolean {

@@ -281,6 +281,182 @@ it("loads one fresh report list per view and retries only the selected view", as
   await expect.element(dialog.getByText("No items are linked to this decision.")).toBeVisible();
 });
 
+it("reaches the oldest pending report, refreshes its revision and stops only the selected item", async () => {
+  const spaceId = "project" as SpaceId;
+  const decision: Action = {
+    ...action,
+    spaceId,
+    source: "orchestrator",
+    kind: "review",
+    effect: null,
+    status: "resolved",
+    resolvedBy: "user",
+    resolution: { optionId: "decline" },
+  };
+  const report = (index: number, revision = 1) => ({
+    id: `report-${index}`,
+    revision,
+    spaceId,
+    environmentId: action.environmentId,
+    threadId: "worker",
+    title: `Release ${index}`,
+    completedAt: action.createdAt,
+    items: [{ id: "task", kind: "task", text: `Check release ${index}`, canStop: true }],
+  });
+  const next = {
+    spaceId,
+    actionId: decision.id,
+    receivedAt: action.createdAt,
+    resultId: "report-1",
+  };
+  const first = {
+    results: Array.from({ length: 80 }, (_, i) => report(80 - i)),
+    nextPendingCursor: next,
+  };
+  const tail = Promise.withResolvers<unknown>();
+  const refresh = Promise.withResolvers<unknown>();
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce({ results: [] })
+    .mockResolvedValueOnce(first)
+    .mockReturnValueOnce(tail.promise)
+    .mockReturnValueOnce(refresh.promise)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ results: [report(0, 7)], nextPendingCursor: null })
+    .mockResolvedValue({ results: [] });
+  const mutate = vi.fn().mockResolvedValue({ revision: 8 });
+  const client = {
+    state: emptyEchoState(),
+    activeHostEnvironmentId: action.environmentId,
+    status: "connected" as const,
+    rpc,
+    mutate,
+  };
+  await using screen = await render(<ReportHistory action={decision} client={client} canOperate />);
+  await screen.getByRole("button", { name: "Manage report items" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: /Show other pending items/ }).click();
+  const older = dialog.getByRole("button", { name: "Older reports" });
+  const newer = dialog.getByRole("button", { name: "Newer" });
+  await expect.element(older).toBeVisible();
+  const latest = dialog.getByRole("checkbox", { name: "Check release 80", exact: true });
+  await latest.click();
+  await expect.element(older).toBeDisabled();
+  await expect.element(dialog.getByRole("checkbox", { name: "Check release 79" })).toBeDisabled();
+  await latest.click();
+  await older.click();
+  await expect.element(dialog.getByText("Loading report items…")).toBeVisible();
+  await newer.click();
+  await expect.element(dialog.getByText("Loading report items…")).toBeVisible();
+  await expect.element(latest).not.toBeInTheDocument();
+  tail.resolve({ results: [report(0, 1)], nextPendingCursor: null });
+  await tail.promise;
+  await expect.element(dialog.getByRole("checkbox")).not.toBeInTheDocument();
+  refresh.resolve(first);
+  await expect.element(latest).toBeVisible();
+  await older.click();
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  const scope = { spaceId, actionId: decision.id };
+  expect(rpc).toHaveBeenLastCalledWith(ECHO_RPC_METHODS.orchestratorWork, {
+    ...scope,
+    includePending: true,
+    pendingCursor: next,
+  });
+  await expect.element(dialog.getByText("Page 2")).toBeVisible();
+  await expect.element(older).toBeDisabled();
+  await expect.element(latest).not.toBeInTheDocument();
+  await dialog.getByRole("checkbox", { name: "Check release 0" }).click();
+  await expect.element(newer).toBeDisabled();
+  await dialog.getByRole("button", { name: "Stop 1 item" }).click();
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.orchestratorControlReportItems, {
+    ...scope,
+    optionId: "decline",
+    operation: "stop",
+    resultId: "report-0",
+    revision: 7,
+    itemIds: ["task"],
+  });
+  await expect.element(dialog.getByText("No items are linked to this decision.")).toBeVisible();
+  expect(rpc).toHaveBeenLastCalledWith(ECHO_RPC_METHODS.orchestratorWork, scope);
+});
+
+it("keeps the active view and rechecks the list on reconnect and grouped recovery changes", async () => {
+  const spaceId = "project" as SpaceId;
+  const decision: Action = {
+    ...action,
+    spaceId,
+    source: "orchestrator",
+    kind: "review",
+    effect: null,
+    status: "resolved",
+    resolvedBy: "user",
+    resolution: { optionId: "manual" },
+  };
+  const recovery: Action = {
+    ...action,
+    id: "recovery" as ActionId,
+    spaceId,
+    dedupeKey: "worker-recovery:docs",
+  };
+  const state = emptyEchoState();
+  const recovering = { ...state, actions: new Map([[recovery.id, recovery]]) };
+  const result = {
+    id: "other",
+    spaceId,
+    environmentId: action.environmentId,
+    threadId: "archived",
+    revision: 2,
+    title: "Review notes",
+    completedAt: action.createdAt,
+    items: [{ id: "item", kind: "task", text: "Confirm address", canStop: true }],
+  };
+  const reconnect = Promise.withResolvers<unknown>();
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce({ results: [] })
+    .mockResolvedValueOnce({ results: [result], nextPendingCursor: null })
+    .mockReturnValueOnce(reconnect.promise)
+    .mockResolvedValue({ results: [], nextPendingCursor: null });
+  const retryConnection = vi.fn().mockResolvedValue(undefined);
+  const mutate = vi.fn();
+  const view = (status: "connected" | "connecting" | "disconnected", active = true) => (
+    <ReportHistory
+      action={decision}
+      canOperate
+      client={{
+        activeHostEnvironmentId: action.environmentId,
+        state: active ? recovering : state,
+        status,
+        rpc,
+        retryConnection,
+        mutate,
+      }}
+    />
+  );
+  await using screen = await render(view("connected"));
+  await screen.getByRole("button", { name: "Manage report items" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: /Show other pending items/ }).click();
+  const item = dialog.getByRole("checkbox", { name: "Confirm address" });
+  await item.click();
+  await screen.rerender(view("disconnected"));
+  await expect.element(item).not.toBeInTheDocument();
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  expect(retryConnection).toHaveBeenCalledOnce();
+  await screen.rerender(view("connecting"));
+  await expect.element(dialog.getByText("Loading report items…")).toBeVisible();
+  await screen.rerender(view("connected"));
+  await expect.element(item).not.toBeInTheDocument();
+  reconnect.resolve({ results: [result], nextPendingCursor: null });
+  await expect.element(item).toBeChecked();
+  await screen.rerender(view("connected", false));
+  await expect.element(dialog.getByText("No other pending items.")).toBeVisible();
+  await expect.element(dialog.getByRole("button", { name: "Back to linked items" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Clear outdated checks" }).click();
+  await expect.element(dialog.getByRole("button", { name: "Back to linked items" })).toBeEnabled();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
 it("shows equal choices without a default and sends only a deliberate decision", async () => {
   const choose = vi.fn();
   await using screen = await render(

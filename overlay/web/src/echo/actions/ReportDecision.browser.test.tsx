@@ -8,6 +8,7 @@ import {
   type ActionId,
   type EnvironmentId,
   type IsoDateTime,
+  type ReportItemSelection,
   type RunId,
   type Space,
   type SpaceId,
@@ -26,6 +27,7 @@ import type { OrbitMetrics, OrbitWorldModel } from "../orbit/orbitTypes";
 import { ActionView } from "./ActionView";
 import { ActionDetailSurface, ActionsSurface } from "./ActionsSurface";
 import { ReportItemsDialog, useHostReportDecision } from "./ActionReportItems";
+import { HostReportDecisionReceipt } from "./ReportDecisionReceipt";
 import { decisionReports } from "./reportItems";
 import { useActionRule } from "./useActionRule";
 import { useActionOptionPick } from "./useActionOptionPick";
@@ -85,17 +87,19 @@ function report(id: string, revision = 1) {
 function fixture() {
   const rpc = vi.fn();
   const submit = vi.fn().mockResolvedValue(true);
-  const state = emptyEchoState();
+  const initialState = emptyEchoState();
   function Picker({
     action = review,
     host = "master",
     background = false,
     disabled = false,
+    state = initialState,
   }: {
     action?: Action;
     host?: string;
     background?: boolean;
     disabled?: boolean;
+    state?: EchoClientState;
   }) {
     const rule = useActionRule(true);
     const picker = useHostReportDecision(
@@ -312,6 +316,76 @@ it("discards a late empty lookup after cancellation, navigation, a host change o
     await late.promise;
     await expect.element(choose).toBeEnabled();
   }
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("requires a fresh read instead of auto-saving a late empty result after an access change", async () => {
+  const { Picker, rpc, submit } = fixture();
+  const late = Promise.withResolvers<unknown>();
+  rpc.mockReturnValueOnce(late.promise).mockResolvedValueOnce({
+    results: [],
+    reportVersion: "fresh",
+    reportItemCount: 0,
+  });
+  await using screen = await render(<Picker />);
+  await screen.getByRole("button", { name: "Choose" }).click();
+  await expect.element(screen.getByText(/Checking follow-ups/)).toBeVisible();
+  await screen.rerender(<Picker state={emptyEchoState()} />);
+  late.resolve({ results: [], reportVersion: "old", reportItemCount: 0 });
+  await late.promise;
+  await expect
+    .element(page.getByRole("dialog").getByRole("button", { name: "Save answer only" }))
+    .toBeEnabled();
+  expect(rpc).toHaveBeenCalledTimes(2);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("hides the preview on access changes and only restores checked items after a fresh read", async () => {
+  const { Picker, rpc, submit } = fixture();
+  const state = emptyEchoState();
+  const result = { ...report("Confidential follow-up"), title: "Confidential source" };
+  rpc.mockResolvedValue({ results: [result], reportVersion: "v1", reportItemCount: 1 });
+  await using screen = await render(<Picker state={state} />);
+  const choose = screen.getByRole("button", { name: "Choose" });
+  const dialog = page.getByRole("dialog");
+  const item = dialog.getByRole("checkbox", { name: "Confidential follow-up" });
+  await choose.click();
+  await item.click();
+  await expect.element(item).toBeChecked();
+  await expect.element(dialog.getByText(/Confidential source/)).toBeVisible();
+  const moved = {
+    ...state,
+    threadAssignments: new Map([
+      [
+        scopedThreadIdentityKey(HOST_ENV_ID, "worker" as ThreadId),
+        {
+          environmentId: HOST_ENV_ID,
+          threadId: "worker" as ThreadId,
+          spaceId: OTHER_SPACE_ID,
+          revision: 3,
+          source: "move" as const,
+        },
+      ],
+    ]),
+  };
+  await screen.rerender(<Picker state={moved} />);
+  const retry = dialog.getByRole("button", { name: "Retry" });
+  await expect.element(retry).toBeVisible();
+  await expect.element(page.getByText(/Confidential source/)).not.toBeInTheDocument();
+  await expect.element(page.getByText(/Confidential follow-up/)).not.toBeInTheDocument();
+  const restored = Promise.withResolvers<unknown>();
+  rpc.mockReturnValueOnce(restored.promise);
+  await screen.rerender(<Picker state={state} />);
+  await expect.element(dialog.getByText("Loading report items…")).toBeVisible();
+  await expect.element(item).not.toBeInTheDocument();
+  restored.resolve({ results: [result], reportVersion: "v2", reportItemCount: 1 });
+  await expect.element(item).toBeChecked();
+  expect(rpc).toHaveBeenCalledTimes(3);
+  const unrelated = { ...state, threadAssignments: new Map(state.threadAssignments) };
+  await screen.rerender(<Picker state={unrelated} />);
+  await expect.element(item).toBeChecked();
+  expect(rpc).toHaveBeenCalledTimes(4);
+  await expect.element(retry).not.toBeInTheDocument();
   expect(submit).not.toHaveBeenCalled();
 });
 
@@ -657,6 +731,215 @@ it("shows three distinct live preview lines before committing and distinguishes 
   await expect
     .element(dialog.getByText(/Current linked follow-ups couldn't be verified/))
     .toBeVisible();
+});
+
+it.each([
+  { stop: 0, sameName: true },
+  { stop: 1, sameName: true },
+  { stop: 0, sameName: false },
+  { stop: 1, sameName: false },
+])(
+  "identifies the stopped and eligible guide before and after reload (stop $stop, matching names $sameName)",
+  async ({ stop, sameName }) => {
+    const action = makeGuideAction("guide-decision");
+    const guides = ["Amber guide", "Indigo guide"].map((title, index) => {
+      const text = sameName || !index ? "Review links" : "Check spelling";
+      const source = makeGuideReport([
+        {
+          id: "task",
+          kind: "task",
+          text,
+          canStop: true,
+          disposition: {
+            kind: "blocked",
+            reference: action.id,
+            reason: "Waiting",
+            at: GUIDE_CREATED_AT,
+          },
+        },
+      ]);
+      return {
+        label: sameName ? `${text} (${title})` : text,
+        text,
+        report: { ...source, id: `private-report-${index}`, title, runId: `run-${index}` as RunId },
+      };
+    });
+    const chosen = guides[stop]!;
+    const other = guides[1 - stop]!;
+    const submit = vi.fn<(items: readonly ReportItemSelection[]) => void>();
+    const option = action.options[0]!;
+    await using screen = await render(
+      <ReportItemsDialog
+        action={action}
+        optionLabel={option.label}
+        reports={decisionReports(
+          emptyEchoState(),
+          action,
+          guides.map(({ report }) => report),
+        )}
+        disabled={false}
+        close={vi.fn()}
+        onSubmit={submit}
+      />,
+    );
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("checkbox", { name: chosen.label, exact: true }).click();
+    const preview = dialog.getByRole("region", { name: "Decision preview" });
+    await expect
+      .poll(() => preview.element().textContent)
+      .toContain(
+        `Stop reminders and retries for “${chosen.label}”. Leave “${other.label}” eligible.`,
+      );
+    await dialog.getByRole("button", { name: "Save and stop 1 item" }).click();
+    expect(submit).toHaveBeenCalledExactlyOnceWith([
+      { resultId: chosen.report.id, revision: 2, itemIds: ["task"] },
+    ]);
+    const saved = makeGuideAction(action.id, {
+      status: "resolved",
+      resolvedAt: GUIDE_RESOLVED_AT,
+      resolvedBy: "user",
+      resolution: { optionId: option.id, stopItems: submit.mock.calls[0]![0] },
+    });
+    const stopEvent = {
+      actionId: saved.id,
+      optionId: option.id,
+      label: option.label,
+      operation: "stop" as const,
+      phase: "initial" as const,
+      at: GUIDE_RESOLVED_AT,
+    };
+    for (const restarted of [false, true]) {
+      const results = guides.map(({ report }, index) => {
+        const item = report.items[0]!;
+        if (index !== stop) {
+          return {
+            ...report,
+            items: [{ ...item, disposition: undefined, linkedToDecision: true }],
+          };
+        }
+        return {
+          ...report,
+          revision: restarted ? 4 : 3,
+          items: [
+            {
+              ...item,
+              canStop: restarted,
+              disposition: restarted ? undefined : { ...item.disposition!, kind: "stopped" },
+              userDecisions: restarted
+                ? [
+                    stopEvent,
+                    { ...stopEvent, operation: "restart", phase: "later", at: GUIDE_RESTARTED_AT },
+                  ]
+                : [stopEvent],
+            },
+          ],
+        };
+      });
+      const rpc = vi.fn().mockResolvedValue({ results: restarted ? results.reverse() : results });
+      await screen.rerender(
+        <EchoSurfaceProvider
+          key={String(restarted)}
+          value={createEchoSurfaceContext({ actions: [saved], rpc })}
+        >
+          <ActionDetailSurface actionId={saved.id} />
+        </EchoSurfaceProvider>,
+      );
+      const receipt = screen.getByRole("region", { name: "Decision receipt" });
+      const stopped = receipt.getByRole("list", { name: "Stopped follow-ups" });
+      const eligible = receipt.getByRole("list", { name: "Other linked follow-ups" });
+      await expect.element(stopped).toBeVisible();
+      await expect.element(eligible).toBeVisible();
+      const stoppedText = stopped.element().textContent;
+      const otherText = eligible.element().textContent;
+      expect(stoppedText).toContain(`${chosen.text} · ${chosen.report.title}`);
+      expect(stoppedText).toContain("Stopped with this answer");
+      expect(stoppedText).not.toContain(other.report.title);
+      if (restarted) expect(stoppedText).toContain("Restarted later");
+      expect(otherText).toContain(`${other.text} · ${other.report.title} · Still eligible`);
+      expect(otherText).not.toContain(chosen.report.title);
+      expect(receipt.element().textContent).not.toContain("private-report");
+    }
+  },
+);
+
+it("keeps every source beyond the short preview available to keyboard users", async () => {
+  const action = makeGuideAction("long-preview");
+  const reports = ["Amber", "Blue", "Coral", "Indigo"].map((title, i) => ({
+    ...makeGuideReport([
+      {
+        id: "links",
+        kind: "task",
+        text: "Review links",
+        canStop: true,
+        disposition: {
+          kind: "blocked",
+          reference: action.id,
+          reason: "Waiting",
+          at: GUIDE_CREATED_AT,
+        },
+      },
+    ]),
+    id: `hidden-${i}`,
+    title,
+  }));
+  await using screen = await render(
+    <ReportItemsDialog
+      action={action}
+      optionLabel="Keep the guide internal"
+      reports={decisionReports(emptyEchoState(), action, reports)}
+      disabled={false}
+      close={vi.fn()}
+      onSubmit={vi.fn()}
+    />,
+  );
+  const dialog = page.getByRole("dialog");
+  const preview = dialog.getByRole("region", { name: "Decision preview" });
+  const more = preview.getByText("Review 2 more follow-ups");
+  await more.click();
+  await expect.element(preview.getByText(/Leave eligible · Review links \(Indigo\)/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Select all" }).click();
+  await expect.element(preview.getByText(/Stop · Review links \(Coral\)/)).toBeVisible();
+  await screen.unmount();
+});
+
+it("reconnects offline receipts and waits for fresh data before revealing names", async () => {
+  const action = makeGuideAction("reconnect", {
+    status: "resolved",
+    resolvedAt: GUIDE_RESOLVED_AT,
+    resolvedBy: "user",
+    resolution: { optionId: "internal" },
+  });
+  const late = Promise.withResolvers<unknown>();
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce({
+      results: [
+        makeGuideReport([
+          { id: "task", kind: "task", text: "Review links", canStop: true, linkedToDecision: true },
+        ]),
+      ],
+    })
+    .mockReturnValueOnce(late.promise);
+  const client = createEchoSurfaceContext({ actions: [action], rpc });
+  const renderAt = (status: EchoClientState["status"]) => (
+    <HostReportDecisionReceipt action={action} client={{ ...client, status }} />
+  );
+  await using screen = await render(renderAt("connected"));
+  const title = screen.getByText(/Guide follow-ups/);
+  await expect.element(title).toBeVisible();
+  await screen.rerender(renderAt("disconnected"));
+  await expect.element(title).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Reconnect" }).click();
+  expect(client.retryConnection).toHaveBeenCalledOnce();
+  await screen.rerender(renderAt("connecting"));
+  await expect.element(screen.getByText(/Checking linked follow-ups/)).toBeVisible();
+  await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
+  await screen.rerender(renderAt("connected"));
+  await expect.element(title).not.toBeInTheDocument();
+  expect(rpc).toHaveBeenCalledTimes(2);
+  late.resolve({ results: [] });
+  await expect.element(screen.getByText("Answer saved · No follow-ups stopped")).toBeVisible();
+  await expect.element(title).not.toBeInTheDocument();
 });
 
 it("shows pending impact and written-reply preview for open ordinary reviews in full Actions, side panel, and Orbit", async () => {

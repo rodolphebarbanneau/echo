@@ -459,6 +459,181 @@ describe("Issue #20: document text, drafts and owner transitions across paragrap
   });
 });
 
+describe("Issue #46: notes in operational status tables", () => {
+  it.each([
+    {
+      heading: "État opérationnel",
+      headers: ["Cas | Statut | Note", "Cas | Statut | Détail", "Module | Statut | Note"],
+      blocked: "Publication | Bloquée | Serveur hors ligne",
+      ready: "Publication | Prête | Serveur en ligne",
+    },
+    {
+      heading: "Operational status",
+      headers: ["Case | Status | Note", "Case | Status | Details", "Module | Status | Note"],
+      blocked: "Publication | Blocked | Server offline",
+      ready: "Publication | Ready | Server online",
+    },
+  ])("quotes only the actual blocker in $heading", async ({ heading, headers, blocked, ready }) => {
+    const { runBothPasses } = fixture();
+    let run = 0;
+    for (const header of headers) {
+      for (const gap of ["\n", "\n\n"]) {
+        for (const row of [blocked, ready]) {
+          const reply = `## ${heading}${gap}| ${header} |\n| --- | --- | --- |\n| ${row} |`;
+          const { parsed, analysis, saved, sourcePreserved } = await runBothPasses(
+            `status-${run++}`,
+            reply,
+          );
+          for (const result of [parsed, analysis, saved]) {
+            expect(
+              result.items.filter((item) => item.kind === "blocker").map((item) => item.text),
+              reply,
+            ).toEqual(row === blocked ? [blocked] : []);
+          }
+          expect(sourcePreserved).toBe(reply);
+        }
+      }
+    }
+  });
+
+  it("recognizes status and blocker columns after an unrelated scoring table", async () => {
+    const reply = [
+      "| Cas | Statut | Note sur 5 |",
+      "| --- | --- | --- |",
+      "| Salle | Bloquée | 4 |",
+      "",
+      "| **Cas** | **État** | **Note** |",
+      "| --- | --- | --- |",
+      "| Publication | Bloquée | Serveur hors ligne |",
+      "",
+      "| Case | Blocker | Note |",
+      "| --- | --- | --- |",
+      "| Billing | Missing account | Review tomorrow |",
+    ].join("\n");
+    const { parsed, analysis, saved, sourcePreserved } = await fixture().runBothPasses(
+      "mixed",
+      reply,
+    );
+    for (const result of [parsed, analysis, saved]) {
+      expect(
+        result.items.filter((item) => item.kind === "blocker").map((item) => item.text),
+      ).toEqual([
+        "Publication | Bloquée | Serveur hors ligne",
+        "Billing | Missing account | Review tomorrow",
+      ]);
+    }
+    expect(sourcePreserved).toBe(reply);
+  });
+
+  it.each([
+    ["Test case | Status | Note", "Publication | `Blocked` | Server offline"],
+    ["Cas de test | Statut | Note", "Publication | *Bloquée* | Serveur hors ligne"],
+    ["Case | Status | Expected ETA", "Publication | ❌ Blocked | Unknown"],
+    ["Cas | État | Note", "Publications | Bloquées | Serveur hors ligne"],
+  ])("recognizes real status badges under %s", async (headers, row) => {
+    const reply = `## Operational status\n| ${headers} |\n| --- | --- | --- |\n| ${row} |`;
+    const { parsed, analysis, saved, sourcePreserved } = await fixture().runBothPasses(
+      "badges",
+      reply,
+    );
+    for (const result of [parsed, analysis, saved]) {
+      expect(
+        result.items.filter((item) => item.kind !== "review").map((item) => [item.kind, item.text]),
+      ).toEqual([["blocker", row]]);
+    }
+    expect(sourcePreserved).toBe(reply);
+  });
+
+  it.each(["Decision confirmed", "Staging unblocked", "https://example.com/log"])(
+    "keeps the safe blocker span when the note says %s",
+    async (note) => {
+      const reply = `| Case | Status | Note |\n| --- | --- | --- |\n| Publication | Blocked | ${note} |`;
+      const { parsed, analysis, saved } = await fixture().runBothPasses("note", reply);
+      for (const result of [parsed, analysis, saved]) {
+        expect(
+          result.items.filter((item) => item.kind === "blocker").map((item) => item.text),
+        ).toEqual(["Publication | Blocked"]);
+      }
+    },
+  );
+
+  it("does not turn a ready row's subject or clear blocker field into work", async () => {
+    const reply = [
+      "| Case | Status | Blocker | Note |",
+      "| --- | --- | --- | --- |",
+      "| Blocked room screen | Ready | None | Tests passed |",
+      "| Salle bloquée | Prêt | Aucun | OK |",
+      "| Réservations bloquées | Résolues | Résolues | OK |",
+      "| Publication | Terminées | Terminées | OK |",
+    ].join("\n");
+    const { parsed, analysis, saved } = await fixture().runBothPasses("ready", reply);
+    for (const result of [parsed, analysis, saved]) {
+      expect(result.items.filter((item) => item.kind !== "review")).toEqual([]);
+    }
+    expect(workerProgress({ outcome: "unverified", summary: reply })).toEqual(["tests passed"]);
+  });
+
+  it("keeps historical notes on ready rows out of both passes without losing new work", async () => {
+    const reply = [
+      "## Operational status",
+      "| Case | Status | Note |",
+      "| --- | --- | --- |",
+      "| Publication | Ready | Blocked yesterday, fixed today |",
+      "| Billing | Ready | Test passed |",
+      "| Search | Ready | Review completed. Which region should we use? |",
+      "| Portail | Prêt | Bloqué hier, résolu aujourd’hui |",
+      "| Identity | Ready | Test passed. Review links. |",
+    ].join("\n");
+    const { parsed, analysis, saved, sourcePreserved } = await fixture().runBothPasses(
+      "past",
+      reply,
+    );
+    for (const result of [parsed, analysis, saved]) {
+      expect(
+        result.items.filter((item) => item.kind !== "review").map((item) => [item.kind, item.text]),
+      ).toEqual([
+        ["decision", "Which region should we use?"],
+        ["task", "Review links."],
+      ]);
+    }
+    expect(sourcePreserved).toBe(reply);
+    expect(workerProgress({ outcome: "unverified", summary: reply })).toContain("test passed");
+  });
+
+  it("only treats the action field as an instruction in a Next steps table", async () => {
+    const reply = [
+      "## Next steps",
+      "| Case | Status | Action |",
+      "| --- | --- | --- |",
+      "| Billing | Pending | Add regression tests |",
+      "| Users | Ready | None |",
+    ].join("\n");
+    const { parsed, analysis, saved } = await fixture().runBothPasses("tasks", reply);
+    for (const result of [parsed, analysis, saved]) {
+      expect(
+        result.items.filter((item) => item.kind !== "review").map((item) => [item.kind, item.text]),
+      ).toEqual([["task", "Add regression tests"]]);
+    }
+  });
+
+  it.each([
+    "| Cas | Note |\n| --- | --- |\n| salle bloquée | 4/5 |",
+    "| Cas | Statut | Note /5 |\n| --- | --- | --- |\n| Salle | Bloquée | 4 |",
+    "| Simulated case | Status | Note |\n| --- | --- | --- |\n| Room | Blocked | 4/5 |",
+    "| Test case | Status | Expected response |\n| --- | --- | --- |\n| Room | Blocked | Try again |",
+    "| Cas de test | Statut | Réponse attendue |\n| --- | --- | --- |\n| Salle | Bloquée | Réessayer |",
+    "## Fictional scenarios\n| Test case | Status | Note |\n| --- | --- | --- |\n| Room | Blocked | Try again |",
+    "| Case | Status | Score |\n| --- | --- | --- |\n| Room | Blocked | 4/5 |",
+    "## Grille d’évaluation\n| Cas | Statut | Note |\n| --- | --- | --- |\n| Salle | Bloquée | 4/5 |",
+  ])("keeps scoring and simulated cases out of the queue in %s", async (reply) => {
+    const { parsed, analysis, saved, actions } = await fixture().runBothPasses("rubric", reply);
+    for (const result of [parsed, analysis, saved]) {
+      expect(result.items.filter((item) => item.kind !== "review")).toEqual([]);
+    }
+    expect(actions).toEqual([]);
+  });
+});
+
 describe("Issue #45: fictional evaluation tables vs operational status tables", () => {
   const frenchFictionalCompact = [
     "## Évaluation d’une maquette de réservation fictive",

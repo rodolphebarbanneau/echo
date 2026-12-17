@@ -18,11 +18,13 @@ import {
   decisionReports,
   formatReportItemDecisionLabel,
   isOrdinaryReviewDecision,
+  labelDecisionReports,
   recordedStopCount,
   recordedStopRefs,
   reportDecisionListReceipt,
   reportItemKey,
   reportStopNotice,
+  selectedItems,
 } from "./reportItems";
 
 const SPACE_ID = "space_guide" as SpaceId;
@@ -259,6 +261,87 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       outdated: true,
     });
     expect(outdated.followUps).toContain("Clear outdated checks");
+  });
+
+  it("identifies each source before splitting same-named follow-ups by the user's selection", () => {
+    const action = makeReview();
+    const item = makeReport().items[1]!;
+    const amber = makeReport({ id: "res_amber", title: "Amber guide", items: [item] });
+    const indigo = makeReport({ id: "res_indigo", title: "Indigo guide", items: [item] });
+    const reports = decisionReports(emptyEchoState(), action, [amber, indigo]);
+    const preview = (index: number) =>
+      buildPendingDecisionPreview({
+        optionLabel: "Keep the guide internal",
+        action,
+        reports,
+        checked: new Set([reportItemKey(reports[index]!, item)]),
+        loading: false,
+        readFailed: false,
+        outdated: false,
+      }).followUps;
+    expect(preview(0)).toBe(
+      "Stop reminders and retries for “Check internal links (Amber guide)”. Leave “Check internal links (Indigo guide)” eligible.",
+    );
+    expect(preview(1)).toBe(
+      "Stop reminders and retries for “Check internal links (Indigo guide)”. Leave “Check internal links (Amber guide)” eligible.",
+    );
+  });
+
+  it("uses completion times and stable ordinals only for ambiguous reports and items", () => {
+    const action = makeReview();
+    const item = makeReport().items[1]!;
+    const other = { ...item, id: "another", text: "Check  internal LINKS" };
+    const first = makeReport({ id: "res_a", items: [item, other] });
+    const second = makeReport({ id: "res_b", items: [item] });
+    const third = makeReport({ id: "res_c", completedAt: RESTARTED_AT, items: [item] });
+    const label = (reports: WorkerResult[]) =>
+      labelDecisionReports(decisionReports(emptyEchoState(), action, reports));
+    const [a, b, c] = label([first, second, third]);
+    expect(a!.source).toBe(
+      `Guide follow-ups · Report 1 · ${new Date(CREATED_AT).toLocaleString()}`,
+    );
+    expect(b!.source).toBe(
+      `Guide follow-ups · Report 2 · ${new Date(CREATED_AT).toLocaleString()}`,
+    );
+    expect(c!.source).toBe(`Guide follow-ups · ${new Date(RESTARTED_AT).toLocaleString()}`);
+    expect(a!.items[0]!.label).toBe(`Check internal links · Item 2 (${a!.source})`);
+    expect(a!.items[1]!.label).toBe(`Check  internal LINKS · Item 1 (${a!.source})`);
+    const [reloadedB, reloadedA] = label([
+      { ...second, revision: 6 },
+      { ...first, revision: 5, items: [other, item] },
+    ]);
+    expect(reloadedA!.items[1]!.label).toBe(a!.items[0]!.label);
+    expect(reloadedB!.items[0]!.label).toBe(b!.items[0]!.label);
+  });
+
+  it("never substitutes report, run or thread IDs for missing source names", () => {
+    const action = makeReview();
+    const report = makeReport();
+    for (const title of [report.id, report.runId, report.threadId, "Untitled thread", ""]) {
+      const reports = decisionReports(emptyEchoState(), action, [{ ...report, title }]);
+      expect(labelDecisionReports(reports)[0]!.source).toBe("Worker report");
+    }
+  });
+
+  it("rejects a partial selection if a checked item loses eligibility at the same report revision", () => {
+    const action = makeReview({
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: { optionId: "internal" },
+    });
+    const [report] = decisionReports(emptyEchoState(), action, [makeReport()]);
+    const checked = new Set(report!.items.map((item) => reportItemKey(report!, item)));
+    expect(selectedItems(action, [report!], checked)).toEqual([
+      { resultId: "res_guide", revision: 2, itemIds: ["preview", "links"] },
+    ]);
+    const changed = {
+      ...report!,
+      items: report!.items.map((item) =>
+        item.id === "links" ? { ...item, canStop: false } : item,
+      ),
+    };
+    expect(selectedItems(action, [changed], checked)).toBeNull();
   });
 
   it("distinguishes written reply, answer-only, one stop, and several stops in Actions → By you", () => {
@@ -662,6 +745,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       ]),
     };
     const movedReport = makeReport({
+      title: "Confidential source",
       assignmentRevision: 1,
       items: [
         {
@@ -700,6 +784,7 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
     expect(movedReceipt.unavailableStoppedCount).toBe(1);
     expect(movedReceipt.statusNotice).toContain("no longer accessible");
     expect(JSON.stringify(movedReceipt)).not.toContain("Confidential moved task");
+    expect(JSON.stringify(movedReceipt)).not.toContain("Confidential source");
 
     // Older saved option decision with no stopItems and no history records.
     const older = makeReview({

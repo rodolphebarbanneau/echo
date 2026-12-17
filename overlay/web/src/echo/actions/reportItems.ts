@@ -196,6 +196,68 @@ export function reportItemKey(report: DecisionReport, item: Item) {
   return JSON.stringify([report.id, report.revision, item.id]);
 }
 
+const labelKey = (text: string) =>
+  text.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+
+// Equal timestamps and duplicate items can occur within one run. Derive
+// ordinals from stable identities, never from selection, revision or list order.
+function duplicateOrdinals(entries: readonly { id: string; label: string }[]) {
+  const groups = new Map<string, string[]>();
+  for (const { id, label } of entries) {
+    const group = groups.get(label);
+    if (group) group.push(id);
+    else groups.set(label, [id]);
+  }
+  const ordinals = new Map<string, number>();
+  for (const group of groups.values()) {
+    if (group.length > 1) group.sort().forEach((id, i) => ordinals.set(id, i + 1));
+  }
+  return ordinals;
+}
+
+/** Label only authorized rows. Compare names across the whole decision before
+ * splitting it into stopped and remaining work, including on a later restart. */
+export function labelDecisionReports(reports: readonly DecisionReport[]) {
+  const names = new Set<string>();
+  const repeatedNames = new Set<string>();
+  const sources = reports.map((report) => {
+    for (const item of report.items) {
+      const name = labelKey(item.text);
+      if (names.has(name)) repeatedNames.add(name);
+      names.add(name);
+    }
+    const name = workerThreadTitle(report.title, report.threadId);
+    const title = name && name !== report.id && name !== report.runId ? name : "Worker report";
+    const date = new Date(report.completedAt);
+    const time = Number.isFinite(date.getTime()) ? date.toLocaleString() : "Time unavailable";
+    return { report, title, time };
+  });
+  const repeatedTitles = duplicateOrdinals(
+    sources.map(({ report, title }) => ({ id: report.id, label: labelKey(title) })),
+  );
+  const sameTime = duplicateOrdinals(
+    sources.map(({ report, title, time }) => ({
+      id: report.id,
+      label: labelKey(title) + "\n" + time,
+    })),
+  );
+  return sources.map(({ report, title, time }) => {
+    const number = sameTime.get(report.id);
+    const heading = number ? `${title} · Report ${number}` : title;
+    const source = repeatedTitles.has(report.id) ? `${heading} · ${time}` : heading;
+    const numbers = duplicateOrdinals(
+      report.items.map((item) => ({ id: item.id, label: labelKey(item.text) })),
+    );
+    const items = report.items.map((item) => {
+      const ordinal = numbers.get(item.id);
+      const text = ordinal ? `${item.text} · Item ${ordinal}` : item.text;
+      const label = repeatedNames.has(labelKey(item.text)) ? `${text} (${source})` : text;
+      return { item, text, label };
+    });
+    return { report, heading, time, source, items };
+  });
+}
+
 /** Never carry a check mark across report revisions or silently drop a stale selection. */
 export function selectedItems(
   action: Action,
@@ -218,7 +280,9 @@ export function selectedItems(
   return selection;
 }
 
-export function formatItemNameList(names: readonly string[], maxListed = 3): string {
+const maxInlineNames = 3;
+
+function formatItemNameList(names: readonly string[], maxListed = maxInlineNames): string {
   const cleaned = names.map((name) => name.trim()).filter(Boolean);
   if (cleaned.length === 0) return "";
   if (cleaned.length === 1) return `“${cleaned[0]}”`;
@@ -241,6 +305,7 @@ export interface PendingDecisionPreview {
   readonly decision: string;
   readonly work: string;
   readonly followUps: string;
+  readonly more?: readonly { key: string; label: string; stop: boolean }[];
 }
 
 /** Live three-line preview shown before saving an ordinary coordinator review.
@@ -286,10 +351,10 @@ export function buildPendingDecisionPreview({
         "Selected follow-ups changed. Clear outdated checks and review the current list before saving.",
     };
   }
-  const stoppable = reports.flatMap((report) =>
-    report.items
-      .filter((item) => canStopItem(action, item))
-      .map((item) => ({ key: reportItemKey(report, item), text: item.text })),
+  const stoppable = labelDecisionReports(reports).flatMap(({ report, items }) =>
+    items
+      .filter(({ item }) => canStopItem(action, item))
+      .map(({ item, label }) => ({ key: reportItemKey(report, item), text: label })),
   );
   if (stoppable.length === 0) {
     return {
@@ -298,31 +363,27 @@ export function buildPendingDecisionPreview({
       followUps: "No linked follow-ups to stop.",
     };
   }
-  const selectedNames = stoppable
-    .filter((entry) => checked.has(entry.key))
-    .map((entry) => entry.text);
-  const remainingNames = stoppable
-    .filter((entry) => !checked.has(entry.key))
-    .map((entry) => entry.text);
+  const selected = stoppable.filter((entry) => checked.has(entry.key));
+  const remaining = stoppable.filter((entry) => !checked.has(entry.key));
+  const omitted = (entries: typeof stoppable, stop: boolean) =>
+    entries.length <= maxInlineNames
+      ? []
+      : entries.slice(maxInlineNames - 1).map(({ key, text }) => ({ key, label: text, stop }));
+  const more = [...omitted(selected, true), ...omitted(remaining, false)];
+  const selectedNames = selected.map((entry) => entry.text);
+  const remainingNames = remaining.map((entry) => entry.text);
 
-  if (selectedNames.length === 0) {
-    return {
-      decision: optionLabel,
-      work,
-      followUps: `No follow-ups stopped. Leave ${formatItemNameList(remainingNames)} eligible for reminders and retries.`,
-    };
-  }
-  if (remainingNames.length === 0) {
-    return {
-      decision: optionLabel,
-      work,
-      followUps: `Stop reminders and retries for ${formatItemNameList(selectedNames)}.`,
-    };
-  }
+  const followUps =
+    selectedNames.length === 0
+      ? `No follow-ups stopped. Leave ${formatItemNameList(remainingNames)} eligible for reminders and retries.`
+      : remainingNames.length === 0
+        ? `Stop reminders and retries for ${formatItemNameList(selectedNames)}.`
+        : `Stop reminders and retries for ${formatItemNameList(selectedNames)}. Leave ${formatItemNameList(remainingNames)} eligible.`;
   return {
     decision: optionLabel,
     work,
-    followUps: `Stop reminders and retries for ${formatItemNameList(selectedNames)}. Leave ${formatItemNameList(remainingNames)} eligible.`,
+    followUps,
+    ...(more.length ? { more } : {}),
   };
 }
 
@@ -390,6 +451,7 @@ export interface PendingLinkedFollowUpItem {
   readonly itemId: string;
   readonly kind: "task" | "blocker";
   readonly text: string;
+  readonly reportTitle: string;
   readonly status: string;
 }
 
@@ -520,9 +582,8 @@ export function buildSavedDecisionReceipt({
   const stoppedItems: StoppedFollowUpReceiptItem[] = [];
   const unstoppedLinkedItems: PendingLinkedFollowUpItem[] = [];
 
-  for (const report of reports) {
-    const reportTitle = workerThreadTitle(report.title, report.threadId) ?? "Worker report";
-    for (const item of report.items) {
+  for (const { report, source: reportTitle, items } of labelDecisionReports(reports)) {
+    for (const { item, text } of items) {
       if (item.kind !== "task" && item.kind !== "blocker") continue;
       const key = pairKey(report.id, item.id);
       const decisions = (item.userDecisions ?? []).filter((d) => d.actionId === action.id);
@@ -554,7 +615,7 @@ export function buildSavedDecisionReceipt({
           resultId: report.id,
           itemId: item.id,
           kind: item.kind,
-          text: item.text,
+          text,
           reportTitle,
           initialStopLabel,
           initialStopAt,
@@ -573,7 +634,8 @@ export function buildSavedDecisionReceipt({
           resultId: report.id,
           itemId: item.id,
           kind: item.kind,
-          text: item.text,
+          text,
+          reportTitle,
           status: canStopItem(action, item)
             ? "Still eligible"
             : item.disposition?.kind === "blocked" && item.disposition.reference !== action.id

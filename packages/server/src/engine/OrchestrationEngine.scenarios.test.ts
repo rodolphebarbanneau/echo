@@ -2391,6 +2391,145 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     expect((await load()).results).toHaveLength(81);
   });
 
+  it("pages other pending reports without losing older tasks or shifting after a new arrival", async () => {
+    const { h, spaceId, actionId, shell, load, id, selection } = await pendingReportChoice(
+      "review",
+      [],
+      false,
+    );
+    const { store, mirror } = h.engine;
+    const optionId = "original";
+    await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId },
+      reportVersion: (await load()).reportVersion,
+    });
+    const saved = store.actions.getAction(actionId)!;
+    const shells = [shell];
+    async function add(count: number) {
+      for (let i = 0; i < count; i++) {
+        const threadId = `pending-${shells.length}` as ThreadId;
+        store.upsertManagedThread("test", {
+          environmentId: shell.environmentId,
+          threadId,
+          spaceId,
+          managed: true,
+          launchedByEcho: true,
+          purpose: "work",
+          autoFollowUps: 0,
+          reviewRound: 0,
+        });
+        shells.push({ ...shell, threadId, latestRunId: `run-${threadId}` as RunId });
+      }
+      h.setShells(shells);
+      await mirror.pollEnvironment(shell.environmentId);
+    }
+    const work = ECHO_RPC_METHODS.orchestratorWork;
+    const pending = (pendingCursor?: unknown) =>
+      h.engine.handleRpc(ADMIN_USER, work, {
+        spaceId,
+        actionId,
+        includePending: true,
+        pendingCursor,
+      }) as Promise<OrchestratorWork>;
+    await add(79);
+    const eighty = await pending();
+    expect(eighty.results).toHaveLength(80);
+    expect(eighty.results.at(-1)?.id).toBe(id);
+    await add(1);
+    const first = await pending();
+    expect(first.results).toHaveLength(80);
+    expect(first.nextPendingCursor).toBeTruthy();
+    expect(eighty.nextPendingCursor).toBeNull();
+    expect((await pending()).nextPendingCursor).toEqual(first.nextPendingCursor);
+    const tail = await pending(first.nextPendingCursor);
+    expect(tail.results.map((r) => r.id)).toEqual([id]);
+    expect(tail.nextPendingCursor).toBeNull();
+    expect(new Set([...first.results, ...tail.results].map((r) => r.id)).size).toBe(81);
+    for (const resultId of [" ", 42]) {
+      await expect(
+        h.engine.handleRpc(ADMIN_USER, work, { spaceId, resultId }),
+      ).rejects.toMatchObject({
+        code: "invalid_input",
+      });
+    }
+    await expect(
+      pending({ ...first.nextPendingCursor, receivedAt: "yesterday" }),
+    ).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+    await expect(
+      pending({ ...first.nextPendingCursor, actionId: "unrelated" }),
+    ).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+    await expect(
+      pending({ ...first.nextPendingCursor, spaceId: "unrelated" }),
+    ).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, work, {
+        spaceId,
+        actionId,
+        pendingCursor: first.nextPendingCursor,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+    await add(1);
+    expect((await pending(first.nextPendingCursor)).results).toEqual(tail.results);
+    const current = await pending();
+    const remaining = await pending(current.nextPendingCursor);
+    expect(new Set([...current.results, ...remaining.results].map((r) => r.id)).size).toBe(82);
+    expect(remaining.results.at(-1)?.id).toBe(id);
+    // The boundary row can move away before the next request. The cursor
+    // neither depends on continued access to that row nor grants it.
+    const moved = store.createSpace({ actor: "test", name: "Moved", color: "#222222" });
+    const boundary = current.results.at(-1)!;
+    store.assignThread("test", {
+      environmentId: boundary.environmentId,
+      threadId: boundary.threadId,
+      mode: "move",
+      spaceId: moved.id,
+      expectedRevision: boundary.assignmentRevision!,
+    });
+    expect((await pending(current.nextPendingCursor)).results).toEqual(remaining.results);
+    const picked = selection();
+    const stop = (revision: number) =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+        spaceId,
+        actionId,
+        optionId,
+        operation: "stop",
+        ...picked,
+        revision,
+      });
+    await expect(stop(picked.revision + 1)).rejects.toMatchObject({ code: "conflict" });
+    await stop(tail.results[0]!.revision!);
+    const after = await pending();
+    expect(after.nextPendingCursor).toBeNull();
+    expect(after.results).toHaveLength(80);
+    expect(after.results.map((r) => r.id)).toEqual(
+      [...current.results, ...remaining.results]
+        .map((r) => r.id)
+        .filter((key) => key !== id && key !== boundary.id),
+    );
+    expect((await load()).results.map((r) => r.id)).toEqual([id]);
+    expect(store.actions.getAction(actionId)).toMatchObject({
+      resolvedAt: saved.resolvedAt,
+      resolution: { optionId, stopItems: [picked] },
+    });
+    store.assignThread("test", {
+      environmentId: shell.environmentId,
+      threadId: shell.threadId,
+      mode: "move",
+      spaceId: moved.id,
+      expectedRevision: store.getThreadAssignment(shell.environmentId, shell.threadId)!.revision,
+    });
+    await expect(pending(current.nextPendingCursor)).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+  });
+
   it("rejects a stale label even when the lookup sees the latest report version", async () => {
     const { h, actionId, load } = await pendingReportChoice("review", [], false);
     const { actions } = h.engine.store;

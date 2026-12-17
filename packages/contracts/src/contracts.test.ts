@@ -389,6 +389,36 @@ describe("@echo/contracts schemas & policy helpers", () => {
     });
   });
 
+  it("preserves the pending report boundary and distinguishes older hosts from the last page", () => {
+    const base = {
+      workers: [],
+      results: [],
+      budget: null,
+      pendingOperations: 0,
+      pendingReports: 0,
+      pendingReviews: 0,
+    };
+    const nextPendingCursor = {
+      spaceId: "space",
+      actionId: "action",
+      receivedAt: "2026-01-01T00:00:00.000Z",
+      resultId: "report",
+    };
+    expect(decodeOrchestratorWork(base).nextPendingCursor).toBeUndefined();
+    expect(
+      decodeOrchestratorWork({ ...base, nextPendingCursor: null }).nextPendingCursor,
+    ).toBeNull();
+    expect(decodeOrchestratorWork({ ...base, nextPendingCursor }).nextPendingCursor).toEqual(
+      nextPendingCursor,
+    );
+    expect(() =>
+      decodeOrchestratorWork({
+        ...base,
+        nextPendingCursor: { ...nextPendingCursor, resultId: "" },
+      }),
+    ).toThrow();
+  });
+
   it("decodes ReportItemDecision with optional initial or later phase for older records", () => {
     const base = {
       actionId: "act_1",

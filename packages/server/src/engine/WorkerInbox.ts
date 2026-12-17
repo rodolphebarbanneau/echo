@@ -6,6 +6,7 @@ import type {
   FleetEventId,
   GoalCheckId,
   IsoDateTime,
+  PendingReportCursor,
   ProjectId,
   ReportItemDecision,
   ReportItemSelection,
@@ -18,6 +19,7 @@ import type {
 } from "@echo/contracts";
 import {
   EchoRpcError,
+  PENDING_REPORT_PAGE_SIZE,
   isReportDecision,
   reportDecisionContext,
   workerThreadTitle,
@@ -675,15 +677,25 @@ export class WorkerInbox {
     limit: number,
     id?: string,
     matches?: (row: ResultRow) => boolean,
+    pending?: { readonly before: PendingReportCursor | undefined },
   ) {
-    const rows = this.db
-      .prepare(`SELECT r.* FROM worker_result r
+    const query = `SELECT r.* FROM worker_result r
       JOIN space s ON s.id=r.space_id AND s.status='active'
       JOIN thread_assignment t ON t.environment_id=r.environment_id AND t.thread_id=r.thread_id
-        AND t.space_id=r.space_id AND t.revision=r.assignment_revision
-      WHERE (? IS NULL OR r.space_id=?) AND (? IS NULL OR r.id=?)
-      ORDER BY r.handled_at IS NULL DESC, r.received_at DESC, r.rowid DESC`)
-      .iterate(spaceId, spaceId, id ?? null, id ?? null);
+        AND t.space_id=r.space_id AND t.revision=r.assignment_revision`;
+    // Eligibility and handled_at can change between reads. Seek by immutable
+    // values so that removing a result (even the boundary) cannot shift the next page.
+    const before = pending?.before;
+    const rows = pending
+      ? this.db
+          .prepare(`${query} WHERE r.space_id=?
+          ${before ? "AND (r.received_at,r.id)<(?,?)" : ""}
+          ORDER BY r.received_at DESC,r.id DESC`)
+          .iterate(spaceId, ...(before ? [before.receivedAt, before.resultId] : []))
+      : this.db
+          .prepare(`${query} WHERE (? IS NULL OR r.space_id=?) AND (? IS NULL OR r.id=?)
+        ORDER BY r.handled_at IS NULL DESC, r.received_at DESC, r.rowid DESC`)
+          .iterate(spaceId, spaceId, id ?? null, id ?? null);
     const results: ResultRow[] = [];
     for (const raw of rows) {
       const row = raw as unknown as ResultRow;
@@ -1127,6 +1139,16 @@ export class WorkerInbox {
   // Filter by ownership and item state before the preview limit. Older tasks
   // can be selected explicitly even after the worker thread was archived.
   activity(spaceId: SpaceId | null, id?: string, action?: Action, includePending = false) {
+    return this.activityPage(spaceId, id, action, includePending).results;
+  }
+
+  activityPage(
+    spaceId: SpaceId | null,
+    id?: string,
+    action?: Action,
+    includePending = false,
+    before?: PendingReportCursor,
+  ) {
     const released = action?.status === "resolved" ? this.releasedItems(action) : undefined;
     const wasReleased = (row: ResultRow, item: ReportItem) =>
       released?.get(row.id)?.has(itemIdentity(item));
@@ -1147,7 +1169,11 @@ export class WorkerInbox {
       : undefined;
     // Keep an Action's own links accessible after saving, too. History excludes
     // them from "other pending items", so truncation would strand older ones.
-    const limit = id ? 1 : action && !includePending ? Infinity : 80;
+    const pending =
+      includePending && action?.spaceId && !id
+        ? { before, spaceId: action.spaceId, actionId: action.id }
+        : undefined;
+    const limit = id ? 1 : pending ? PENDING_REPORT_PAGE_SIZE + 1 : action ? Infinity : 80;
     const rows =
       spaceId &&
       (action?.status === "open" || action?.status === "snoozed") &&
@@ -1155,8 +1181,19 @@ export class WorkerInbox {
       !id &&
       !includePending
         ? this.dependencyRows(spaceId, action.id).filter(matches)
-        : this.rows(spaceId, limit, id, matches);
-    return rows.map((row) => {
+        : this.rows(spaceId, limit, id, matches, pending);
+    let nextPendingCursor: PendingReportCursor | null = null;
+    if (pending && rows.length > PENDING_REPORT_PAGE_SIZE) {
+      rows.pop();
+      const last = rows[PENDING_REPORT_PAGE_SIZE - 1]!;
+      nextPendingCursor = {
+        spaceId: pending.spaceId,
+        actionId: pending.actionId,
+        receivedAt: last.received_at,
+        resultId: last.id,
+      };
+    }
+    const results = rows.map((row) => {
       const report = reportOf(row);
       const items = itemsOf(row);
       const source = id && this.ownsSource(row);
@@ -1256,6 +1293,7 @@ export class WorkerInbox {
         evidence: source ? report.evidence : [],
       };
     });
+    return { results, nextPendingCursor };
   }
 
   /** Only version selectable follow-ups. A new link can leave the Action and

@@ -14,6 +14,7 @@ import {
 import { sha256Hex } from "../recordIdentity.ts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import {
+  blockerHeaderColumn,
   decisionQuestion,
   explicitDecisionRequest,
   isCompletionStatement,
@@ -28,6 +29,7 @@ import {
   isReportedCopy,
   isSimulatedOrRubricContext,
   matchOwnerReturnPrefix,
+  statusHeaderCell,
 } from "./WorkerQuestions.ts";
 
 export const WORKER_REPORT_INSTRUCTION = [
@@ -141,13 +143,31 @@ export interface ProseLine {
 const tableDelimiterRow =
   /^\s*(?:\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?|:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?)\s*$/u;
 
-const bareBlockerBadge =
-  /^(?:blocked|blocker|bloqué[es]?|bloquead[oa]s?|blockiert)(?:\s*[!.:])?$/iu;
+const bareBlockerBadge = /^(?:blocked|blocker|bloquée?s?|bloquead[oa]s?|blockiert)(?:\s*[!.:])?$/iu;
 
-const blockerHeaderColumn = /^(?:blockers?|blocages?|obstacles?|blocking(?: issues?)?)$/iu;
+const emptyTableCell = /^(?:none|n\/a|na|-|—|–|0|no|non|aucune?s?|néant|ras)$/iu;
+const completedStatus =
+  /^(?:ok|ready|clear|pass(?:ed)?|green|done|completed?|resolved|pr[êe]te?s?|résolue?s?|terminée?s?)$/iu;
 
-const clearTableCell =
-  /^(?:none|n\/a|na|-|—|–|0|no|non|ok|ready|clear|pass(?:ed)?|green|done|resolved|aucun(?:e)?|néant|ras|pr[êe]t(?:e|s|es)?|résolu[es]?|terminé[es]?)$/iu;
+const taskHeaderColumn =
+  /^(?:actions?|tasks?|next steps?|to[- ]?do|tâches?|à faire|prochaines? étapes?)$/iu;
+const subjectHeaderColumn =
+  /^(?:case|test cases?|cas(?: de test)?|subject|sujet|component|composant|area|module|service|name|nom|title|titre|feature|fonctionnalité)$/iu;
+
+// On a completed row, "Test passed" reports progress, while "Test the fix"
+// still asks for work. Match a single observation, never the entire note.
+const finishedObservation =
+  /^(?:tests?|checks?|reviews?|build|run|deploy(?:ment)?|mise à jour|revue) (?:has |have |is |are )?(?:passed|succeeded|completed|finished|done|terminée?s?|réussie?s?)[.!]?$/iu;
+const historicalBlocker =
+  /^(?:blocked|bloquée?s?) (?:yesterday|previously|earlier|hier|auparavant)(?:,? (?:now |depuis )?(?:fixed|resolved|cleared|résolue?s?|corrigée?s?)(?: today| aujourd['’]hui)?)?[.!]?$/iu;
+
+// Strip status decoration only for matching. All evidence uses the original span.
+function badgeText(text: string): string {
+  return text
+    .replace(/^(?:❌|🔴|⛔|🛑|✅|🟢)\uFE0F?\s*/u, "")
+    .replace(/^(`|\*|_{1,2})(.+)\1$/u, "$2")
+    .trim();
+}
 
 const categoryHeading =
   /^(?:blockers?|decisions?(?: needed| required)?|questions?|open questions?|summary|status|operational status|release status|bilan|résumé|statut|état(?: opérationnel)?|overview|background|context|notes?|details?|findings?|results?)\s*:?$/iu;
@@ -268,6 +288,7 @@ export function proseLines(
     lineEnd: number,
     isTodo: boolean,
     checkNextLineAnswer: boolean,
+    completedRow = false,
   ) => {
     let answered = false;
     for (const part of splitSentences(segment)) {
@@ -278,6 +299,12 @@ export function proseLines(
         continue;
       }
       if (!sentence || /^["“«`]/u.test(sentence) || closedRequest.test(sentence)) continue;
+      if (
+        completedRow &&
+        purpose === "decisions" &&
+        (finishedObservation.test(sentence) || historicalBlocker.test(sentence))
+      )
+        continue;
       if (
         checkNextLineAnswer &&
         sentence.endsWith("?") &&
@@ -319,10 +346,10 @@ export function proseLines(
 
   const emitTableBlocker = (rawSpan: string, offset: number) => {
     const cleanText = rawSpan.replace(/\*\*/gu, "").trim();
-    if (!cleanText || closedRequest.test(cleanText) || isNegatedBlocker(cleanText)) return;
+    if (!cleanText || closedRequest.test(cleanText) || isNegatedBlocker(cleanText)) return false;
     if (unsafeCandidate.test(cleanText)) {
       skippedRequest?.();
-      return;
+      return false;
     }
     lines.push({
       line: cleanText,
@@ -331,6 +358,7 @@ export function proseLines(
       todo: false,
       tableBlocker: true,
     });
+    return true;
   };
 
   for (let i = 0; i < entries.length; i++) {
@@ -510,11 +538,17 @@ export function proseLines(
         (intro >= 0 &&
           isSimulatedOrRubricContext(entries[intro]!.raw, true) &&
           header.cells.some((cell) =>
-            /^(?:cas|case|scenario|scénario|situation|exemple|example)$/iu.test(cell.text),
+            /^(?:cas(?: de test)?|case|test cases?|scenario|scénario|situation|exemple|example)$/iu.test(
+              cell.text,
+            ),
           ));
-      const blockerCols = new Set(
-        header.cells.flatMap((cell, idx) => (blockerHeaderColumn.test(cell.text) ? [idx] : [])),
-      );
+      const columns = header.cells.map(({ text }) => ({
+        status: statusHeaderCell.test(text),
+        blocker: blockerHeaderColumn.test(text),
+        subject: subjectHeaderColumn.test(text),
+        task: taskHeaderColumn.test(text),
+      }));
+      const hasStatus = columns.some((column) => column.status);
       let rowIndex = i + 2;
       while (rowIndex < entries.length) {
         const rowEntry = entries[rowIndex]!;
@@ -528,48 +562,53 @@ export function proseLines(
           break;
         if (!nonOperational) {
           const parsedRow = parseTableRow(rowEntry.raw, rowEntry.index);
-          const hasBareBadge = parsedRow.cells.some((cell) => bareBlockerBadge.test(cell.text));
-          const hasBlockerColEntry = parsedRow.cells.some(
-            (cell, idx) =>
-              blockerCols.has(idx) &&
-              cell.text.length > 0 &&
-              !clearTableCell.test(cell.text) &&
-              !isNegatedBlocker(cell.text),
-          );
-          const rowHasDecision = parsedRow.cells.some(
-            (cell) => !!decisionQuestion(cell.text) || explicitDecisionRequest(cell.text),
-          );
-          if ((hasBareBadge || hasBlockerColEntry) && !rowHasDecision && parsedRow.innerRaw) {
+          const cells = parsedRow.cells.map((cell, index) => {
+            const column = columns[index];
+            const statusField = column?.status || column?.blocker;
+            const value = statusField ? badgeText(cell.text) : cell.text;
+            const completed = completedStatus.test(value);
+            const clear = !value || completed || emptyTableCell.test(value);
+            const badge = (!hasStatus || statusField) && bareBlockerBadge.test(value);
+            const blocker = badge || (column?.blocker && !clear && !isNegatedBlocker(value));
+            const decision = !!decisionQuestion(cell.text) || explicitDecisionRequest(cell.text);
+            return { ...cell, column, completed, clear, badge, blocker, decision };
+          });
+          // A note may contain a link, a closed request or an unrelated negation.
+          // Fall back to the safe cells rather than losing a positive status.
+          const quotedRow =
+            cells.some((cell) => cell.blocker) &&
+            !cells.some((cell) => cell.decision) &&
             emitTableBlocker(parsedRow.innerRaw, parsedRow.innerOffset);
-          } else {
-            for (let c = 0; c < parsedRow.cells.length; c++) {
-              const cell = parsedRow.cells[c]!;
-              if (!cell.text || clearTableCell.test(cell.text)) continue;
-              const nextCell = parsedRow.cells[c + 1];
-              if (
-                nextCell &&
-                bareBlockerBadge.test(nextCell.text) &&
-                !decisionQuestion(cell.text) &&
-                !explicitDecisionRequest(cell.text)
-              ) {
+          if (!quotedRow) {
+            const completedRow = cells.some((cell) => cell.column?.status && cell.completed);
+            for (let c = 0; c < cells.length; c++) {
+              const cell = cells[c]!;
+              if (cell.clear) continue;
+              const nextCell = cells[c + 1];
+              if (nextCell?.badge && !cell.decision) {
                 const spanRaw = rowEntry.raw.slice(
                   cell.offset - rowEntry.index,
                   nextCell.offset - rowEntry.index + nextCell.raw.length,
                 );
-                emitTableBlocker(spanRaw, cell.offset);
-                c++;
-                continue;
+                if (emitTableBlocker(spanRaw, cell.offset)) {
+                  c++;
+                  continue;
+                }
               }
-              if (
-                bareBlockerBadge.test(cell.text) ||
-                (blockerCols.has(c) &&
-                  !decisionQuestion(cell.text) &&
-                  !explicitDecisionRequest(cell.text))
-              ) {
+              if (cell.blocker && !cell.decision) {
                 emitTableBlocker(cell.raw, cell.offset);
                 continue;
               }
-              emitSentences(cell.raw, cell.offset, cell.offset + cell.raw.length, todo, false);
+              // A subject names the row. Its status and action cells carry the work.
+              if (hasStatus && cell.column?.subject && !cell.decision) continue;
+              emitSentences(
+                cell.raw,
+                cell.offset,
+                cell.offset + cell.raw.length,
+                todo && !!cell.column?.task,
+                false,
+                completedRow && !cell.column?.task,
+              );
             }
           }
         }

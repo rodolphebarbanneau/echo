@@ -6,6 +6,7 @@ import {
   ReportItemSelection,
   isReportDecision,
   OrchestratorProfile,
+  PendingReportCursor,
   RootBudgets,
   RootModelOverride,
   profileFromSelection,
@@ -41,6 +42,7 @@ const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeRootModel = Schema.decodeUnknownSync(RootModelOverride);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 const isReportItemSelection = Schema.is(ReportItemSelection);
+const isPendingCursor = Schema.is(PendingReportCursor);
 
 interface OrchestratorServices {
   readonly gateway: T3Gateway;
@@ -250,23 +252,35 @@ export function createOrchestratorHandlers({
         payload.actionId === undefined
           ? undefined
           : store.actions.getAction(requireRpcString(payload, "actionId") as ActionId);
+      const { pendingCursor } = payload;
+      const resultId =
+        payload.resultId === undefined ? undefined : requireRpcString(payload, "resultId");
       if (
         action === null ||
         (action &&
-          (action.spaceId !== spaceId ||
-            !isReportDecision(action) ||
-            payload.resultId !== undefined)) ||
-        (payload.includePending === true && action?.status !== "resolved")
+          (action.spaceId !== spaceId || !isReportDecision(action) || resultId !== undefined)) ||
+        (payload.includePending !== undefined && typeof payload.includePending !== "boolean") ||
+        (payload.includePending === true &&
+          (action?.status !== "resolved" ||
+            (action.threadId &&
+              (!action.environmentId ||
+                store.resolveThreadSpace(action.environmentId, action.threadId) !== spaceId)))) ||
+        (pendingCursor !== undefined &&
+          (payload.includePending !== true ||
+            !isPendingCursor(pendingCursor) ||
+            pendingCursor.spaceId !== spaceId ||
+            pendingCursor.actionId !== action?.id))
       )
         throw new EchoRpcError({
           code: "invalid_input",
           reason: "Choose a report decision in this Space.",
         });
-      const results = inbox.activity(
+      const { results, nextPendingCursor } = inbox.activityPage(
         spaceId,
-        typeof payload.resultId === "string" ? payload.resultId : undefined,
+        resultId,
         action,
         payload.includePending === true,
+        pendingCursor,
       );
       const canChangeMode = permissions.forWork(user, spaceId);
       const workers = store.activeWorkers(spaceId).flatMap((t) => {
@@ -315,6 +329,7 @@ export function createOrchestratorHandlers({
       return {
         workers,
         results,
+        ...(payload.includePending === true ? { nextPendingCursor } : {}),
         ...(action?.status === "open" || action?.status === "snoozed"
           ? inbox.reportDecisionSnapshot(action, results)
           : {}),

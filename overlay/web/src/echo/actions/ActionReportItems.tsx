@@ -1,18 +1,19 @@
-import { useReportAccess } from "./recoverySubjects";
+import { useRecoveryAccess } from "./recoverySubjects";
 import {
   ECHO_RPC_METHODS,
+  PENDING_REPORT_PAGE_SIZE,
   isReportDecision,
-  workerThreadTitle,
   type Action,
   type OrchestratorWork,
+  type PendingReportCursor,
   type ReportItemSelection,
-  type WorkerResult,
 } from "@echo/contracts";
 import { ListChecksIcon, RotateCcwIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { canBeginAction } from "./ActionView.logic";
 import { useRecoveryDecision } from "./RecoveryDecision";
-import { useEcho, type EchoContextValue } from "../EchoProvider";
+import { useEcho } from "../EchoProvider";
+import { useDecisionReports, type ReportClient } from "./useDecisionReports";
 import { useCanOperateAutomation } from "../orchestrator/AutomationControls";
 import { itemProgress } from "../orchestrator/work";
 import {
@@ -36,6 +37,7 @@ import {
   decisionReports,
   formatReportItemDecisionLabel,
   isOrdinaryReviewDecision,
+  labelDecisionReports,
   reportItemKey,
   reportsForChoice,
   selectedItems,
@@ -50,71 +52,26 @@ type Submit = (
   commit?: ReportCommit,
 ) => Promise<boolean>;
 
-type ReportClient = Pick<
-  EchoContextValue,
-  "activeHostEnvironmentId" | "status" | "state" | "rpc" | "mutate"
-> &
-  Partial<Pick<EchoContextValue, "refreshSnapshot">>;
-
-function useReports(client: ReportClient, action: Action | null, includePending = false) {
-  const { activeHostEnvironmentId, rpc, status } = client;
-  const access = useReportAccess(client.state, action);
-  const [version, setVersion] = useState(0);
-  const [data, setData] = useState<{
-    key: string;
-    access: typeof access;
-    results: readonly WorkerResult[] | null;
-  }>();
-  const actionId = action?.id;
-  const spaceId = action?.spaceId;
-  const key = JSON.stringify([
-    activeHostEnvironmentId,
-    spaceId,
-    actionId,
-    action?.status,
-    action?.createdAt,
-    action?.resolvedAt,
-    action?.resolution?.optionId,
-    action?.resolution?.stopItems,
-    includePending,
-    version,
-  ]);
-  const connected = status === "connected" && !!activeHostEnvironmentId;
-  useEffect(() => {
-    if (!spaceId || !actionId || !connected) return;
-    let disposed = false;
-    void rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, {
-      spaceId,
-      actionId,
-      ...(includePending ? { includePending: true } : {}),
-    }).then(
-      ({ results }) => {
-        if (!disposed) setData({ key, access, results });
-      },
-      () => {
-        if (!disposed) setData({ key, access, results: null });
-      },
-    );
-    return () => {
-      disposed = true;
-    };
-  }, [access, actionId, connected, includePending, key, rpc, spaceId]);
-  const results =
-    connected && data?.key === key && data.access === access ? data.results : undefined;
-  return {
-    results: results ?? [],
-    loading: !!action && connected && results === undefined,
-    error: !!action && (!connected || results === null),
-    reload: () => setVersion((previous) => previous + 1),
-  };
-}
-
 interface OptionChoice {
   readonly key: string;
   readonly optionId: string;
   readonly phase: "checking" | "ready" | "saving" | "refreshing" | "submitting";
-  readonly work?: OrchestratorWork;
+  readonly work?: OrchestratorWork | undefined;
+  readonly access: number;
   readonly afterFailure?: boolean;
+}
+
+async function readDecisionLinks(
+  rpc: ReportClient["rpc"],
+  spaceId: Action["spaceId"],
+  actionId: Action["id"],
+) {
+  try {
+    return await rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, { spaceId, actionId });
+  } catch {
+    // A failed read requires an explicit retry or an answer without any stops.
+    return undefined;
+  }
 }
 
 interface DecisionOptions {
@@ -158,6 +115,8 @@ export function useHostReportDecision(
       : null;
   const [historyVersion, setHistoryVersion] = useState(0);
   const pending = eligible?.status === "open" && canOperate ? eligible : null;
+  const connected = client.status === "connected" && !!client.activeHostEnvironmentId;
+  const access = useRecoveryAccess(client.state, !!pending && connected);
   const key = JSON.stringify([
     client.activeHostEnvironmentId,
     canOperate,
@@ -179,9 +138,9 @@ export function useHostReportDecision(
   const current = choice?.key === key ? choice : undefined;
   const option = current && pending?.options.find((o) => o.id === current.optionId);
   const request = useRef<OptionChoice | null>(null);
-  const latest = useRef({ echo: client, disabled, submit, validateRule });
+  const latest = useRef({ echo: client, disabled, submit, validateRule, access });
   useLayoutEffect(() => {
-    latest.current = { echo: client, disabled, submit, validateRule };
+    latest.current = { echo: client, disabled, submit, validateRule, access };
     if (disabled && request.current?.phase === "checking") request.current = null;
   });
   useLayoutEffect(() => {
@@ -230,25 +189,22 @@ export function useHostReportDecision(
     const checking: OptionChoice = {
       key,
       optionId,
+      access: latest.current.access,
       phase: afterFailure ? "refreshing" : "checking",
       afterFailure,
     };
     show(checking);
-    let work: OrchestratorWork | undefined;
     const { rpc, status, activeHostEnvironmentId } = latest.current.echo;
-    if (status === "connected" && activeHostEnvironmentId) {
-      try {
-        work = await rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, {
-          spaceId: target.spaceId,
-          actionId: target.id,
-        });
-      } catch {
-        // The person can explicitly retry or save an answer without stopping anything.
-      }
-    }
+    let work =
+      status === "connected" && activeHostEnvironmentId
+        ? await readDecisionLinks(rpc, target.spaceId, target.id)
+        : undefined;
     if (request.current !== checking) return;
     const fresh = latest.current;
     if (!afterFailure && fresh.disabled) return close();
+    // Other workers can change access during this lookup. Keep the dialog
+    // open but never preview or implicitly submit from an outdated grant.
+    if (checking.access !== fresh.access) work = undefined;
     const ready: OptionChoice = { ...checking, phase: "ready", ...(work ? { work } : {}) };
     if (
       work &&
@@ -261,8 +217,29 @@ export function useHostReportDecision(
     show(ready);
   }
 
+  // An unrelated assignment can also change the access snapshot. Recheck
+  // without dropping checks or treating an empty refresh as consent to save.
+  const stale =
+    current?.phase === "ready" && current.access !== access && connected ? current : null;
+  const actionId = pending?.id;
+  const spaceId = pending?.spaceId;
+  const { rpc } = client;
+  useEffect(() => {
+    if (!stale || !actionId || !spaceId) return;
+    let disposed = false;
+    void readDecisionLinks(rpc, spaceId, actionId).then((work) => {
+      if (disposed || request.current !== stale || latest.current.access !== access) return;
+      const refreshed = { ...stale, access, work };
+      request.current = refreshed;
+      setChoice(refreshed);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [access, actionId, rpc, spaceId, stale]);
+
   const reports =
-    current?.work && pending && client.status === "connected"
+    current?.work && current.access === access && pending && client.status === "connected"
       ? reportsForChoice(client.state, pending, current.work)
       : null;
   const receiptKey = JSON.stringify([
@@ -327,7 +304,7 @@ export function useHostReportDecision(
           reports={reports ?? []}
           disabled={disabled || current.phase === "saving" || client.status !== "connected"}
           saving={current.phase === "saving"}
-          loading={current.phase === "refreshing"}
+          loading={current.phase === "refreshing" || !!stale}
           retry={
             reports === null
               ? () => {
@@ -363,19 +340,26 @@ export function ReportHistory({
   readonly onChanged?: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [other, setOther] = useState(false);
+  // Null is linked history. For other work, keep only the boundaries, never
+  // cached report content. Going back rechecks ownership and current revisions.
+  const [pages, setPages] = useState<readonly PendingReportCursor[] | null>(null);
+  const other = pages !== null;
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [submitted, setSubmitted] = useState(0);
-  const reports = useReports(client, open ? action : null, other);
+  const reports = useDecisionReports(client, open ? action : null, {
+    includePending: other,
+    pendingCursor: pages?.at(-1),
+  });
+  const next = reports.next;
   const optionId = action.resolution?.optionId;
   const option = action.options.find((item) => item.id === optionId);
   if (!option) return null;
-  const toggleOther = () => {
+  const changePage = (next: readonly PendingReportCursor[] | null) => {
     // A quick round trip can return to the same key before the other read
     // finishes. Each visit needs its own revision of the report.
     reports.reload();
-    setOther((current) => !current);
+    setPages(next);
   };
   const control = async (operation: "stop" | "restart", selection: ReportItemSelection) => {
     if (submitting.current || !canOperate) return;
@@ -391,7 +375,7 @@ export function ReportHistory({
       });
       setSubmitted((count) => count + 1);
       onChanged?.();
-      setOther(false);
+      setPages(null);
       toastManager.add({
         title:
           operation === "restart"
@@ -439,12 +423,22 @@ export function ReportHistory({
           disabled={busy || !canOperate}
           saving={busy}
           loading={reports.loading}
-          retry={reports.error ? reports.reload : undefined}
-          toggleOther={canOperate ? toggleOther : undefined}
+          retry={reports.error ? reports.retry : undefined}
+          toggleOther={canOperate ? () => changePage(other ? null : []) : undefined}
           other={other}
+          paging={
+            pages
+              ? {
+                  number: pages.length + 1,
+                  olderHost: reports.olderHost,
+                  previous: pages.length ? () => changePage(pages.slice(0, -1)) : null,
+                  next: next ? () => changePage([...pages, next]) : null,
+                }
+              : undefined
+          }
           close={() => {
             setOpen(false);
-            setOther(false);
+            setPages(null);
           }}
           onSubmit={(selection) => {
             if (selection[0]) void control("stop", selection[0]);
@@ -466,6 +460,7 @@ export function ReportItemsDialog({
   retry,
   afterFailure = false,
   toggleOther,
+  paging,
   other,
   close,
   onSubmit,
@@ -480,6 +475,14 @@ export function ReportItemsDialog({
   readonly retry?: (() => void) | undefined;
   readonly afterFailure?: boolean;
   readonly toggleOther?: (() => void) | undefined;
+  readonly paging?:
+    | {
+        readonly number: number;
+        readonly olderHost: boolean;
+        readonly previous: (() => void) | null;
+        readonly next: (() => void) | null;
+      }
+    | undefined;
   readonly other?: boolean;
   readonly close: () => void;
   readonly onSubmit: (selection: readonly ReportItemSelection[]) => void;
@@ -545,13 +548,24 @@ export function ReportItemsDialog({
               </div>
             )}
             {toggleOther && (
-              <Button variant="outline" size="sm" disabled={stop || disabled} onClick={toggleOther}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={checked.size > 0 || disabled}
+                onClick={toggleOther}
+              >
                 {other ? "Back to linked items" : "Show other pending items in this Space"}
               </Button>
             )}
             {history && reports.length > 1 && (
               <p className="text-xs text-muted-foreground">
                 Select items from one report at a time.
+              </p>
+            )}
+            {paging?.olderHost && (
+              <p role="status" className="text-xs text-muted-foreground">
+                This host shows up to {PENDING_REPORT_PAGE_SIZE} reports. Update the host to browse
+                older work.
               </p>
             )}
             {!history && !loading && !retry && available.size > 0 && (
@@ -588,29 +602,34 @@ export function ReportItemsDialog({
               </p>
             ) : reports.length === 0 ? (
               <p role="status" className="text-muted-foreground">
-                {other ? "No other pending items." : "No items are linked to this decision."}
+                {paging?.next
+                  ? "No items on this page are available. Check older reports."
+                  : paging?.previous
+                    ? "No older items are still pending."
+                    : other
+                      ? "No other pending items."
+                      : "No items are linked to this decision."}
               </p>
             ) : (
-              reports.map((report) => (
+              labelDecisionReports(reports).map(({ report, heading, time, items }) => (
                 <fieldset key={report.id} className="min-w-0 space-y-2 border-t border-border pt-2">
-                  <legend className="mb-1 text-xs font-medium text-muted-foreground">
-                    {workerThreadTitle(report.title, report.threadId) ?? "Worker report"} ·{" "}
-                    <time dateTime={report.completedAt}>
-                      {new Date(report.completedAt).toLocaleString()}
-                    </time>
+                  <legend className="mb-1 text-xs font-medium text-muted-foreground wrap-anywhere">
+                    {heading} · <time dateTime={report.completedAt}>{time}</time>
                   </legend>
-                  {report.items.map((item) => {
+                  {items.map(({ item, text, label }) => {
                     const key = reportItemKey(report, item);
                     const restart = canRestartItem(action, item);
                     const canStop = canStopItem(action, item);
                     const blocked =
-                      history && stop && selection !== null && selection[0]?.resultId !== report.id;
+                      history &&
+                      checked.size > 0 &&
+                      (outdated || selection?.[0]?.resultId !== report.id);
                     return (
                       <div key={key} className="space-y-1">
                         <label className="flex items-start gap-2">
                           {canStop && (
                             <Checkbox
-                              aria-label={item.text}
+                              aria-label={label}
                               className="mt-0.5"
                               disabled={locked || blocked}
                               checked={checked.has(key)}
@@ -622,14 +641,14 @@ export function ReportItemsDialog({
                               }}
                             />
                           )}
-                          <span>
+                          <span className="wrap-anywhere">
                             <span className="text-xs text-muted-foreground">
                               {item.kind === "task" ? "Task" : "Blocker"} ·{" "}
                             </span>
-                            {item.text}
+                            {text}
                           </span>
                         </label>
-                        {history && !canStop && !item.userDecisions?.length && (
+                        {history && !canStop && !restart && (
                           <p className="text-xs text-muted-foreground">
                             {item.disposition?.kind === "blocked" &&
                             item.disposition.reference !== action.id
@@ -661,8 +680,8 @@ export function ReportItemsDialog({
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={locked || stop}
-                            aria-label={`Restart ${item.text}`}
+                            disabled={locked || checked.size > 0}
+                            aria-label={`Restart ${label}`}
                             onClick={() =>
                               onRestart({
                                 resultId: report.id,
@@ -694,8 +713,9 @@ export function ReportItemsDialog({
               </div>
             ) : !loading && !retry && !selection ? (
               <p role="alert" className="text-xs text-warning-foreground">
-                Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By
-                you.
+                {history
+                  ? "Select up to 256 items from one report at a time."
+                  : "Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By you."}
               </p>
             ) : (
               afterFailure &&
@@ -709,6 +729,29 @@ export function ReportItemsDialog({
           </div>
         </DialogPanel>
         <DialogFooter>
+          {paging && (paging.previous || paging.next) && (
+            <nav aria-label="Pending reports" className="mr-auto flex flex-wrap items-center gap-2">
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!paging.previous || disabled || checked.size > 0}
+                onClick={paging.previous ?? undefined}
+              >
+                Newer
+              </Button>
+              <span role="status" className="text-xs text-muted-foreground">
+                Page {paging.number}
+              </span>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!paging.next || locked || checked.size > 0}
+                onClick={paging.next ?? undefined}
+              >
+                Older reports
+              </Button>
+            </nav>
+          )}
           <DialogClose
             render={
               <Button variant="outline" disabled={saving}>

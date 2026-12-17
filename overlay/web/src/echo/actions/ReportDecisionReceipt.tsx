@@ -1,25 +1,11 @@
-import { useReportAccess } from "./recoverySubjects";
-import {
-  ECHO_RPC_METHODS,
-  isReportDecision,
-  type Action,
-  type OrchestratorWork,
-  type WorkerResult,
-} from "@echo/contracts";
-import { useEffect, useState } from "react";
-import type { EchoContextValue } from "../EchoProvider";
+import { isReportDecision, type Action } from "@echo/contracts";
+import { useDecisionReports, type ReportClient } from "./useDecisionReports";
 import { Button, RelativeTime } from "../t3";
 import {
   buildSavedDecisionReceipt,
   decisionReports,
   type PendingDecisionPreview,
 } from "./reportItems";
-
-export type ReportReceiptClient = Pick<
-  EchoContextValue,
-  "activeHostEnvironmentId" | "status" | "state" | "rpc" | "mutate"
-> &
-  Partial<Pick<EchoContextValue, "refreshSnapshot">>;
 
 export function OrdinaryReviewImpact({
   action,
@@ -83,6 +69,7 @@ export function PendingDecisionPreviewBlock({
 }) {
   return (
     <div
+      role="region"
       aria-label="Decision preview"
       className="space-y-1.5 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs"
     >
@@ -95,9 +82,26 @@ export function PendingDecisionPreviewBlock({
         <p className="wrap-anywhere">
           <strong className="font-medium text-foreground">Work</strong> · {preview.work}
         </p>
-        <p aria-live="polite" className="wrap-anywhere">
+        <p aria-live="polite" aria-atomic="true" className="wrap-anywhere">
           <strong className="font-medium text-foreground">Follow-ups</strong> · {preview.followUps}
         </p>
+        {preview.more && (
+          <details>
+            <summary className="cursor-pointer font-medium text-foreground">
+              Review {preview.more.length} more follow-ups
+            </summary>
+            <ul className="mt-1 space-y-0.5">
+              {preview.more.map(({ key, label, stop }) => (
+                <li key={key} className="wrap-anywhere">
+                  <strong className="font-medium text-foreground">
+                    {stop ? "Stop" : "Leave eligible"}
+                  </strong>{" "}
+                  · {label}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </div>
     </div>
   );
@@ -108,74 +112,29 @@ export function HostReportDecisionReceipt({
   action,
   version = 0,
 }: {
-  readonly client: ReportReceiptClient;
+  readonly client: ReportClient;
   readonly action: Action;
   readonly version?: number;
 }) {
-  const { activeHostEnvironmentId, rpc, status, state } = client;
+  const { state } = client;
   const needsLookup =
     isReportDecision(action) &&
     !!action.spaceId &&
     state.spaces.get(action.spaceId)?.status !== "archived";
-  const access = useReportAccess(state, needsLookup ? action : null);
-  const [reloadTick, setReloadTick] = useState(0);
-  const [data, setData] = useState<{
-    readonly key: string;
-    readonly access: typeof access;
-    readonly results: readonly WorkerResult[] | null;
-  }>();
-  const actionId = needsLookup ? action.id : undefined;
-  const spaceId = needsLookup ? action.spaceId : undefined;
-  const key = JSON.stringify([
-    activeHostEnvironmentId,
-    spaceId,
-    actionId,
-    action.status,
-    action.createdAt,
-    action.resolvedAt,
-    action.resolution?.optionId,
-    action.resolution?.stopItems,
-    version,
-    reloadTick,
-  ]);
-  const connected = status === "connected" && !!activeHostEnvironmentId;
-
-  useEffect(() => {
-    if (!needsLookup || !spaceId || !actionId || !connected) return;
-    let disposed = false;
-    void rpc<OrchestratorWork>(ECHO_RPC_METHODS.orchestratorWork, {
-      spaceId,
-      actionId,
-    }).then(
-      ({ results }) => {
-        if (!disposed) setData({ key, access, results });
-      },
-      () => {
-        if (!disposed) setData({ key, access, results: null });
-      },
-    );
-    return () => {
-      disposed = true;
-    };
-  }, [access, actionId, connected, key, needsLookup, rpc, spaceId]);
-
-  const results =
-    connected && data?.key === key && data.access === access ? data.results : undefined;
-  const lookup = !needsLookup
-    ? "not_needed"
-    : !connected || results === null
-      ? "error"
-      : results === undefined
-        ? "loading"
-        : "ready";
-  const visibleReports =
-    lookup === "ready" && results ? decisionReports(state, action, results) : [];
+  const { results, loading, error, connected, reload } = useDecisionReports(
+    client,
+    needsLookup ? action : null,
+    { revision: version },
+  );
+  const lookup = !needsLookup ? "not_needed" : loading ? "loading" : error ? "error" : "ready";
+  const visibleReports = lookup === "ready" ? decisionReports(state, action, results) : [];
   const receipt = buildSavedDecisionReceipt({
     action,
     reports: visibleReports,
     lookup,
   });
   if (!receipt) return null;
+  const retry = connected ? reload : client.retryConnection;
 
   return (
     <section
@@ -202,6 +161,7 @@ export function HostReportDecisionReceipt({
                   {item.kind === "task" ? "Task" : "Blocker"} ·{" "}
                 </span>
                 {item.text}
+                <span className="text-muted-foreground"> · {item.reportTitle}</span>
               </p>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
                 <span>
@@ -233,10 +193,12 @@ export function HostReportDecisionReceipt({
       {receipt.unstoppedLinkedItems.length > 0 && (
         <div className="space-y-1 border-t border-border/60 pt-2 text-2xs text-muted-foreground">
           <p className="font-medium text-foreground">Other linked follow-ups</p>
-          <ul className="space-y-0.5">
+          <ul aria-label="Other linked follow-ups" className="space-y-0.5">
             {receipt.unstoppedLinkedItems.map((item) => (
               <li key={item.key} className="wrap-anywhere">
-                {item.kind === "task" ? "Task" : "Blocker"} · {item.text} · {item.status}
+                {item.kind === "task" ? "Task" : "Blocker"} ·{" "}
+                <span className="text-foreground">{item.text}</span> · {item.reportTitle} ·{" "}
+                {item.status}
               </li>
             ))}
           </ul>
@@ -247,10 +209,14 @@ export function HostReportDecisionReceipt({
           role="status"
           className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2 text-2xs text-warning-foreground"
         >
-          <span className="wrap-anywhere">{receipt.statusNotice}</span>
-          {receipt.lookupState === "error" && (
-            <Button size="xs" variant="outline" onClick={() => setReloadTick((tick) => tick + 1)}>
-              Retry
+          <span className="wrap-anywhere">
+            {connected
+              ? receipt.statusNotice
+              : "Reconnect to check the current status of follow-ups."}
+          </span>
+          {receipt.lookupState === "error" && retry && (
+            <Button size="xs" variant="outline" onClick={() => void retry()}>
+              {connected ? "Retry" : "Reconnect"}
             </Button>
           )}
         </div>

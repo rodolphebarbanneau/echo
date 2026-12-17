@@ -4,6 +4,16 @@ All notable changes to Echo are documented in this file.
 
 ## Unreleased
 
+## [0.1.0-alpha.18] - 2026-12-17
+
+### Worker reports and saved decisions
+
+- Fixed English and French status tables that hid real blockers when the columns included both **Case** and **Note**. Scoring grids and fictional examples stay out of the queue. [#46](https://github.com/rodolphebarbanneau/echo/issues/46)
+- Under **Actions → By you**, browse past the first 80 pending reports in a Space. Stop items from one report at a time without changing your original answer. Update the workspace host and reload connected clients to see older reports. [#47](https://github.com/rodolphebarbanneau/echo/issues/47)
+- When two follow-ups share a name, the preview and saved receipt identify the source report for each. Echo rechecks access after reconnecting and keeps your selections for unchanged items. [#48](https://github.com/rodolphebarbanneau/echo/issues/48)
+
+[Manage follow-ups](docs/actions.mdx) · [Upgrade Echo](docs/upgrade.mdx)
+
 ## [0.1.0-alpha.17] - 2026-12-17
 
 ### Decisions and notifications

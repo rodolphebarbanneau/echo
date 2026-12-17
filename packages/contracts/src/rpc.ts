@@ -75,7 +75,7 @@ import {
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
-import { OrchestratorWork } from "./orchestratorWork.ts";
+import { OrchestratorWork, PendingReportCursor } from "./orchestratorWork.ts";
 import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
 import {
   LearnedRule,
@@ -965,6 +965,7 @@ export const EchoRpcs = RpcGroup.make(
       resultId: Schema.optionalKey(TrimmedNonEmptyString),
       actionId: Schema.optionalKey(ActionId),
       includePending: Schema.optionalKey(Schema.Boolean),
+      pendingCursor: Schema.optionalKey(PendingReportCursor),
     }),
     success: OrchestratorWork,
     error: EchoRpcError,
