@@ -670,6 +670,7 @@ export async function verifyStepAnswers(
   assert.equal(saved.ok, true, JSON.stringify(saved.error));
   assert.deepEqual(saved.result.resolution, {
     answers: { split: "15% traffic", soak_minutes: "30m", auto_promote: "no" },
+    locale: "en",
   });
   console.log(
     "Verified Orbit and standard custom answers and the saved response for all three steps.",
