@@ -83,10 +83,12 @@ const isEchoRpcError = Schema.is(EchoRpcError);
 const REPORT_CONTROLS = new Set<EchoRpcMethod>([
   ECHO_RPC_METHODS.orchestratorControlReportItems,
   ECHO_RPC_METHODS.orchestratorRestartReportItems,
+  ECHO_RPC_METHODS.orchestratorDismissExtraction,
 ]);
 
 const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
-  ...REPORT_CONTROLS,
+  ECHO_RPC_METHODS.orchestratorControlReportItems,
+  ECHO_RPC_METHODS.orchestratorRestartReportItems,
   ECHO_RPC_METHODS.actionsResolve,
   ECHO_RPC_METHODS.actionsReopen,
   ECHO_RPC_METHODS.actionsDismiss,
@@ -240,6 +242,7 @@ export class OrchestrationEngine {
         // A worker can ask or finish while the native launch RPC is in flight.
         this.reconcileLaunch(spaceId, environmentId, threadId);
       },
+      (...args) => this.wakeDispatcher.inbox.operationSource(...args),
     );
     this.evidence = new EvidenceResolver(this.gateway);
     this.orchestratorThreads = new OrchestratorThreads(this.host, this.store);
@@ -446,6 +449,7 @@ export class OrchestrationEngine {
       }),
       ...createActionHandlers({
         store: this.store,
+        operations: this.mcpServer.operations,
         host: this.host,
         ensureOrchestratorThread: this.ensureOrchestratorThreadInternal.bind(this),
         mirror: this.mirror,

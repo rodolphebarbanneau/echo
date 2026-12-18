@@ -25,7 +25,8 @@ import {
 import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
 import type { GatewayThreadShell, GatewayWorkerRun, T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
-import { nowIso } from "../time.ts";
+import { isoAt, nowIso } from "../time.ts";
+import { decisionState } from "./WorkerDependencies.ts";
 
 const ADMIN_USER: EchoAuthenticatedUser = {
   sessionId: "sess_admin",
@@ -395,6 +396,728 @@ function createWaitHarness(options?: {
     settleAnyInFlight,
   };
 }
+
+describe("task-bound approval and delegation", () => {
+  const prompt = "Run the integration tests.";
+  type Harness = ReturnType<typeof createWaitHarness>;
+  type Task = { resultId: string; itemId: string };
+  const seed = (h: Harness, spaceId: SpaceId, name: string) => {
+    const threadId = ("parent_" + name) as ThreadId;
+    h.registerWorkerThread(spaceId, threadId);
+    const resultId = h.captureReport({
+      spaceId,
+      threadId,
+      runId: ("run_" + name) as RunId,
+      title: name,
+      reply: reportText([prompt, "Check the staging deployment."]),
+    });
+    const [first, second] = h.engine.wakeDispatcher.inbox
+      .read(spaceId, resultId)
+      .items.filter((i) => i.kind === "task");
+    return {
+      threadId,
+      first: { resultId, itemId: first!.id },
+      second: { resultId, itemId: second!.id },
+    };
+  };
+  const tools = (h: Harness, spaceId: SpaceId) => ({
+    choose: (task: Task, idempotencyKey?: string) =>
+      h.callTool(spaceId, "echo_launch_thread", {
+        ...task,
+        purpose: "work",
+        prompt,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      }) as Promise<{ outcome: string; actionId: ActionId; operationId: EffectId }>,
+    source: (actionId: ActionId) =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsApprovalSource, { actionId }),
+    launch: (task?: Task, message = prompt) =>
+      h.callTool(spaceId, "echo_launch_thread", {
+        environmentId: MASTER_ENV,
+        projectId: PROJECT_ID,
+        purpose: "work",
+        prompt: message,
+        ...task,
+      }) as Promise<{ outcome: string; actionId: ActionId; effectId: EffectId }>,
+    inspect: (operationId: string) => h.callTool(spaceId, "echo_read_operation", { operationId }),
+    resolve: (actionId: ActionId, optionId = "approve") =>
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        resolution: { optionId },
+      }) as Promise<{ deliveryId: EffectId }>,
+    account: (task: Task, reference: string, outcome = "delegated") =>
+      h.callTool(spaceId, "echo_account_item", {
+        ...task,
+        reference,
+        outcome,
+        revision: h.engine.wakeDispatcher.inbox.read(spaceId, task.resultId).revision,
+        reason: "The integration tests are assigned to a separate worker.",
+      }),
+  });
+
+  it.each([true, false])(
+    "keeps identical requests separate through approval, capture and restart (late run: %s)",
+    async (late) => {
+      const h = createWaitHarness({ omitLaunchRunId: late });
+      const { id: spaceId } = await h.makeSpace();
+      const { engine } = h;
+      engine.store.updatePolicy("test", spaceId, { handleSmallThings: false });
+      const { first, second } = seed(h, spaceId, "one");
+      const other = seed(h, spaceId, "two");
+      const t = tools(h, spaceId);
+      const gate = Promise.withResolvers<void>();
+      if (late) {
+        const propose = engine.executor.proposeAutomatedEffect.bind(engine.executor);
+        vi.spyOn(engine.executor, "proposeAutomatedEffect").mockImplementationOnce(
+          async (input) => {
+            await gate.promise;
+            return propose(input);
+          },
+        );
+      }
+      const [initial, concurrent] = await Promise.all([t.launch(first), t.launch(first)]);
+      expect(initial.effectId).toBe(concurrent.effectId);
+      if (late) {
+        expect(initial.outcome).toBe("queued");
+        gate.resolve();
+        await expect
+          .poll(() => t.inspect(initial.effectId))
+          .toMatchObject({ state: "needs_approval" });
+      }
+      const original = await t.launch(first);
+      expect(original).toMatchObject({ outcome: "needs_approval", effectId: initial.effectId });
+      const sameReport = await t.launch(second);
+      const another = await t.launch(other.first);
+      const unbound = await t.launch();
+      expect(h.executedEffects).toHaveLength(0);
+      await expect(t.source(original.actionId)).resolves.toMatchObject({
+        itemId: first.itemId,
+        title: "one",
+        task: prompt,
+        runId: "run_one",
+      });
+      await expect(t.source(sameReport.actionId)).resolves.toMatchObject({
+        itemId: second.itemId,
+        title: "one",
+        task: "Check the staging deployment.",
+      });
+      await expect(t.source(another.actionId)).resolves.toMatchObject({
+        title: "two",
+        task: prompt,
+      });
+      await expect(t.source(unbound.actionId)).resolves.toBeNull();
+      expect(JSON.stringify(engine.store.actions.getAction(sameReport.actionId))).not.toContain(
+        "Check the staging deployment.",
+      );
+      for (const receipt of [original, sameReport, another, unbound]) {
+        expect(engine.store.actions.getAction(receipt.actionId)).toMatchObject({
+          sourceRef: receipt.effectId,
+          status: "open",
+        });
+      }
+      await expect(t.launch(first, "Different prompt")).rejects.toThrow("different request");
+      const { deliveryId } = await t.resolve(original.actionId);
+      const after = await t.launch(other.second);
+      const approvals = [original, sameReport, another, unbound, after];
+      expect(new Set(approvals.map((op) => op.actionId)).size).toBe(5);
+      expect(after.outcome).toBe("needs_approval");
+      expect(engine.store.actions.getAction(after.actionId)).toMatchObject({
+        sourceRef: after.effectId,
+        status: "open",
+      });
+      const executed = {
+        outcome: "executed",
+        operationId: original.effectId,
+        effectId: deliveryId,
+        actionId: original.actionId,
+      };
+      await expect
+        .poll(() => t.inspect(original.effectId))
+        .toMatchObject({ state: "executed", result: executed });
+      await expect(t.inspect(deliveryId)).resolves.toMatchObject({
+        state: "executed",
+        result: executed,
+      });
+      await expect(t.launch(first)).resolves.toMatchObject(executed);
+      await expect(
+        h.callTool(spaceId, "echo_read_action", { actionId: original.actionId }),
+      ).resolves.toMatchObject({
+        action: {
+          operation: { operationId: original.effectId, effectId: deliveryId, state: "executed" },
+        },
+      });
+      const report = await h.callTool(spaceId, "echo_read_worker_result", {
+        resultId: first.resultId,
+      });
+      expect(report.content).toContain(deliveryId);
+      await expect(t.account(first, original.actionId)).rejects.toThrow(
+        "exact resultId and itemId",
+      );
+      await expect(t.account(second, deliveryId)).rejects.toThrow("exact resultId and itemId");
+      await expect(t.account(other.first, original.effectId)).rejects.toThrow(
+        "exact resultId and itemId",
+      );
+      if (late)
+        await expect(t.account(first, original.effectId)).rejects.toThrow(
+          "exact resultId and itemId",
+        );
+      else
+        await expect(t.account(first, original.effectId)).resolves.toMatchObject({
+          disposition: { kind: "delegated", reference: deliveryId },
+        });
+      const threadId = "thr_launched_1" as ThreadId;
+      const runId = (late ? "late_run" : "run_launched_1") as RunId;
+      const latestReply = reportText([]).replace('"partial"', '"completed"');
+      const completedAt = nowIso();
+      const shell = h.makeShell({
+        threadId,
+        status: "completed",
+        latestRunId: runId,
+        latestReply,
+        completedAt,
+      });
+      const run: GatewayWorkerRun = {
+        runId,
+        status: "completed",
+        ordinal: 1,
+        completedAt,
+        latestReply,
+        resultDigest: null,
+        replyTruncated: false,
+        userMessageId: "msg_" + h.executedEffects[0]!.commandId,
+      };
+      Object.assign(engine.gateway, { readWorkerRuns: async () => [run] });
+      await h.setShells([shell]);
+      await h.setShells([{ ...shell, updatedAt: isoAt(Date.parse(shell.updatedAt) + 50) }]);
+      await expect
+        .poll(() =>
+          engine.database.db
+            .prepare("SELECT state,observed_run_id FROM action_delivery WHERE id=?")
+            .get(deliveryId),
+        )
+        .toMatchObject({
+          state: "completed",
+          observed_run_id: runId,
+        });
+      expect(
+        engine.database.db.prepare("SELECT id FROM worker_result WHERE thread_id=?").all(threadId),
+      ).toHaveLength(1);
+      expect(h.executedEffects).toHaveLength(1);
+      engine.stop();
+      const restored = createWaitHarness({ tmpDir: h.tmpDir, keepTmpDir: true });
+      await restored.engine.start();
+      const retry = tools(restored, spaceId);
+      await expect(retry.launch(first)).resolves.toMatchObject(executed);
+      await expect(retry.account(first, deliveryId)).resolves.toMatchObject({
+        disposition: { kind: "delegated", reference: deliveryId },
+      });
+      await expect(retry.account(first, original.effectId)).resolves.toMatchObject({
+        disposition: { reference: deliveryId },
+      });
+      await expect(retry.launch(second)).resolves.toEqual(sameReport);
+      await expect(retry.account(second, deliveryId)).rejects.toThrow("exact resultId and itemId");
+      expect(restored.executedEffects).toHaveLength(0);
+    },
+  );
+
+  it.each([{ note: "No" }, { answers: { unrelated: "stop" } }])(
+    "waits for the explicitly approved run despite incidental text %j",
+    async (context) => {
+      const h = createWaitHarness({ dbPath: ":memory:" });
+      const { id } = await h.makeSpace();
+      const { engine } = h;
+      engine.store.updatePolicy("test", id, { handleSmallThings: false });
+      const { first } = seed(h, id, "blocked");
+      const t = tools(h, id);
+      const { actionId, effectId } = await t.launch(first);
+      await t.account(first, actionId, "blocked");
+      const inbox = engine.wakeDispatcher.inbox;
+      const task = () =>
+        inbox.read(id, first.resultId).items.find((item) => item.id === first.itemId);
+      await expect(
+        engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          actionId,
+          resolution: context,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      expect(task()?.disposition).toMatchObject({ kind: "blocked", reference: actionId });
+      expect(h.executedEffects).toHaveLength(0);
+
+      const { deliveryId } = (await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        resolution: { optionId: "approve", ...context },
+      })) as { deliveryId: EffectId };
+      await expect.poll(() => t.inspect(effectId)).toMatchObject({ state: "executed" });
+      expect(task()?.disposition).toMatchObject({ kind: "blocked", reference: actionId });
+      expect(decisionState(engine.store, id, actionId)).toBe("waiting");
+      h.captureReport({
+        spaceId: id,
+        threadId: "thr_launched_1" as ThreadId,
+        runId: "run_launched_1" as RunId,
+        title: "Test session",
+        reply: reportText([]).replace('"partial"', '"completed"'),
+      });
+      engine.deliveries.reconcile();
+      expect(decisionState(engine.store, id, actionId)).toBe("ready");
+      inbox.recheckAction(engine.store.actions.getAction(actionId)!);
+      await expect(t.account(first, effectId)).resolves.toMatchObject({
+        disposition: { kind: "delegated", reference: deliveryId },
+      });
+      expect(h.executedEffects).toHaveLength(1);
+    },
+  );
+
+  it("requires an explicit choice and a delivery for a legacy operation prerequisite", async () => {
+    const h = createWaitHarness({ dbPath: ":memory:" });
+    const { id } = await h.makeSpace();
+    const { engine } = h;
+    engine.store.updatePolicy("test", id, { handleSmallThings: false });
+    const { first } = seed(h, id, "legacy-answer");
+    const { actionId } = await tools(h, id).launch(first);
+    const resolve = engine.database.db.prepare(
+      `UPDATE action SET dedupe_key='effect:' || space_id || ':' || payload_digest,
+        status='resolved',resolved_by='user',resolution_json=?,resolved_at=? WHERE id=?`,
+    );
+    resolve.run(JSON.stringify({ note: "Proceed" }), nowIso(), actionId);
+    expect(decisionState(engine.store, id, actionId)).toBe("stopped");
+    resolve.run(JSON.stringify({ optionId: "approve" }), nowIso(), actionId);
+    expect(decisionState(engine.store, id, actionId)).toBe("review");
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it("rechecks source assignment even when the report moved back to the same Space", async () => {
+    const h = createWaitHarness({ dbPath: ":memory:" });
+    const space = await h.makeSpace();
+    const other = await h.makeSpace("Other");
+    const { store } = h.engine;
+    store.updatePolicy("test", space.id, { handleSmallThings: false });
+    const { first, second, threadId } = seed(h, space.id, "source");
+    const t = tools(h, space.id);
+    const approval = await t.launch(first);
+    store.addSpaceProject("test", space.id, MASTER_ENV, "second-project" as ProjectId);
+    const selection = await t.choose(second);
+    expect(selection.outcome).toBe("needs_project");
+    await expect(t.source(approval.actionId)).resolves.toMatchObject({ threadId });
+    for (const spaceId of [other.id, space.id]) {
+      store.assignThread("test", {
+        environmentId: MASTER_ENV,
+        threadId,
+        spaceId,
+        mode: "move",
+        expectedRevision: store.getThreadAssignment(MASTER_ENV, threadId)!.revision,
+      });
+      await expect(t.source(approval.actionId)).resolves.toBeNull();
+      expect(store.actions.getAction(selection.actionId)?.status).toBe("expired");
+      await expect(t.inspect(selection.operationId)).rejects.toThrow("Unknown worker operation");
+    }
+    expect(
+      h.engine.database.db
+        .prepare("SELECT state,project_request_json FROM worker_operation WHERE id=?")
+        .get(selection.operationId),
+    ).toMatchObject({ state: "refused", project_request_json: null });
+    await expect(t.resolve(approval.actionId)).rejects.toMatchObject({ code: "conflict" });
+    await expect(t.inspect(approval.effectId)).rejects.toThrow("Unknown worker operation");
+    expect(store.actions.getAction(approval.actionId)?.status).toBe("open");
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it.each([
+    ["launch", "before"],
+    ["message", "before"],
+    ["launch", "after"],
+    ["message", "after"],
+  ] as const)(
+    "guards the approved %s when its source moves away and back %s native dispatch",
+    async (kind, timing) => {
+      const h = createWaitHarness({ dbPath: ":memory:" });
+      const { id } = await h.makeSpace();
+      const other = await h.makeSpace("Other");
+      const { engine } = h;
+      const { store, gateway } = engine;
+      store.updatePolicy("test", id, { handleSmallThings: false });
+      const { first, threadId } = seed(h, id, "moving-source");
+      const recipient = "recipient" as ThreadId;
+      h.registerWorkerThread(id, recipient);
+      const t = tools(h, id);
+      const request = () =>
+        kind === "launch"
+          ? t.launch(first)
+          : h.callTool(id, "echo_send_message", {
+              ...first,
+              environmentId: MASTER_ENV,
+              threadId: recipient,
+              message: prompt,
+            });
+      const { actionId, effectId } = (await request()) as {
+        actionId: ActionId;
+        effectId: EffectId;
+      };
+      const moveSource = () => {
+        for (const spaceId of [other.id, id])
+          store.assignThread("test", {
+            environmentId: MASTER_ENV,
+            threadId,
+            spaceId,
+            mode: "move",
+            expectedRevision: store.getThreadAssignment(MASTER_ENV, threadId)!.revision,
+          });
+      };
+      const dispatch = gateway.executeEffect.bind(gateway);
+      vi.spyOn(gateway, "executeEffect").mockImplementationOnce(async (...args) => {
+        const beforeSend = args[5];
+        beforeSend?.();
+        if (timing === "before") moveSource();
+        beforeSend?.();
+        const result = await dispatch(...args);
+        if (timing === "after") moveSource();
+        return result;
+      });
+      const { deliveryId } = await t.resolve(actionId);
+      const sent = timing === "after";
+      const db = engine.database.db;
+      await expect
+        .poll(() => db.prepare("SELECT state FROM action_delivery WHERE id=?").get(deliveryId))
+        .toMatchObject({ state: sent ? "waiting" : "needs_attention" });
+      await expect(t.source(actionId)).resolves.toBeNull();
+      await expect(t.inspect(effectId)).rejects.toThrow("Unknown worker operation");
+      await expect(request()).rejects.toThrow("No worker report for this Space");
+      await engine.executor.recoverInFlightEffects();
+      engine.mcpServer.operations.recover();
+      engine.deliveries.reconcile(true);
+      expect(
+        db.prepare("SELECT state,effect_id FROM worker_operation WHERE id=?").get(effectId),
+      ).toMatchObject({ state: sent ? "executed" : "unknown", effect_id: deliveryId });
+      expect(
+        db.prepare("SELECT * FROM worker_command_receipt WHERE effect_id=?").all(deliveryId),
+      ).toHaveLength(sent ? 1 : 0);
+      expect(h.executedEffects).toHaveLength(sent ? 1 : 0);
+    },
+  );
+
+  it("keeps a failed local receipt uncertain and never submits the approved launch twice", async () => {
+    const h = createWaitHarness({ dbPath: ":memory:" });
+    const { id } = await h.makeSpace();
+    const { engine } = h;
+    engine.store.updatePolicy("test", id, { handleSmallThings: false });
+    const { first } = seed(h, id, "acceptance");
+    const t = tools(h, id);
+    const op = await t.launch(first);
+    engine.database.db.exec(
+      "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON worker_command_receipt BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END",
+    );
+    const { deliveryId } = await t.resolve(op.actionId);
+    await expect.poll(() => t.inspect(op.effectId)).toMatchObject({ state: "unknown" });
+    engine.database.db.exec("DROP TRIGGER fail_receipt");
+    await engine.executor.recoverInFlightEffects();
+    engine.deliveries.reconcile(true);
+    engine.mcpServer.operations.recover();
+    await expect(t.launch(first)).resolves.toMatchObject({
+      outcome: "unknown",
+      effectId: deliveryId,
+    });
+    await expect(t.account(first, deliveryId)).rejects.toThrow("exact resultId and itemId");
+    expect(h.executedEffects).toHaveLength(1);
+  });
+
+  it.each(["cancelled", "failed"])(
+    "reconciles an approved delegation only against its exact %s run",
+    async (status) => {
+      const h = createWaitHarness({ dbPath: ":memory:" });
+      const { id } = await h.makeSpace();
+      const { engine } = h;
+      engine.store.updatePolicy("test", id, { handleSmallThings: false });
+      const { first } = seed(h, id, "cancel");
+      const t = tools(h, id);
+      const op = await t.launch(first);
+      const { deliveryId } = await t.resolve(op.actionId);
+      await expect.poll(() => t.inspect(op.effectId)).toMatchObject({ state: "executed" });
+      await t.account(first, op.effectId);
+      const inbox = engine.wakeDispatcher.inbox;
+      const current = () =>
+        inbox.read(id, first.resultId).items.find((i) => i.id === first.itemId)?.disposition;
+      const cancel = (runId: RunId) => {
+        h.captureReport({
+          spaceId: id,
+          threadId: "thr_launched_1" as ThreadId,
+          title: "Test session",
+          runId,
+          reply: "Stopped.",
+          status,
+          nativeStatus: status,
+        });
+        inbox.recover();
+      };
+      cancel("other_run" as RunId);
+      expect(current()).toMatchObject({ kind: "delegated", reference: deliveryId });
+      cancel("run_launched_1" as RunId);
+      if (status === "cancelled")
+        expect(current()).toMatchObject({ kind: "stopped", reference: deliveryId });
+      else expect(current()).toBeUndefined();
+      const outcome = status === "cancelled" ? "worker_stopped" : "worker_failed";
+      await expect(t.inspect(op.effectId)).resolves.toMatchObject({
+        state: outcome,
+        result: { outcome },
+      });
+      await expect(t.launch(first)).resolves.toMatchObject({ outcome, effectId: deliveryId });
+      expect(h.executedEffects).toHaveLength(1);
+    },
+  );
+
+  it("keeps a decline or dismissal distinct from a new approval for identical messages", async () => {
+    const h = createWaitHarness({ dbPath: ":memory:" });
+    const { id } = await h.makeSpace();
+    const { engine } = h;
+    engine.store.updatePolicy("test", id, { handleSmallThings: false });
+    const { first, second } = seed(h, id, "messages");
+    const threadId = "recipient" as ThreadId;
+    h.registerWorkerThread(id, threadId);
+    const send = (task: Task) =>
+      h.callTool(id, "echo_send_message", {
+        ...task,
+        environmentId: MASTER_ENV,
+        threadId,
+        message: prompt,
+      });
+    const a = await send(first),
+      b = await send(second);
+    expect(a.actionId).not.toBe(b.actionId);
+    const t = tools(h, id);
+    await t.resolve(a.actionId as ActionId, "dismiss");
+    await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, { actionId: b.actionId });
+    await expect(send(first)).resolves.toMatchObject({ outcome: "declined" });
+    await expect(send(second)).resolves.toMatchObject({ outcome: "declined" });
+    const next = seed(h, id, "new").first;
+    const active = await send(next);
+    expect(active.outcome).toBe("needs_approval");
+    expect([a.actionId, b.actionId]).not.toContain(active.actionId);
+    const { deliveryId } = await t.resolve(active.actionId as ActionId);
+    await expect.poll(() => t.inspect(deliveryId)).toMatchObject({ state: "executed" });
+    await expect(t.account(next, deliveryId)).resolves.toMatchObject({
+      disposition: { kind: "delegated" },
+    });
+    await expect(t.account(first, deliveryId)).rejects.toThrow("exact resultId and itemId");
+    expect(h.executedEffects).toHaveLength(1);
+  });
+
+  const canStop = (h: Harness, spaceId: SpaceId, task: Task) =>
+    h.engine.wakeDispatcher.inbox
+      .activity(spaceId, task.resultId)[0]
+      ?.items.find((i) => i.id === task.itemId)?.canStop;
+
+  it.each(["picker", "approval"])(
+    "keeps a pending %s selectable through two settled wakes and restart while recovering its sibling",
+    async (mode) => {
+      const h = createWaitHarness();
+      const { id } = await h.makeSpace();
+      const { engine } = h;
+      engine.store.updatePolicy("test", id, { handleSmallThings: false });
+      engine.store.addSpaceProject("test", id, MASTER_ENV, "project_2" as ProjectId);
+      const { first, second } = seed(h, id, "selection");
+      const inbox = engine.wakeDispatcher.inbox;
+      const t = tools(h, id);
+      const request = mode === "picker" ? await t.choose(first) : await t.launch(first);
+      expect(request.outcome).toBe(mode === "picker" ? "needs_project" : "needs_approval");
+      for (let turn = 0; turn < 2; turn++) {
+        const wake = await h.flushAndSettleWake(id);
+        expect(wake?.eventIds).toContain(first.resultId);
+        inbox.recover();
+      }
+      const items = inbox.read(id, first.resultId).items;
+      expect(items.find((i) => i.id === second.itemId)?.disposition?.kind).toBe("action");
+      expect(items.find((i) => i.id === first.itemId)?.disposition).toBeUndefined();
+      engine.stop();
+      const restored = createWaitHarness({ tmpDir: h.tmpDir, keepTmpDir: true });
+      await restored.engine.start();
+      const retry = tools(restored, id);
+      let approval = request.actionId;
+      if (mode === "picker") {
+        const picker = restored.engine.store.actions.getAction(request.actionId)!;
+        await retry.resolve(picker.id, picker.options[0]!.id);
+        await expect.poll(() => retry.choose(first)).toMatchObject({ outcome: "needs_approval" });
+        approval = (await retry.choose(first)).actionId;
+        expect(approval).not.toBe(picker.id);
+      }
+      const { deliveryId } = await retry.resolve(approval);
+      await expect.poll(() => retry.inspect(deliveryId)).toMatchObject({ state: "executed" });
+      expect(restored.executedEffects).toHaveLength(1);
+    },
+  );
+
+  it("preserves a committed picker as unsent on restart and requires a fresh key", async () => {
+    const h = createWaitHarness();
+    const { id } = await h.makeSpace();
+    const { engine } = h;
+    engine.store.updatePolicy("test", id, { handleSmallThings: false });
+    engine.store.addSpaceProject("test", id, MASTER_ENV, "project_2" as ProjectId);
+    const { first, second } = seed(h, id, "handoff");
+    const t = tools(h, id);
+    const request = await t.choose(first);
+    await t.launch(second);
+    await h.flushAndSettleWake(id);
+    engine.wakeDispatcher.inbox.recover();
+    expect(engine.wakeDispatcher.inbox.read(id, first.resultId).attempts).toBe(0);
+    const picker = engine.store.actions.getAction(request.actionId)!;
+    vi.spyOn(engine.mcpServer.operations, "resumeLaunch").mockResolvedValueOnce(undefined);
+    await t.resolve(picker.id, picker.options[0]!.id);
+    await expect(t.inspect(request.operationId)).resolves.toMatchObject({ state: "running" });
+    engine.stop();
+    const restored = createWaitHarness({ tmpDir: h.tmpDir, keepTmpDir: true });
+    await restored.engine.start();
+    const retry = tools(restored, id);
+    const unsent = { outcome: "refused", blocker: "unsent", operationId: request.operationId };
+    await expect(retry.choose(first)).resolves.toMatchObject(unsent);
+    expect(canStop(restored, id, first)).toBe(true);
+    expect(restored.engine.store.actions.getAction(picker.id)?.status).toBe("resolved");
+    const next = await retry.choose(first, "fresh-choice");
+    expect(next.outcome).toBe("needs_project");
+    expect(next.actionId).not.toBe(picker.id);
+    await expect(retry.choose(first)).resolves.toMatchObject(unsent);
+    expect(restored.executedEffects).toHaveLength(0);
+  });
+
+  it("rechecks a corrected preflight refusal on an explicit default-key retry", async () => {
+    const h = createWaitHarness({ dbPath: ":memory:" });
+    const { id } = await h.makeSpace();
+    const { engine } = h;
+    engine.store.updatePolicy("test", id, { handleSmallThings: false });
+    const { first } = seed(h, id, "preflight");
+    const t = tools(h, id);
+    const projects = vi.spyOn(engine.store, "listSpaceProjects").mockReturnValue([]);
+    await expect(t.choose(first)).resolves.toMatchObject({
+      outcome: "refused",
+      blocker: "no_member",
+    });
+    projects.mockRestore();
+    await expect(t.choose(first)).resolves.toMatchObject({ outcome: "needs_approval" });
+    expect(h.executedEffects).toHaveLength(0);
+  });
+
+  it.each(["dismiss", "decline", "expire"])(
+    "closes a running reservation before the first receipt (%s)",
+    async (decision) => {
+      const h = createWaitHarness();
+      const { id } = await h.makeSpace();
+      const { engine } = h;
+      engine.store.updatePolicy("test", id, { handleSmallThings: false });
+      const { first } = seed(h, id, "early");
+      const target = "other-project" as ProjectId;
+      engine.store.addSpaceProject("test", id, MASTER_ENV, target);
+      const request = { ...first, projectId: target };
+      const t = tools(h, id);
+      const propose = engine.executor.proposeAutomatedEffect.bind(engine.executor);
+      vi.spyOn(engine.executor, "proposeAutomatedEffect").mockImplementationOnce(async (input) => {
+        const result = await propose(input);
+        if (result.outcome !== "needs_approval") throw new Error("Missing approval");
+        const actionId = result.action!.id;
+        if (decision === "dismiss")
+          await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, { actionId });
+        else if (decision === "decline") await t.resolve(actionId, "dismiss");
+        else
+          engine.store.reconcileNativeDeletions(engine.store.fleet.getEnvironment(MASTER_ENV)!, {
+            projectIds: [target],
+            threadIds: [],
+          });
+        return result;
+      });
+      const op = await t.launch(request);
+      const outcome = decision === "expire" ? "refused" : "declined";
+      expect(op).toMatchObject({ outcome });
+      expect(canStop(h, id, first)).toBe(true);
+      expect(h.executedEffects).toHaveLength(0);
+      // Simulate a pre-fix process crashing after saving only the Action.
+      engine.database.db
+        .prepare(
+          "UPDATE worker_operation SET state='running',response_json=NULL,finished_at=NULL WHERE id=?",
+        )
+        .run(op.effectId);
+      engine.stop();
+      const restored = createWaitHarness({ tmpDir: h.tmpDir, keepTmpDir: true });
+      await restored.engine.start();
+      const retry = tools(restored, id);
+      await expect(retry.inspect(op.effectId)).resolves.toMatchObject({
+        state: outcome,
+        result: op,
+      });
+      await expect(retry.launch(request)).resolves.toMatchObject(op);
+      expect(canStop(restored, id, first)).toBe(true);
+      expect(restored.executedEffects).toHaveLength(0);
+    },
+  );
+
+  it.each(["unique", "shared", "dismissed", "attempted"])(
+    "retires only provably unsent schema 22 approvals after dismissal (%s)",
+    async (mode) => {
+      const h = createWaitHarness();
+      const { id } = await h.makeSpace();
+      const { engine } = h;
+      engine.store.updatePolicy("test", id, { handleSmallThings: false });
+      const { first, second } = seed(h, id, "legacy");
+      const t = tools(h, id);
+      const a = await t.launch(first);
+      const b = mode === "unique" ? a : await t.launch(second);
+      const db = engine.database.db;
+      db.prepare("UPDATE effect_row SET space_id=NULL,action_id=? WHERE id IN (?,?)").run(
+        a.actionId,
+        a.effectId,
+        b.effectId,
+      );
+      db.prepare(
+        "UPDATE worker_operation SET response_json=json_set(response_json,'$.actionId',?) WHERE id=?",
+      ).run(a.actionId, b.effectId);
+      if (a.actionId !== b.actionId) db.prepare("DELETE FROM action WHERE id=?").run(b.actionId);
+      db.prepare(
+        "UPDATE action SET dedupe_key='effect:' || space_id || ':' || payload_digest,source_ref=? WHERE id=?",
+      ).run(b.effectId, a.actionId);
+      if (mode === "dismissed")
+        db.prepare(
+          "UPDATE action SET status='dismissed',resolved_by='user',resolved_at=? WHERE id=?",
+        ).run(nowIso(), a.actionId);
+      if (mode === "attempted")
+        db.prepare("UPDATE effect_row SET attempts=1 WHERE id=?").run(b.effectId);
+      db.exec(`DROP INDEX worker_operation_effect;
+      ALTER TABLE worker_operation DROP COLUMN project_request_json;
+      ALTER TABLE action DROP COLUMN review_revision;
+      UPDATE schema_meta SET value='22' WHERE key='schema_version'`);
+      engine.stop();
+      const restored = createWaitHarness({ tmpDir: h.tmpDir, keepTmpDir: true });
+      await restored.engine.start();
+      const retry = tools(restored, id);
+      if (mode !== "dismissed") {
+        await expect(retry.resolve(a.actionId)).rejects.toMatchObject({ code: "conflict" });
+        await expect(retry.launch(first)).resolves.toMatchObject({
+          outcome: "unknown",
+          actionId: a.actionId,
+          reason: expect.stringContaining(mode === "attempted" ? "may already" : "Dismiss it"),
+        });
+        expect(canStop(restored, id, first)).toBe(false);
+        if (mode === "shared") await retry.resolve(a.actionId, "dismiss");
+        else
+          await restored.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, {
+            actionId: a.actionId,
+          });
+      }
+      for (const task of mode === "unique" ? [first] : [first, second]) {
+        const fresh = { ...task, idempotencyKey: "new-" + task.itemId };
+        if (mode === "attempted") {
+          await expect(retry.launch(task)).resolves.toMatchObject({ outcome: "unknown" });
+          expect(canStop(restored, id, task)).toBe(false);
+          await expect(retry.launch(fresh)).rejects.toThrow("already has an operation");
+        } else {
+          await expect(retry.launch(task)).resolves.toMatchObject({
+            outcome: "refused",
+            actionId: a.actionId,
+          });
+          expect(canStop(restored, id, task)).toBe(true);
+          const proposal = await retry.launch(fresh);
+          expect(proposal.outcome).toBe("needs_approval");
+          expect(proposal.actionId).not.toBe(a.actionId);
+          await expect(retry.launch(task)).resolves.toMatchObject({ outcome: "refused" });
+        }
+      }
+      expect(h.executedEffects).toHaveLength(0);
+      expect(restored.executedEffects).toHaveLength(0);
+    },
+  );
+});
 
 describe("WorkerInbox durable shared run waits (GitHub #18)", () => {
   it("reproduces #18 end-to-end: links tasks and blockers across reports, prevents false recovery, keeps unrelated work actionable, and reassesses once on exact arrival", async () => {

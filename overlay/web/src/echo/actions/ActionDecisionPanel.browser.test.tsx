@@ -63,6 +63,43 @@ const action: Action = {
   payloadDigest: null,
 };
 
+it("keeps checkout selection local until Continue and allows cancellation while paused", async () => {
+  const picker: Action = {
+    ...action,
+    spaceId: "team" as SpaceId,
+    kind: "input",
+    effect: null,
+    sourceRef: "request",
+    dedupeKey: "launch-picker:request",
+    options: [
+      { id: "first", label: "Docs · Laptop", hint: "github.com/test/repo · /one" },
+      { id: "second", label: "Docs · Laptop", hint: "github.com/test/repo · /two" },
+      { id: "cancel", label: "Cancel launch" },
+    ],
+  };
+  const choose = vi.fn();
+  const panel = (paused: boolean) => (
+    <ActionDecisionPanel
+      action={picker}
+      disabled={false}
+      automation={paused ? "paused" : "running"}
+      onChoose={choose}
+      onOpenThread={() => {}}
+    />
+  );
+  await using screen = await render(panel(false));
+  const next = screen.getByRole("button", { name: "Continue" });
+  await expect.element(next).toBeDisabled();
+  await screen.getByRole("radio", { name: /Docs · Laptop.*two/ }).click();
+  expect(choose).not.toHaveBeenCalled();
+  await next.click();
+  expect(choose).toHaveBeenCalledExactlyOnceWith("second");
+  await screen.rerender(panel(true));
+  await expect.element(next).toBeDisabled();
+  await screen.getByRole("button", { name: "Cancel launch" }).click();
+  expect(choose).toHaveBeenLastCalledWith("cancel");
+});
+
 it("hides snooze and change-time menus for supervised assistance, even when opened by a shortcut", async () => {
   const pick = vi.fn();
   await using screen = await render(
@@ -702,7 +739,10 @@ it("shows the worker mode and its scope on the launch approval", async () => {
     environmentId: "root" as EnvironmentId,
     projectId: "test" as ProjectId,
     purpose: "work",
-    prompt: "Review this change",
+    checkoutDigest: "verified",
+    checkoutLabel: "Library · Laptop · github.com/test/repo · /two",
+    prompt:
+      "Review this change\nBearer hidden-value\n" + "a".repeat(310) + "\n<em>last instruction</em>",
   } as const;
   const approval = (runtimeMode?: "full-access") => (
     <ActionImpactDetails
@@ -726,6 +766,15 @@ it("shows the worker mode and its scope on the launch approval", async () => {
   await using screen = await render(approval("full-access"));
   await expect.element(screen.getByText("Full access")).toBeVisible();
   await expect.element(screen.getByText(/Allow commands and edits without prompts/)).toBeVisible();
+  await expect.element(screen.getByText(effect.checkoutLabel)).toBeVisible();
+  await screen.getByText("Full worker prompt").click();
+  await expect.element(screen.getByText(/<em>last instruction<\/em>/)).toBeVisible();
+  expect(screen.getByText(/<em>last instruction<\/em>/).element().textContent).toContain(
+    "Bearer [redacted]",
+  );
+  expect(screen.getByText(/<em>last instruction<\/em>/).element().textContent).not.toContain(
+    "hidden-value",
+  );
   await screen.rerender(approval());
   await expect.element(screen.getByText("Auto-accept edits")).toBeVisible();
 });
@@ -922,6 +971,7 @@ function StepWizardHarness({
       setQuestion,
       clearSentQuestion: () => {},
       answer,
+      previousAnswer: "",
       setAnswer,
       steps: stepAnswers(target.steps, stepDrafts),
       stepDrafts,

@@ -1,4 +1,5 @@
 import { redactCredentials } from "../redaction.ts";
+import { readWorkerOperation } from "./WorkerOperations.ts";
 import {
   canPublishActionStep,
   isManualSetupAction,
@@ -666,6 +667,13 @@ export function createContextTools({
       }
 
       const action = actionForContext(record);
+      const operation =
+        action.source === "orchestrator" &&
+        action.spaceId &&
+        action.sourceRef &&
+        action.dedupeKey.startsWith("effect:operation:")
+          ? readWorkerOperation(store, action.spaceId, action.sourceRef)?.summary
+          : null;
       const history = action.resolution?.stopItems?.length
         ? dispatcher.inbox.reportStopHistory(action)
         : null;
@@ -732,6 +740,8 @@ export function createContextTools({
             threadId: action.threadId,
             source: action.source,
             sourceRef: action.sourceRef,
+            ...(operation?.actionId === action.id ? { operation } : {}),
+            ...(action.source === "orchestrator" && { reviewRevision: action.reviewRevision ?? 0 }),
             kind: action.kind,
             status: action.status,
             rank: action.rank,

@@ -4,12 +4,19 @@ import { ExternalLinkIcon } from "lucide-react";
 import { useEcho } from "../EchoProvider";
 import { useOpenAction, type useActionQueue } from "./useActionOrigin";
 import { deliverySource } from "./ActionView.logic";
+import { deliverySourceCopy, presentActionForDisplay } from "./actionLocale";
+import { useRecoveryLanguage } from "./recoverySubjects";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 
 export function DeliverySource({ action }: { readonly action: Action }) {
   const { state } = useEcho();
   const openAction = useOpenAction();
+  const appLanguage = useRecoveryLanguage();
+  const { locale } = useActionDecisionLocale(action);
+  const copy = deliverySourceCopy(locale);
   const original = deliverySource(action, state.actions);
   if (!original) return null;
+  const originalAsk = presentActionForDisplay(original, { state, appLanguage }).ask;
   return (
     <button
       type="button"
@@ -18,8 +25,8 @@ export function DeliverySource({ action }: { readonly action: Action }) {
     >
       <ExternalLinkIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
       <span className="min-w-0 space-y-1">
-        <span className="block text-xs text-muted-foreground">Open original request</span>
-        <span className="block font-medium wrap-anywhere">{original.ask}</span>
+        <span className="block text-xs text-muted-foreground">{copy.openOriginal}</span>
+        <span className="block font-medium wrap-anywhere">{originalAsk}</span>
       </span>
     </button>
   );

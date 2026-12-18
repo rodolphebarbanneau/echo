@@ -1,13 +1,15 @@
 import "../../index.css";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
 import {
   ECHO_RPC_METHODS,
   scopedThreadIdentityKey,
   type Action,
   type ActionId,
+  type ActivityId,
   type EnvironmentId,
   type IsoDateTime,
+  type ProjectId,
   type ReportItemSelection,
   type RunId,
   type Space,
@@ -22,7 +24,7 @@ import { render } from "../../../test/render";
 import { EchoContext, type EchoContextValue } from "../EchoProvider";
 import { createOrbitLayoutStore } from "../stores/orbitLayoutStore";
 import { ChatMarkdown, SidebarProvider } from "../t3";
-import { useConversationActionLink } from "./useActionOrigin";
+import { useConversationActionLink, useLeaveAction, useActionOrigin } from "./useActionOrigin";
 import { OrbitActionStage } from "../orbit/OrbitActionStage";
 import type { OrbitMetrics, OrbitWorldModel } from "../orbit/orbitTypes";
 import { ActionView } from "./ActionView";
@@ -665,6 +667,62 @@ function EchoSurfaceProvider({
   );
 }
 
+it("shows only the current source task in approval detail and drops it on reassignment", async () => {
+  const approval = makeGuideAction("launch-approval", {
+    kind: "approval",
+    dedupeKey: "effect:operation:task:guide",
+    sourceRef: "guide-operation",
+    ask: "Start a new worker?",
+    summary: "Review changes.",
+    options: [{ id: "approve", label: "Approve and run" }],
+  });
+  const source = {
+    environmentId: HOST_ENV_ID,
+    threadId: GUIDE_THREAD_ID,
+    runId: "guide-run",
+    itemId: "draft",
+    assignmentRevision: 7,
+    title: "North guide",
+    task: "Verify the North compatibility table.",
+  };
+  const rpc = vi.fn().mockResolvedValue(source);
+  const detail = (revision: number) => (
+    <EchoSurfaceProvider
+      value={createEchoSurfaceContext({
+        actions: [approval],
+        rpc,
+        configureState: (state) => ({
+          ...state,
+          hello: { ...state.hello!, permissions: [AuthOrchestrationReadScope] },
+          threadAssignments: new Map([
+            [
+              scopedThreadIdentityKey(HOST_ENV_ID, GUIDE_THREAD_ID),
+              {
+                environmentId: HOST_ENV_ID,
+                threadId: GUIDE_THREAD_ID,
+                spaceId: GUIDE_SPACE_ID,
+                revision,
+                source: "move",
+              },
+            ],
+          ]),
+        }),
+      })}
+    >
+      <ActionView selectedActionId={approval.id} />
+    </EchoSurfaceProvider>
+  );
+  await using screen = await render(detail(7));
+  await expect.element(screen.getByText(source.task)).toBeVisible();
+  await expect.element(screen.getByText(/North guide/)).toBeVisible();
+  expect(rpc).toHaveBeenCalledWith(ECHO_RPC_METHODS.actionsApprovalSource, {
+    actionId: approval.id,
+  });
+  await screen.rerender(detail(9));
+  await expect.element(screen.getByText(source.task)).not.toBeInTheDocument();
+  await expect.element(screen.getByText(/North guide/)).not.toBeInTheDocument();
+});
+
 it.each([
   ["/echo/spaces/team/orchestrator", "/echo/actions/act_restore"],
   ["/echo/orbit/spaces/team", "/echo/orbit/actions/act_restore"],
@@ -1030,6 +1088,54 @@ it("reconnects offline receipts and waits for fresh data before revealing names"
   late.resolve({ results: [] });
   await expect.element(screen.getByText("Answer saved · No follow-ups stopped")).toBeVisible();
   await expect.element(title).not.toBeInTheDocument();
+});
+
+it("keeps questions separate from explicit worker approval in full Actions and Orbit", async () => {
+  const approval = makeGuideAction("operation", {
+    kind: "approval",
+    dedupeKey: "effect:operation:guide",
+    ask: "Start the guide worker?",
+    summary: "Build the private preview.",
+    options: [
+      { id: "approve", label: "Start worker" },
+      { id: "dismiss", label: "Not now" },
+    ],
+    effect: {
+      kind: "launch_thread",
+      environmentId: HOST_ENV_ID,
+      projectId: "docs" as ProjectId,
+      purpose: "work",
+      prompt: "Build the private preview.",
+    },
+  });
+  const mutate = vi.fn();
+  const context = createEchoSurfaceContext({ actions: [approval], mutate });
+  for (const view of [
+    <ActionView key="full" selectedActionId={approval.id} />,
+    <OrbitActionStage
+      key="orbit"
+      action={approval}
+      world={ORBIT_WORLD}
+      metrics={ORBIT_METRICS}
+      background={false}
+      onOpenSpace={vi.fn()}
+      onOpenGoal={vi.fn()}
+      onOpenThread={vi.fn()}
+    />,
+  ]) {
+    await using screen = await render(
+      <EchoSurfaceProvider value={context}>{view}</EchoSurfaceProvider>,
+    );
+    await expect.element(screen.getByText("Choose an option to respond.")).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Send reply" }))
+      .not.toBeInTheDocument();
+    await screen.getByText("Ask first", { exact: true }).click();
+    await expect.element(screen.getByRole("button", { name: "Ask question" })).toBeVisible();
+    await screen.getByText("Back to answer", { exact: true }).click();
+    await expect.element(screen.getByText("Choose an option to respond.")).toBeVisible();
+    expect(mutate).not.toHaveBeenCalled();
+  }
 });
 
 it("shows pending impact and written-reply preview for open ordinary reviews in full Actions, side panel, and Orbit", async () => {
@@ -1511,4 +1617,306 @@ it("keeps the saved decision visible on read failure, respects access changes, a
     .element(staleScreen.getByRole("region", { name: "Decision receipt" }))
     .not.toBeInTheDocument();
   await expect.element(staleScreen.getByText(/Answer saved ·/)).not.toBeInTheDocument();
+});
+
+it.each([
+  ["/echo/orchestrator", "/echo/actions/act_root_restore"],
+  ["/echo/orbit", "/echo/orbit/actions/act_root_restore"],
+])(
+  "opens a visible Space recovery link from Root (%s) in its owning Space and preserves Root return destination (#69)",
+  async (path, expected) => {
+    const saved = makeGuideAction("act_root_restore", {
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: GUIDE_RESOLVED_AT,
+      resolution: { optionId: "internal" },
+    });
+    function RootConversation() {
+      const open = useConversationActionLink(null);
+      const leave = useLeaveAction();
+      const origin = useActionOrigin();
+      if (origin) return <button onClick={() => leave(origin, true)}>Return to Root</button>;
+      return (
+        <div onClickCapture={open}>
+          <ChatMarkdown
+            text="[View saved decision](/echo/actions/act_root_restore)"
+            cwd={undefined}
+            renderInsights={false}
+          />
+        </div>
+      );
+    }
+    await using screen = await render(
+      <EchoSurfaceProvider value={createEchoSurfaceContext({ actions: [saved] })}>
+        <RootConversation />
+      </EchoSurfaceProvider>,
+      { router: path },
+    );
+    await screen.getByRole("link", { name: "View saved decision" }).click();
+    await expect.poll(() => screen.router?.state.location.pathname).toBe(expected);
+    const origin = screen.router?.state.location.state.echoAction?.origin;
+    expect(origin?.spaceId).toBe(GUIDE_SPACE_ID);
+    expect(origin?.collection.kind).toBe("history");
+    expect(origin?.returnTo?.href).toBe(path);
+    expect(origin?.returnTo?.conversationSpaceId).toBeNull();
+    await screen.getByRole("button", { name: "Return to Root" }).click();
+    await expect.poll(() => screen.router?.state.location.pathname).toBe(path);
+    if (path === "/echo/orbit")
+      expect(screen.router?.state.location.state.echoOrbitConversation).toBe(true);
+  },
+);
+
+it("keeps other prerequisites visible on batch restart and clears the selection when permission changes", async () => {
+  const saved = makeGuideAction("locked", {
+    status: "resolved",
+    resolvedBy: "user",
+    resolvedAt: GUIDE_RESOLVED_AT,
+    resolution: {
+      optionId: "internal",
+      stopItems: [{ resultId: "guide-report", revision: 1, itemIds: ["a", "b"] }],
+    },
+  });
+  const items = ["a", "b"].map((id) => ({
+    id,
+    kind: "task" as const,
+    text: id === "a" ? "Prepare source" : "Build index",
+    canStop: false,
+    disposition: { kind: "stopped", reference: saved.id, reason: "Stopped", at: GUIDE_RESOLVED_AT },
+    userDecisions: [
+      {
+        actionId: saved.id,
+        optionId: "internal",
+        label: "Keep the guide internal",
+        operation: "stop" as const,
+        at: GUIDE_RESOLVED_AT,
+      },
+    ],
+  }));
+  const report = makeGuideReport([
+    items[0]!,
+    {
+      ...items[1]!,
+      dependsOn: ["a", "c"],
+      prerequisiteState: {
+        status: "stopped",
+        stoppedIds: ["a"],
+        hasWaiting: true,
+        hasReview: false,
+      },
+    },
+  ]);
+  const rpc = vi.fn().mockResolvedValue({ results: [report] });
+  const view = (operate: boolean) => (
+    <EchoSurfaceProvider
+      value={createEchoSurfaceContext({
+        actions: [saved],
+        rpc,
+        configureState: (state) => ({
+          ...state,
+          hello: {
+            ...state.hello!,
+            permissions: operate ? [AuthOrchestrationOperateScope] : [AuthOrchestrationReadScope],
+          },
+        }),
+      })}
+    >
+      <ActionView selectedActionId={saved.id} />
+    </EchoSurfaceProvider>
+  );
+  await using screen = await render(view(true));
+  await screen.getByRole("button", { name: "Report items and stop history" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Select all stopped items" }).click();
+  await dialog.getByRole("button", { name: "Review restart (2)" }).click();
+  await expect
+    .element(page.getByRole("alertdialog").getByText(/A prerequisite is still open/))
+    .toBeVisible();
+  await screen.rerender(view(false));
+  await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+  await screen.rerender(view(true));
+  await expect
+    .element(dialog.getByRole("checkbox", { name: "Restart Prepare source" }))
+    .not.toBeChecked();
+  await dialog.getByRole("button", { name: "Show other pending items in this Space" }).click();
+  await expect.element(dialog.getByRole("button", { name: "Back to linked items" })).toBeVisible();
+  await screen.rerender(view(false));
+  await expect
+    .element(dialog.getByRole("checkbox", { name: "Restart Prepare source" }))
+    .toBeDisabled();
+  await expect
+    .element(dialog.getByRole("button", { name: "Back to linked items" }))
+    .not.toBeInTheDocument();
+});
+
+it("warns on split-decision partial restart and refreshes receipt prerequisite status when A changes (#70)", async () => {
+  const first = makeGuideAction("split-first", {
+    status: "resolved",
+    resolvedBy: "user",
+    resolvedAt: GUIDE_RESOLVED_AT,
+    resolution: {
+      optionId: "internal",
+      stopItems: [{ resultId: "guide-report", revision: 1, itemIds: ["a"] }],
+    },
+  });
+  const second = makeGuideAction("split-second", {
+    status: "resolved",
+    resolvedBy: "user",
+    resolvedAt: GUIDE_RESOLVED_AT,
+    resolution: {
+      optionId: "internal",
+      stopItems: [{ resultId: "guide-report", revision: 2, itemIds: ["b"] }],
+    },
+  });
+
+  let aStopped = true;
+  let bStopped = true;
+  const makeSplitReport = () =>
+    makeGuideReport(
+      [
+        {
+          id: "a",
+          kind: "task",
+          text: "Prepare an export",
+          canStop: !aStopped,
+          ...(aStopped
+            ? {
+                disposition: {
+                  kind: "stopped",
+                  reference: first.id,
+                  reason: "Stopped",
+                  at: GUIDE_RESOLVED_AT,
+                },
+              }
+            : {}),
+          userDecisions: [
+            {
+              actionId: first.id,
+              optionId: "internal",
+              label: "Keep the guide internal",
+              operation: "stop",
+              phase: "initial",
+              at: GUIDE_RESOLVED_AT,
+            },
+            ...(!aStopped
+              ? [
+                  {
+                    actionId: first.id,
+                    optionId: "internal",
+                    label: "Keep the guide internal",
+                    operation: "restart" as const,
+                    phase: "later" as const,
+                    at: GUIDE_RESTARTED_AT,
+                  },
+                ]
+              : []),
+          ],
+        },
+        {
+          id: "b",
+          kind: "task",
+          text: "Check the export",
+          dependsOn: ["a"],
+          canStop: !bStopped,
+          ...(bStopped
+            ? {
+                disposition: {
+                  kind: "stopped",
+                  reference: second.id,
+                  reason: "Stopped",
+                  at: GUIDE_RESOLVED_AT,
+                },
+              }
+            : {}),
+          userDecisions: [
+            {
+              actionId: second.id,
+              optionId: "internal",
+              label: "Keep the guide internal",
+              operation: "stop",
+              phase: "initial",
+              at: GUIDE_RESOLVED_AT,
+            },
+            ...(!bStopped
+              ? [
+                  {
+                    actionId: second.id,
+                    optionId: "internal",
+                    label: "Keep the guide internal",
+                    operation: "restart" as const,
+                    phase: "later" as const,
+                    at: GUIDE_RESTARTED_AT,
+                  },
+                ]
+              : []),
+          ],
+        },
+      ],
+      { revision: aStopped ? (bStopped ? 3 : 4) : 5 },
+    );
+
+  const rpc = vi.fn().mockImplementation(async () => ({ results: [makeSplitReport()] }));
+  const mutate = vi.fn().mockImplementation(async () => {
+    bStopped = false;
+    return { revision: 4 };
+  });
+
+  const makeView = (activityId?: string) => (
+    <EchoSurfaceProvider
+      value={createEchoSurfaceContext({
+        actions: [first, second],
+        rpc,
+        mutate,
+        configureState: (state) => ({
+          ...state,
+          recentActivity: activityId
+            ? [
+                {
+                  id: activityId as ActivityId,
+                  at: GUIDE_RESTARTED_AT,
+                  actor: "user",
+                  verb: "worker.item_restarted",
+                  subjectType: "worker_result",
+                  subjectId: "guide-report",
+                  detail: { spaceId: GUIDE_SPACE_ID },
+                },
+              ]
+            : [],
+        }),
+      })}
+    >
+      <ActionView selectedActionId={second.id} />
+    </EchoSurfaceProvider>
+  );
+
+  await using screen = await render(makeView());
+  await expect.element(screen.getByText(/Check the export/)).toBeVisible();
+  await expect.element(screen.getByText("Prepare an export")).not.toBeInTheDocument();
+
+  // Selecting B for restart under decision 2 warns about stopped prerequisite A from decision 1.
+  await screen.getByRole("button", { name: "Report items and stop history" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("checkbox", { name: "Restart Check the export" }).click();
+  await dialog.getByRole("button", { name: "Review restart (1)" }).click();
+  const confirm = page.getByRole("alertdialog");
+  await expect
+    .element(confirm.getByText(/A prerequisite is still stopped\. This item may stay blocked\./))
+    .toBeVisible();
+  await confirm.getByRole("button", { name: "Restart 1 item" }).click();
+  await dialog.getByText("Close", { exact: true }).click();
+
+  // Receipt keeps "Restarted later" and shows the stopped prerequisite separately.
+  await expect.element(screen.getByText(/Restarted later/)).toBeVisible();
+  await expect
+    .element(screen.getByText(/Current status: Blocked by a stopped prerequisite/))
+    .toBeVisible();
+
+  // When prerequisite A is later restarted under decision 1, receipt refreshes to open prerequisite.
+  aStopped = false;
+  await screen.rerender(makeView("act_ev_restart_a"));
+  await expect
+    .element(screen.getByText(/Current status: Waiting on an open prerequisite/))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText(/Blocked by a stopped prerequisite/))
+    .not.toBeInTheDocument();
 });

@@ -1,4 +1,5 @@
 import { HelperBrowser } from "../actions/AssistanceSession";
+import { useRecoveryAccess, useRecoveryLanguage } from "../actions/recoverySubjects";
 import {
   ECHO_RPC_METHODS,
   workerThreadTitle,
@@ -81,8 +82,10 @@ import {
   activityEntries,
   captureNotice,
   currentOwner,
+  extractionOperationAction,
   itemAction,
   itemProgress,
+  reportHistoryAction,
   reportNotice,
   reportOutcome,
   reportProgress,
@@ -92,6 +95,7 @@ import {
   type WorkerRow,
 } from "./work";
 import { useWorkerNavigation, type WorkerTarget } from "./workerNavigation";
+import { ReportExtractionReview } from "./ReportExtractionReview";
 
 interface WorkProps {
   readonly spaceId: SpaceId | null;
@@ -146,13 +150,19 @@ function ReportDialog({
   readonly close: () => void;
   readonly props: WorkProps;
 }) {
-  const { activeHostEnvironmentId, rpc, state } = useEcho();
+  const { activeHostEnvironmentId, rpc, mutate, state, getState } = useEcho();
+  const canReview = useEnvironmentScope(activeHostEnvironmentId, AuthOrchestrationOperateScope);
+  const access = useRecoveryAccess(state, true);
+  const locale = useRecoveryLanguage();
+  const [refresh, setRefresh] = useState(0);
   const { open, goal } = useWorkNavigation(props);
   const trigger = useSideThreadTrigger();
   const itemRefs = useRef(new Map<string, HTMLLIElement>());
   const { spaceId, id, attempts, handledAt } = preview;
   const [detail, setDetail] = useState<{ key: string; report: WorkerResult | null } | null>(null);
   const key = JSON.stringify([
+    access,
+    refresh,
     activeHostEnvironmentId,
     spaceId,
     id,
@@ -200,6 +210,16 @@ function ReportDialog({
     preview.assignmentRevision,
   ]);
   const result = detail?.key === key && detail.report ? detail.report : preview;
+  const openDecision = (id: ActionId, lookup: (live: typeof state) => { id: ActionId } | null) => {
+    const live = getState?.() ?? state;
+    if (lookup(live)?.id !== id) {
+      toastManager.add({ type: "error", title: "This decision is unavailable in this Space." });
+      setRefresh((version) => version + 1);
+      return;
+    }
+    close();
+    props.onOpenAction(id);
+  };
   const notice = reportNotice(result);
   const source = props.work?.workers.find(
     (w) =>
@@ -265,7 +285,8 @@ function ReportDialog({
                 {result.items.length > 0 && (
                   <ul className="divide-y divide-border rounded-xl border border-border">
                     {result.items.map((item) => {
-                      const action = itemAction(state, result, item);
+                      const action = itemAction(state, result, item, props.spaceId);
+                      const operation = extractionOperationAction(state, result, item);
                       const wait =
                         item.disposition?.kind === "waiting" ? item.disposition.wait : null;
                       const execution = wait ?? item.execution;
@@ -323,7 +344,7 @@ function ReportDialog({
                             </p>
                           )}
                           {item.userDecisions?.map((decision, index, history) => {
-                            const review = state.actions.get(decision.actionId);
+                            const review = reportHistoryAction(state, result, decision.actionId);
                             const currentStop =
                               index === history.length - 1 &&
                               decision.operation === "stop" &&
@@ -339,14 +360,15 @@ function ReportDialog({
                                 className="text-muted-foreground"
                               >
                                 {decision.operation === "stop" ? "Stopped" : "Restarted"} ·{" "}
-                                {review?.spaceId === result.spaceId ? (
+                                {review ? (
                                   <button
                                     type="button"
                                     className="cursor-pointer text-left text-primary hover:underline"
-                                    onClick={() => {
-                                      close();
-                                      props.onOpenAction(review.id);
-                                    }}
+                                    onClick={() =>
+                                      openDecision(review.id, (live) =>
+                                        reportHistoryAction(live, result, review.id),
+                                      )
+                                    }
                                   >
                                     {decision.label}
                                     {currentStop && " · View stop history"}
@@ -362,13 +384,28 @@ function ReportDialog({
                             <button
                               type="button"
                               className="block cursor-pointer text-left text-primary hover:underline"
-                              onClick={() => {
-                                close();
-                                props.onOpenAction(action.id);
-                              }}
+                              onClick={() =>
+                                openDecision(action.id, (live) =>
+                                  itemAction(live, result, item, props.spaceId),
+                                )
+                              }
                             >
                               <InboxIcon className="mr-1 inline size-3" />
                               {action.ask}
+                            </button>
+                          )}
+                          {operation && operation.id !== action?.id && (
+                            <button
+                              type="button"
+                              className="block cursor-pointer text-left text-primary hover:underline"
+                              onClick={() =>
+                                openDecision(operation.id, (live) =>
+                                  extractionOperationAction(live, result, item),
+                                )
+                              }
+                            >
+                              <InboxIcon className="mr-1 inline size-3" />
+                              {operation.ask}
                             </button>
                           )}
                           {target && (
@@ -406,6 +443,18 @@ function ReportDialog({
                               Depends on · {dep.text}
                             </button>
                           ))}
+                          {canReview && item.extractionReview && (
+                            <ReportExtractionReview
+                              locale={locale}
+                              report={result}
+                              item={item}
+                              focusItem={(id) => itemRefs.current.get(id)?.focus()}
+                              dismiss={(input) =>
+                                mutate(ECHO_RPC_METHODS.orchestratorDismissExtraction, { ...input })
+                              }
+                              refresh={() => setRefresh((version) => version + 1)}
+                            />
+                          )}
                         </li>
                       );
                     })}

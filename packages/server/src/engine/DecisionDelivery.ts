@@ -2,6 +2,7 @@ import {
   EchoRpcError,
   WORKER_REPORT_SCHEMA_TAG,
   actionSummaryContext,
+  deliveryAttentionCopy,
   workerThreadTitle,
   type Action,
   type ActionId,
@@ -20,6 +21,9 @@ import type { EffectExecutor } from "./EffectExecutor.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { GatewayPendingRequest, T3Gateway } from "../fleet/T3Gateway.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
+import { finishWorkerApproval, linkWorkerApproval } from "./WorkerApproval.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
+import { CHECKOUT_CHANGED } from "../mcp/launchTargets.ts";
 
 const DELIVERY_TIMEOUT_MS = 15 * 60_000;
 
@@ -160,6 +164,7 @@ export class DecisionDelivery {
         code: "conflict",
         reason: "This request changed or is no longer waiting. Check the worker thread.",
       });
+    const operationId = this.executor.workerApproval(action, sha256Hex(canonicalJson(payload)));
     const effect = this.executor.planApprovedEffect({
       actor,
       action,
@@ -184,6 +189,7 @@ export class DecisionDelivery {
         payload.environmentId,
         threadId ?? null,
       );
+    if (operationId) linkWorkerApproval(this.store, action, operationId, id);
     return id;
   }
   private update(row: Delivery, state: string, reason: string | null = null) {
@@ -195,8 +201,20 @@ export class DecisionDelivery {
     if (!this.db.isOpen) return;
     this.store.atomic(() => {
       if (!this.update(row, "needs_attention", cause)) return;
+      finishWorkerApproval(this.store, row.id, "unknown");
       const action = this.store.actions.getAction(row.action_id);
       if (!action || !this.current(row, action)) return;
+      const locale = resolveServerActionLocale(this.store, {
+        spaceId: action.spaceId,
+        fallbackAction: action,
+      });
+      const copy = deliveryAttentionCopy(
+        action.ask,
+        cause,
+        cause === SUPERVISED_APPROVAL_EXPIRED,
+        Boolean(action.spaceId),
+        locale,
+      );
       this.store.actions.upsertAction("system:delivery", {
         spaceId: action.spaceId,
         checkId: action.checkId,
@@ -207,19 +225,9 @@ export class DecisionDelivery {
         dedupeKey: "delivery:" + row.id,
         kind: "failed",
         rank: 10,
-        ask: "Check your answer to “" + action.ask + "”",
-        summary:
-          cause === SUPERVISED_APPROVAL_EXPIRED
-            ? cause
-            : "Your answer was saved. " +
-              cause +
-              " Check the original request before retrying. Echo won’t send your answer twice.",
-        options: [
-          ...(action.spaceId
-            ? [{ id: "inspect_delivery", label: "Ask the Orchestrator to check the outcome" }]
-            : []),
-          { id: "dismiss", label: "I’ll check it myself" },
-        ],
+        ask: copy.ask,
+        summary: copy.summary,
+        options: copy.options,
         steps: [],
         recommendation: null,
         evidence: [],
@@ -368,6 +376,12 @@ export class DecisionDelivery {
       else if (result.effect.status === "planned") {
         this.update(row, "saved");
         if (!this.store.automationPause) void this.dispatch(row.id);
+      } else if (
+        payload.kind === "launch_thread" &&
+        payload.checkoutDigest &&
+        result.error === CHECKOUT_CHANGED
+      ) {
+        this.attention(row, CHECKOUT_CHANGED);
       } else if (
         payload.kind === "launch_thread" &&
         payload.supervisedAssistance &&

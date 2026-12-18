@@ -11,7 +11,10 @@ import { ActionContinuation, DeliverySource } from "../actions/ActionContinuatio
 import { OrbitScopeIcon } from "./OrbitScopeIcon";
 import {
   ECHO_RPC_METHODS,
+  isProjectPicker,
   isRecoveryChoice,
+  localizeSystemOptionLabel,
+  presentSystemActionCopy,
   workerThreadTitle,
   type Action,
   type ActionId,
@@ -57,6 +60,9 @@ import {
 } from "../actions/ActionView.logic";
 import { AskFirst, explainActionQuestion, useActionSideChat } from "../actions/AskFirst";
 import { ActionDecisionPanel } from "../actions/ActionDecisionPanel";
+import { actionHistoryLabels, presentActionForDisplay } from "../actions/actionLocale";
+import { useRecoveryLanguage } from "../actions/recoverySubjects";
+import { useActionDecisionLocale } from "../actions/useActionDecisionLocale";
 import { useActionPermissions } from "../actions/useActionPermissions";
 import { useActionOptionPick } from "../actions/useActionOptionPick";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "../actions/ActionReply";
@@ -155,7 +161,12 @@ export function OrbitActionStage(props: OrbitActionStageProps) {
   const { activeHostEnvironmentId } = useEcho();
   return (
     <OrbitActionStageContent
-      key={JSON.stringify([activeHostEnvironmentId, props.action?.id, props.action?.payloadDigest])}
+      key={JSON.stringify([
+        activeHostEnvironmentId,
+        props.action?.id,
+        props.action?.payloadDigest,
+        props.action?.reviewRevision,
+      ])}
       {...props}
     />
   );
@@ -171,8 +182,19 @@ function OrbitActionStageContent({
   onOpenThread,
 }: OrbitActionStageProps) {
   const { state, mutate } = useEcho();
+  const appLanguage = useRecoveryLanguage();
+  const { locale: decisionLocale, confirmedConversationLocale } = useActionDecisionLocale(action);
+  const historyLabels = actionHistoryLabels(decisionLocale);
   const t3Threads = useT3ThreadShells();
   const titleFor = actionTitleLookup(t3Threads);
+  const displayTitleFor = (item: Action) =>
+    item.source === "engine"
+      ? presentActionForDisplay(item, {
+          state,
+          appLanguage,
+          ...(item === action ? { overrideLocale: decisionLocale } : {}),
+        }).ask
+      : titleFor(item);
   const drafts = useActionDrafts(action);
   const { canAsk, canSaveRule, canSavePermission, automation, replyHeld } =
     useActionPermissions(action);
@@ -267,8 +289,14 @@ function OrbitActionStageContent({
     if (!queue.begin(targetAction)) return false;
     setBusy(true);
     try {
+      const submitLocale =
+        targetAction.id === action?.id
+          ? decisionLocale
+          : presentActionForDisplay(targetAction, { state, appLanguage }).locale;
+      const submitLabels = actionHistoryLabels(submitLocale);
       const resolution = {
         ...payload,
+        locale: submitLocale,
         ...(!decision && actionSession.attachedNote
           ? { sideChatNote: actionSession.attachedNote }
           : {}),
@@ -287,16 +315,17 @@ function OrbitActionStageContent({
 
       if (approvedAssistance(saved)) return true;
       const reportNotice = reportStopNotice(saved, commit);
-      const savedToast = actionSavedToast(saved, titleFor(targetAction), reportNotice);
+      const savedAsk = displayTitleFor(targetAction);
+      const savedToast = actionSavedToast(saved, savedAsk, reportNotice, submitLocale);
       if (!canReopenAction(saved)) {
         toastManager.add(savedToast);
-        queue.advance();
+        if (!isProjectPicker(saved) || saved.resolution?.optionId === "cancel") queue.advance();
         return true;
       }
       const toastId = toastManager.add({
         ...savedToast,
         actionProps: {
-          children: "Undo",
+          children: submitLabels.undoToastButton,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
@@ -305,11 +334,14 @@ function OrbitActionStageContent({
             })
               .then(() => {
                 queue.go(targetAction.id);
-                toastManager.add({ title: "Action reopened", description: titleFor(targetAction) });
+                toastManager.add({
+                  title: submitLabels.reopenedToastTitle,
+                  description: savedAsk,
+                });
               })
               .catch((undoErr) => {
                 toastManager.add({
-                  title: "Couldn't undo action",
+                  title: submitLabels.saveErrorToastTitle,
                   description: undoErr instanceof Error ? undoErr.message : String(undoErr),
                   type: "error",
                 });
@@ -372,7 +404,7 @@ function OrbitActionStageContent({
   const explain = () => {
     if (!action || !canExplain) return;
     focusReply(true);
-    void actionSession.sideChat.submitQuestion(explainActionQuestion(action));
+    void actionSession.sideChat.submitQuestion(explainActionQuestion(action, decisionLocale));
   };
 
   const snoozeAction = async (targetAction: Action, preset: SnoozePreset) => {
@@ -702,12 +734,24 @@ function OrbitActionStageContent({
   const actionToneInk = ORBIT_TONE_INK_VARS[actionTone];
   const showSpine = !metrics.turn && metrics.W >= 1080;
   const stacked = metrics.turn || metrics.W < 720;
-  const resolved = formatActionResolution(action);
-  const summary = actionDetailSummary(action);
-  const missingContext = missingActionContextNote(action, {
-    canOpenThread: Boolean(openThread),
-    canAsk,
+  const resolved = formatActionResolution(action, decisionLocale);
+  const presentedAction = presentSystemActionCopy(action, decisionLocale, {
+    confirmedConversationLocale,
   });
+  const displayTitle = displayTitleFor(action);
+  const summary = actionDetailSummary(
+    action.source === "engine"
+      ? { ...action, ask: displayTitle, summary: presentedAction.summary }
+      : action,
+  );
+  const missingContext = missingActionContextNote(
+    action,
+    {
+      canOpenThread: Boolean(openThread),
+      canAsk,
+    },
+    decisionLocale,
+  );
 
   // Ask first suspends option shortcuts, but their explanations remain visible.
   const showStandaloneRationale =
@@ -955,7 +999,7 @@ function OrbitActionStageContent({
 
               {/* Bold Ask Title */}
               <h1 className="font-semibold text-balance wrap-anywhere text-foreground">
-                {titleFor(action)}
+                {displayTitle}
               </h1>
 
               <ActionContinuation action={action} queue={queue} drafts={drafts} busy={busy} />
@@ -1114,7 +1158,9 @@ function OrbitActionStageContent({
                                 lineHeight: 1.22,
                               }}
                             >
-                              {opt.label}
+                              {localizeSystemOptionLabel(action, opt, decisionLocale, {
+                                confirmedConversationLocale,
+                              })}
                             </span>
 
                             {isSelected ? (
@@ -1337,14 +1383,18 @@ function OrbitActionStageContent({
 
                 {action.resolution?.savedRule ? (
                   <div className="rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
-                    <span className="font-medium text-foreground">Saved rule: </span>
+                    <span className="font-medium text-foreground">
+                      {historyLabels.savedRuleLabel}
+                    </span>
                     <span className="text-muted-foreground">{action.resolution.savedRule}</span>
                   </div>
                 ) : null}
 
                 {decision !== "manual" && action.resolution?.sideChatNote ? (
                   <div className="rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
-                    <span className="font-medium text-foreground">Attached context: </span>
+                    <span className="font-medium text-foreground">
+                      {historyLabels.attachedContextLabel}
+                    </span>
                     <span className="whitespace-pre-wrap text-muted-foreground">
                       {action.resolution.sideChatNote}
                     </span>

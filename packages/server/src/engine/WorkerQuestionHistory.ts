@@ -61,6 +61,8 @@ export function needsDisambiguation(a: ReportItem, b: ReportItem, report: Questi
 interface ReplayContext {
   summary: string;
   elided: boolean;
+  digest?: string;
+  unshown?: boolean;
 }
 
 function obscured(item: ReportItem, detail: DecisionDetail | undefined) {
@@ -87,7 +89,11 @@ export function questionHistory(
   store: OrchestrationStore,
   owner: ThreadAssignment,
   report: QuestionReport,
-  getContext: (report: QuestionReport, items: readonly ReportItem[]) => ReplayContext,
+  getContext: (
+    report: QuestionReport,
+    items: readonly ReportItem[],
+    item: ReportItem,
+  ) => ReplayContext,
 ) {
   const { environmentId, threadId, spaceId, revision } = owner;
   let history: Prior[] | undefined;
@@ -110,7 +116,6 @@ export function questionHistory(
         continue;
       if (typeof original.summary !== "string") continue;
       const items = JSON.parse(String(row.items_json)) as ReportItem[];
-      const context = getContext(original, items);
       for (const item of items) {
         if (
           item.kind !== "decision" ||
@@ -119,6 +124,7 @@ export function questionHistory(
           (item.disposition.stepId && item.disposition.stepId !== item.id)
         )
           continue;
+        const context = getContext(original, items, item);
         const detail = original.decisionDetails?.[item.id];
         prior.push({
           actionId: row.id as ActionId,
@@ -133,7 +139,10 @@ export function questionHistory(
     return prior;
   }
 
-  return (item: ReportItem, { summary, elided }: ReplayContext): Match | undefined => {
+  return (
+    item: ReportItem,
+    { summary, elided, digest, unshown }: ReplayContext,
+  ): Match | undefined => {
     if (!spaceId) return;
     history ??= collect();
     const detail = report.decisionDetails?.[item.id];
@@ -141,15 +150,22 @@ export function questionHistory(
     const prose = (item.origin === "prose" || item.origin === "analysis") && !item.options?.length;
     const prompt = promptIdentity(item.text);
     const possible = history.filter((p) => promptIdentity(p.item.text) === prompt);
-    if (possible.some((p) => p.status !== "expired") && (elided || obscured(item, detail)))
-      return { kind: "review" };
+    if (!possible.some((p) => p.status !== "expired")) return;
+    if (elided || obscured(item, detail)) return { kind: "review" };
     if (
       prose &&
       !summary &&
-      new Set(possible.map((p) => canonicalJson([topic(p.detail), normalized(p.summary)]))).size > 1
+      new Set(
+        possible.map((p) =>
+          canonicalJson([topic(p.detail), normalized(p.summary), p.digest ?? ""]),
+        ),
+      ).size > 1
     )
       return { kind: "review" };
     const scoped = possible.filter((p) => {
+      // Older reports may only have a clipped prefix. A new complete
+      // source must not silently inherit consent from that prefix.
+      if (prose && digest && p.digest && digest !== p.digest) return false;
       if (detail?.subject || p.detail?.subject)
         return !!detail?.subject && detail.subject === p.detail?.subject;
       if (hasSubject || p.detail?.facts.length) return topic(detail) === topic(p.detail);
@@ -176,6 +192,7 @@ export function questionHistory(
     )
       return { kind: "review" };
     if (prior.elided || obscured(prior.item, prior.detail)) return { kind: "review" };
+    if ((unshown && !prior.digest) || (prior.unshown && !digest)) return { kind: "review" };
     const changed =
       !prose && choices(prior.item) !== choices(item)
         ? "The available choices changed."

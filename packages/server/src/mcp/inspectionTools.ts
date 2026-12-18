@@ -1,4 +1,5 @@
 import type { EnvironmentId, ProjectId, SpaceId, ThreadId } from "@echo/contracts";
+import { AuthSourceControlWriteScope } from "@t3tools/contracts";
 import {
   classifyInspectionError,
   inspectMember,
@@ -209,6 +210,7 @@ function permissions(
     ? { status: source.status, reason: source.message }
     : { status: "available" };
   const approved = orchestrator.status === "available";
+  const environment = deps.store.fleet.getEnvironment(target.environmentId);
   guards.push(() => {
     const current = deps.store.getFileAccess(
       target.spaceId,
@@ -245,6 +247,19 @@ function permissions(
         },
         machine,
         project,
+        remoteWrite:
+          environment?.role === "worker" &&
+          !environment.scopes.includes(AuthSourceControlWriteScope)
+            ? {
+                status: "inaccessible",
+                reason:
+                  "The machine lacks source-control:write. Ask its owner to review permissions in Environments.",
+              }
+            : {
+                status: "unverifiable",
+                reason:
+                  "Reading a Project or public issue does not establish remote write rights. Ask the repository owner to confirm the account and branch permissions.",
+              },
         orchestrator: {
           inspection: project.status,
           writeFiles: false,

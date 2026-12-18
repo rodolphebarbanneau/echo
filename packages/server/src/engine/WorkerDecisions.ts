@@ -18,6 +18,7 @@ import {
   isSupervisedAssistanceThread,
 } from "./assistanceDiagnostics.ts";
 import { needsDisambiguation, questionHistory } from "./WorkerQuestionHistory.ts";
+import type { ProseDecisionSource } from "./WorkerProseContext.ts";
 import { explicitDecisionRequest, isDraftContext } from "./WorkerQuestions.ts";
 import { itemKey, unsafeCandidate, type ReportItem, type DecisionDetail } from "./WorkerReport.ts";
 
@@ -25,20 +26,28 @@ type Report = {
   title: string;
   summary: string;
   actionContext?: string;
+  proseSource?: ProseDecisionSource;
   decisionDetails?: Record<string, DecisionDetail>;
   projectId?: string | null;
   checks?: Record<string, string>;
   checkIds: GoalCheckId[];
   structured: boolean;
+  truncated?: boolean;
   nativeStatus?: string;
 };
 
-function stepFor(item: ReportItem, index: number, detail?: DecisionDetail): ActionStep {
+function stepFor(
+  item: ReportItem,
+  index: number,
+  detail?: DecisionDetail,
+  help?: string,
+): ActionStep {
   return {
     id: item.id,
     ...(hasContext(detail) ? { workerContext: true } : {}),
     heading: "Question " + (index + 1),
     question: item.text,
+    ...(help ? { help } : {}),
     kind: item.options?.length ? "choice" : "text",
     allowCustomAnswer: item.allowCustom !== false,
     ...(item.options?.length
@@ -83,7 +92,10 @@ function questionPattern(text: string): RegExp | null {
   return new RegExp(`${boundary}${tokens.join("\\s+")}`, "gu");
 }
 
-type ReportContext = Pick<Report, "title" | "summary" | "actionContext" | "structured">;
+type ReportContext = Pick<
+  Report,
+  "title" | "summary" | "actionContext" | "structured" | "truncated" | "proseSource"
+>;
 
 function contextFor(report: ReportContext, questions: readonly ReportItem[]) {
   // The thread link identifies the source. Keep its useful context once, with
@@ -127,20 +139,49 @@ function contextFor(report: ReportContext, questions: readonly ReportItem[]) {
 
 // Derive the same match context for current and historical reports. An Action's
 // summary can be clarified later and is not part of the worker's request.
-function replayContext(report: ReportContext, items: readonly ReportItem[]) {
+function replayContext(report: ReportContext, items: readonly ReportItem[], item?: ReportItem) {
   const prompts = items.filter(
     (i) =>
       i.kind === "decision" || (i.origin === "prose" && i.kind === "task" && i.dependsOn?.length),
   );
-  const summary = contextFor(report, prompts);
+  const source = report.proseSource;
+  const entry = item ? source?.items?.[item.id] : undefined;
+  const rawContext =
+    entry !== undefined
+      ? (entry.solo ?? "")
+      : item && source?.help?.[item.id] !== undefined
+        ? source.help[item.id]!
+        : (report.actionContext ?? report.summary);
+  const summary = contextFor({ ...report, actionContext: rawContext }, prompts);
+  if (report.structured) {
+    return { summary, elided: false };
+  }
+  if (!source) {
+    // Persisted unstructured reports without proseSource may have omitted
+    // context in code blocks, drafts, redactions, or past the 550-char limit.
+    return { summary, elided: true };
+  }
+  if (item && source.items && !entry) {
+    return { summary, elided: true };
+  }
+  const incomplete =
+    !!report.truncated ||
+    (entry ? !!entry.incomplete : source.incomplete) ||
+    rawContext.includes("[redacted]") ||
+    isPrivateSetup(rawContext);
+  const unshown = entry ? !!entry.unshown : false;
+  const digest = entry ? entry.digest : source.digest;
   // A standalone prompt may be a genuine repeat. If a draft, example or
   // private passage was stripped, an empty preview cannot identify its target.
   const elided =
-    !report.structured &&
-    !summary &&
-    (!!contextFor({ ...report, actionContext: report.summary }, prompts) ||
-      isPrivateSetup(report.summary));
-  return { summary, elided };
+    incomplete ||
+    (!summary &&
+      (unshown ||
+        (!entry &&
+          !source.help &&
+          (!!contextFor({ ...report, actionContext: report.summary }, prompts) ||
+            isPrivateSetup(report.summary)))));
+  return { summary, elided, digest, ...(unshown ? { unshown: true } : {}) };
 }
 
 // Each question still has its own identity and dependencies. A single form
@@ -202,8 +243,6 @@ export function routeWorkerDecisions(
       ]),
     );
   const history = questionHistory(store, owner, report, replayContext);
-  const context = replayContext(report, items);
-  const { summary } = context;
   // Capture, delayed analysis and corrections share one private step per
   // report. Browser proposals belong to a Project, not the originating
   // thread. Follow the stored link even after the helper prompt or title
@@ -304,7 +343,7 @@ export function routeWorkerDecisions(
       }
     }
     if (!privateStep) {
-      const match = history(item, context);
+      const match = history(item, replayContext(report, items, item));
       if (match?.kind === "reuse") {
         links.set(item.id, match.actionId);
         steps.set(item.id, match.stepId);
@@ -382,9 +421,27 @@ export function routeWorkerDecisions(
       grouped ||
       hasContext(report.decisionDetails?.[first.id]) ||
       (first.allowCustom === false && !!first.options?.length);
+    const stripped = [
+      ...questions,
+      ...candidates.filter((item) => links.has(item.id) || diagnostics.has(item.id)),
+    ];
+    const soloEntry = !grouped ? report.proseSource?.items?.[first.id] : undefined;
+    const actionSummary =
+      soloEntry !== undefined
+        ? contextFor({ ...report, actionContext: soloEntry.solo ?? "" }, stripped)
+        : !grouped && report.proseSource?.help?.[first.id] !== undefined
+          ? contextFor({ ...report, actionContext: report.proseSource.help[first.id]! }, stripped)
+          : contextFor(report, stripped);
     const key =
       (grouped ? groupPrefix : "report-question:") +
-      sha256Hex(JSON.stringify([scope, questions.map((i) => i.id).sort(), summary]));
+      sha256Hex(
+        JSON.stringify([
+          scope,
+          questions.map((i) => i.id).sort(),
+          actionSummary,
+          questions.map((i) => replayContext(report, items, i).summary),
+        ]),
+      );
     const action: Action = store.actions.upsertAction("system:worker_report", {
       ...base,
       dedupeKey: key + ":" + resultId,
@@ -392,13 +449,18 @@ export function routeWorkerDecisions(
       ask: grouped ? report.title + " · " + questions.length + " questions" : first.text,
       // Repeated questions already linked to another Action are not context
       // for this one. Keep only the report's explanation of the new decision.
-      summary: contextFor(report, [
-        ...questions,
-        ...candidates.filter((item) => links.has(item.id) || diagnostics.has(item.id)),
-      ]),
+      summary: actionSummary,
       options: form ? [] : (first.options ?? []).map((label, i) => ({ id: "choice-" + i, label })),
       steps: form
-        ? questions.map((item, index) => stepFor(item, index, report.decisionDetails?.[item.id]))
+        ? questions.map((item, index) => {
+            const rawHelp = grouped
+              ? (report.proseSource?.items?.[item.id]?.help ?? report.proseSource?.help?.[item.id])
+              : undefined;
+            const help = rawHelp
+              ? contextFor({ ...report, actionContext: rawHelp }, [item])
+              : undefined;
+            return stepFor(item, index, report.decisionDetails?.[item.id], help || undefined);
+          })
         : [],
       recommendation:
         !form && first.recommendation

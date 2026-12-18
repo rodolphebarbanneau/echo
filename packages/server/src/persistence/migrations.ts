@@ -652,6 +652,16 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
       DROP TABLE recovery_previews;
     `,
   },
+  {
+    version: 23,
+    name: "023_worker_launch_and_review_identity",
+    sql: `
+      ALTER TABLE worker_operation ADD COLUMN project_request_json TEXT;
+      CREATE UNIQUE INDEX worker_operation_effect
+        ON worker_operation(effect_id) WHERE effect_id IS NOT NULL;
+      ALTER TABLE action ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

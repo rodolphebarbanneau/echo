@@ -140,7 +140,7 @@ function pageStart(ctx: InspectionContext, fingerprint: string, count: number) {
     : null;
 }
 
-async function repositoryAt(ctx: InspectionContext, cwd: string) {
+async function repositoryAt(ctx: Pick<InspectionContext, "project" | "rpc">, cwd: string) {
   // A passive first snapshot avoids retaining a refresh loop or pulling into a checkout.
   // Never send a caller's path. Only project metadata selected by the gateway supplies cwd.
   const snapshot = await ctx.rpc<unknown>(
@@ -195,6 +195,25 @@ async function repositoryAt(ctx: InspectionContext, cwd: string) {
         }
       : { status: "unverifiable" },
   };
+}
+
+/** A worker starts at the Project root. Tracked folders are readable context,
+ * never launch targets. Do not treat an unverifiable snapshot as a confirmed
+ * non-repository or checkout with no remote. */
+export async function inspectCheckoutRepository(ctx: Pick<InspectionContext, "project" | "rpc">) {
+  const root = await repositoryAt(ctx, ctx.project.workspaceRoot);
+  if (
+    root.status === "unverifiable" ||
+    ("association" in root && root.association.status === "unverifiable")
+  )
+    throw new Error("The checkout repository could not be verified.");
+  if (
+    "association" in root &&
+    root.association.status === "available" &&
+    "canonicalKey" in root.association
+  )
+    return root.association.canonicalKey;
+  return undefined;
 }
 
 export async function inspectRepositories(ctx: InspectionContext): Promise<InspectionPage> {

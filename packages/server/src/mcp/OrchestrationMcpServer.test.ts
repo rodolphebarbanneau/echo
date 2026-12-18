@@ -526,21 +526,20 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
       checks: [{ text: "Choose", decider: "human" }],
     })) as { actionId: ActionId };
     const action = engine.store.actions.getAction(result.actionId)!;
-    await engine.mcpServer.callTool(binding, "echo_update_action", {
-      actionId: action.id,
-      options: [{ id: "accept_goal", label: "Dismiss" }],
-      summary: "More context",
-    });
-    expect(engine.store.actions.getAction(action.id)).toMatchObject({
-      options: action.options,
-      summary: "More context",
-    });
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId: action.id,
+        options: [{ id: "accept_goal", label: "Dismiss" }],
+        summary: "More context",
+      }),
+    ).rejects.toThrow(/protected Action/);
+    expect(engine.store.actions.getAction(action.id)).toEqual(action);
     await expect(
       engine.mcpServer.callTool(binding, "echo_update_action", {
         actionId: action.id,
         steps: [{ kind: "choice" }],
       }),
-    ).rejects.toThrow(/steps/);
+    ).rejects.toThrow(/protected Action/);
   });
 
   it("exposes JSON Schema properties and required arrays for every MCP tool across Root, Space, and Widget Builder scopes", async () => {

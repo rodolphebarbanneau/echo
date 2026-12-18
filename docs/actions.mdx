@@ -11,6 +11,8 @@ Inside Echo, an alert can show the subject and the question. Desktop alerts keep
 
 Read the question, its Space and the source thread or Goal. Expand **What happens next** or **Target details** where available. Confirm the machine, Project and branch before granting permission. Open **Evidence** to examine the diff, command output, pull request or test results. A truncated diff deserves a look in the original thread.
 
+Echo uses the conversation language for its own decision prompts in English and French. If the language is unclear, the app language takes precedence, with English as the fallback. Provider questions and quoted instructions keep their original wording.
+
 | Request | What to check before answering |
 | --- | --- |
 | **Approval** | The operation and target. A worker's request to run a command can be narrower than the whole task. |
@@ -21,7 +23,17 @@ Read the question, its Space and the source thread or Goal. Expand **What happen
 
 **Recommended** marks a suggestion. Choosing an option can send the answer immediately. On a single-step question without an attached operation, **Enter** can send the recommended answer. It never picks an approval just because it comes first.
 
+An Orchestrator can correct an open review when its scope changes. If Echo asks you to refresh while answering, read the updated question, evidence and choices before submitting again. The same choice can now cover different work.
+
+## Choose a Project for a worker
+
+When several linked checkouts match, compare the Project, machine and folder. Select one and choose **Continue**. Echo rechecks the target and the Space rules. Work can start immediately if those rules allow it. If approval is required, review the separate request before work starts. Cancel the selection if none of the checkouts is right.
+
+If Echo cannot find a usable target, follow the guidance for the missing link, connection, permission or automation limit. Reading a public issue does not establish permission to push changes to its repository.
+
 ## Answer a worker permission request
+
+Two tasks can ask to run the same command. Check which task each approval belongs to. Approving one request covers only that operation. If delivery is uncertain, check the worker thread before asking again.
 
 You can answer supported permission requests directly in **Actions**. Check the command and its target first. Echo leaves the decision unselected, even if a provider recommends an option.
 
@@ -86,6 +98,14 @@ The receipt shows each accessible report, which follow-ups stopped with your ans
 Open the saved decision under **Actions → By you** and choose **Report items and stop history**. Select the stopped tasks or blockers, including items from different linked reports. Choose **Review restart**, check the list, then confirm **Restart**. This puts just those items back in the queue for review. Your answer and stop history are preserved. Restarting does not replay a previous operation. If work might already have been published or sent, check for the existing result first.
 
 To stop more items, choose **Manage report items** or **Report items and stop history**. For unrelated work, choose **Show other pending items in this Space**. Browse with **Older reports** and **Newer**. Select items from one report at a time. An incoming report can move a checked item to another page. Echo keeps the selection visible after rechecking it, including on reconnect. If the item changed or became inaccessible, review the updated list before confirming.
+
+Restarting a follow-up leaves its prerequisites in place. Check its current status beside the stop and restart history. When a task needs a decision, follow the Action link from **Work**. The decision can belong to another thread in the same Space.
+
+## Correct an extracted item
+
+If Echo mistook an example, a test result or a button label for a task or blocker, open **Work** in the Space Orchestrator. Find the item, choose **Dismiss as extraction error**, compare it with the original reply and enter a reason (12 to 500 characters). Confirm the correction. Echo keeps the source and records the correction so the same text does not keep returning for review.
+
+This removes a mistaken reminder. It leaves running workers, answers and completion records alone. If the item has dependencies or a linked decision, use **Review extraction** and inspect the related work first.
 
 ## Review unfinished work
 

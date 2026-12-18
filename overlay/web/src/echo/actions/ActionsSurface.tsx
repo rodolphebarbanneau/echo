@@ -14,16 +14,20 @@ import { SpaceIcon } from "../components/SpaceIcon";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
 import { managedThreadKey } from "@echo/client/sync";
 import {
+  DEFAULT_ACTION_LOCALE,
   ECHO_RPC_METHODS,
   canPublishActionStep,
   deriveProviderInputAsk,
   publicActionResolution,
   isRecoveryChoice,
   formatResolvedAnswersSummary,
+  localizeSystemOptionLabel,
   matchesActionSearch,
+  presentSystemActionCopy,
   workerThreadTitle,
   type Action,
   type ActionId,
+  type ActionLocale,
   type ReportItemSelection,
   type GoalId,
   type SpaceId,
@@ -92,6 +96,9 @@ import {
   type SnoozePreset,
 } from "./ActionView.logic";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
+import { actionHistoryLabels, presentActionForDisplay } from "./actionLocale";
+import { useRecoveryLanguage } from "./recoverySubjects";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { useActionPermissions } from "./useActionPermissions";
 import { DeliverySource } from "./ActionContinuation";
 import { AskFirst, useActionSideChat } from "./AskFirst";
@@ -156,17 +163,24 @@ function actionStatusPill(action: Action): {
   return { label: "Expired", variant: "outline" };
 }
 
-function actionResolutionSummary(action: Action): string | null {
+function actionResolutionSummary(
+  action: Action,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+  presentedSummary?: string,
+): string | null {
+  const labels = actionHistoryLabels(locale);
   if (action.status === "snoozed") {
     return action.snoozedUntil
       ? `Returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
       : "Snoozed";
   }
   if (action.status === "resolved") {
-    const optionLabel = resolvedOptionLabel(action);
-    if (actionDecision(action) === "manual") return optionLabel ?? "Resolved";
+    const optionLabel = resolvedOptionLabel(action, locale);
+    if (actionDecision(action) === "manual") return optionLabel ?? labels.resolvedFallback;
     if (optionLabel) {
-      return action.resolution?.savedRule ? `${optionLabel} · Rule saved` : optionLabel;
+      return action.resolution?.savedRule
+        ? `${optionLabel} · ${labels.ruleSavedBadge}`
+        : optionLabel;
     }
     if (action.resolution?.note) {
       return action.resolution.note;
@@ -177,16 +191,16 @@ function actionResolutionSummary(action: Action): string | null {
     }
     return (
       action.resolution?.rationale ??
-      (action.resolvedBy === "echo" ? "Handled for you" : "Resolved")
+      (action.resolvedBy === "echo" ? labels.handledForYou : labels.resolvedFallback)
     );
   }
   if (action.status === "dismissed") {
-    return "Dismissed without answering";
+    return labels.dismissedWithoutAnswer;
   }
   if (action.status === "expired") {
-    return "Expired";
+    return labels.expiredStatus;
   }
-  return action.summary || null;
+  return (presentedSummary ?? action.summary) || null;
 }
 
 const FILTER_OPTIONS: ReadonlyArray<{
@@ -241,6 +255,7 @@ export function ActionsSurface({
   readonly onSelectAction: (actionId: ActionId) => void;
 }) {
   const { state, mutate } = useEcho();
+  const appLanguage = useRecoveryLanguage();
   const t3Threads = useT3ThreadShells();
   const threadTitles = new Map(
     t3Threads.map((t) => [
@@ -462,9 +477,14 @@ export function ActionsSurface({
               const space = action.spaceId ? (state.spaces.get(action.spaceId) ?? null) : null;
               const goal = findGoalForAction(state, action);
               const threadTitle = subjectForAction(action);
-              const displayTitle = deriveProviderInputAsk(action, { subject: threadTitle });
+              const presented = presentActionForDisplay(action, {
+                state,
+                appLanguage,
+                subject: threadTitle,
+              });
+              const displayTitle = presented.ask;
               const statusPill = actionStatusPill(action);
-              const snippet = actionResolutionSummary(action);
+              const snippet = actionResolutionSummary(action, presented.locale, presented.summary);
               const listReceipt = reportDecisionListReceipt(action);
               const isBusy = busyActionId === action.id;
               const timestamp =
@@ -634,6 +654,9 @@ export function ActionDetailSurface({
   const hidden = background || modalOpen || !panelActive;
 
   const action = state.actions.get(actionId) ?? null;
+  const appLanguage = useRecoveryLanguage();
+  const { locale: decisionLocale, confirmedConversationLocale } = useActionDecisionLocale(action);
+  const historyLabels = actionHistoryLabels(decisionLocale);
   const workerFacts = useWorkerQuestionFacts(action);
   const quickStep = quickWorkerStep(action);
   const contextId = useId();
@@ -665,6 +688,7 @@ export function ActionDetailSurface({
         ...reportCommitFields(action, commit),
         resolution: {
           ...reply,
+          locale: decisionLocale,
           ...(!decision && sideChat.attachedAnswer
             ? { sideChatNote: sideChat.attachedAnswer }
             : {}),
@@ -672,7 +696,17 @@ export function ActionDetailSurface({
       });
       sideChat.clearAttached();
       if (approvedAssistance(saved)) return true;
-      toastManager.add(actionSavedToast(saved, titleFor(action), reportStopNotice(saved, commit)));
+      const savedAsk =
+        action.source === "engine"
+          ? presentActionForDisplay(action, {
+              state,
+              appLanguage,
+              overrideLocale: decisionLocale,
+            }).ask
+          : titleFor(action);
+      toastManager.add(
+        actionSavedToast(saved, savedAsk, reportStopNotice(saved, commit), decisionLocale),
+      );
       return true;
     } catch (err) {
       toastManager.add({
@@ -728,13 +762,25 @@ export function ActionDetailSurface({
       : null;
 
   const isOpen = action.status === "open";
-  const summary = actionDetailSummary(action);
-  const missingContext = missingActionContextNote(action, {
-    canOpenThread: Boolean(action.environmentId && action.threadId),
-    canAsk,
+  const presented = presentSystemActionCopy(action, decisionLocale, {
+    confirmedConversationLocale,
   });
+  const displayTitle = action.source === "engine" ? presented.ask : titleFor(action);
+  const summary = actionDetailSummary(
+    action.source === "engine"
+      ? { ...action, ask: displayTitle, summary: presented.summary }
+      : action,
+  );
+  const missingContext = missingActionContextNote(
+    action,
+    {
+      canOpenThread: Boolean(action.environmentId && action.threadId),
+      canAsk,
+    },
+    decisionLocale,
+  );
   const recommendedOptionId = resolveRecommendedOptionId(action);
-  const resolved = formatActionResolution(action);
+  const resolved = formatActionResolution(action, decisionLocale);
   const statusPill = actionStatusPill(action);
 
   const handleSnooze = async (preset: SnoozePreset) => {
@@ -841,7 +887,7 @@ export function ActionDetailSurface({
               variant="ghost-muted"
               size="xs"
               disabled={controlsDisabled}
-              onClick={() => onDiscussInChat(formatDiscussActionPrompt(action, titleFor(action)))}
+              onClick={() => onDiscussInChat(formatDiscussActionPrompt(action, displayTitle))}
             >
               <MessageSquarePlusIcon className="size-3.5" />
               <span>Discuss</span>
@@ -897,7 +943,7 @@ export function ActionDetailSurface({
           {/* Ask & Summary */}
           <div className="space-y-1.5">
             <h2 className="text-base leading-snug font-semibold tracking-[-0.014em] wrap-anywhere text-foreground">
-              {titleFor(action)}
+              {displayTitle}
             </h2>
             {summary ? (
               <p className="text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">
@@ -1001,12 +1047,17 @@ export function ActionDetailSurface({
                 />
               ) : action.steps.length > 0 ? (
                 <div className="min-w-0 space-y-3">
-                  {(workerFacts || quickStep) &&
+                  {(workerFacts || quickStep || action.steps.some((step) => step.help)) &&
                     action.steps.filter(canPublishActionStep).map((step) => (
                       <div key={step.id} className="space-y-1 text-xs wrap-anywhere">
                         {step.question !== action.ask && (
                           <p className="font-medium">{step.question}</p>
                         )}
+                        {step.help &&
+                          step.help !== action.summary &&
+                          step.help !== step.question && (
+                            <p className="text-muted-foreground">{step.help}</p>
+                          )}
                         {step.workerContext && (
                           <WorkerQuestionFacts
                             {...(quickStep ? { id: contextId } : {})}
@@ -1089,7 +1140,11 @@ export function ActionDetailSurface({
                         )}
                       >
                         <span className="flex max-w-full flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
-                          <span className="min-w-0 wrap-anywhere">{opt.label}</span>
+                          <span className="min-w-0 wrap-anywhere">
+                            {localizeSystemOptionLabel(action, opt, decisionLocale, {
+                              confirmedConversationLocale,
+                            })}
+                          </span>
                           {isRecommended ? (
                             <span className="inline-flex items-center gap-0.5 text-2xs text-success-foreground">
                               <SparklesIcon className="size-3" />
@@ -1221,7 +1276,9 @@ export function ActionDetailSurface({
                 <div className="flex items-start gap-1.5 rounded-lg border border-border/70 bg-muted/60 px-2.5 py-1.5 text-2xs">
                   <SparklesIcon className="mt-0.5 size-3 shrink-0 text-primary" />
                   <span className="text-muted-foreground">
-                    <strong className="font-medium text-foreground">Saved rule: </strong>
+                    <strong className="font-medium text-foreground">
+                      {historyLabels.savedRuleLabel}
+                    </strong>
                     {action.resolution.savedRule}
                   </span>
                 </div>
@@ -1231,7 +1288,9 @@ export function ActionDetailSurface({
                 <div className="flex items-start gap-1.5 rounded-lg border border-border/70 bg-muted/60 px-2.5 py-1.5 text-2xs">
                   <PaperclipIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
                   <span className="whitespace-pre-wrap text-muted-foreground">
-                    <strong className="font-medium text-foreground">Attached context: </strong>
+                    <strong className="font-medium text-foreground">
+                      {historyLabels.attachedContextLabel}
+                    </strong>
                     {action.resolution.sideChatNote}
                   </span>
                 </div>

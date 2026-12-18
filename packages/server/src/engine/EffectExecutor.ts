@@ -14,6 +14,7 @@ import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
 import {
   effectClassOf,
   scopedThreadIdentityKey,
+  workerModelCopy,
   workerThreadTitle,
   type Action,
   type SpaceId,
@@ -25,15 +26,23 @@ import {
   type ThreadId,
   type WakeId,
 } from "@echo/contracts";
-import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { CheckoutGuard, T3Gateway } from "../fleet/T3Gateway.ts";
+import { sourceControlFailure, type SourceControlFailure } from "../fleet/sourceControlFailure.ts";
 import { WorkerModelConfigurationError } from "../fleet/workerModel.ts";
 import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { evaluateActionGate, type GateFacts } from "./ActionGate.ts";
 import type { Budgets } from "./Budgets.ts";
+import { checkWorkerApproval, finishWorkerApproval, workerApprovalKey } from "./WorkerApproval.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
+import { shortWorkerName } from "./actionTitles.ts";
+import { redactCredentials } from "../redaction.ts";
+import type { WorkerInbox } from "./WorkerInbox.ts";
+import { CHECKOUT_CHANGED, checkLaunchSource, verifyCheckout } from "../mcp/launchTargets.ts";
 
 export interface EffectRequestResult {
   readonly outcome: "executed" | "needs_approval" | "refused";
+  readonly failure?: "limit" | SourceControlFailure;
   readonly effect: EffectRecord;
   readonly action?: Action;
   readonly threadId?: ThreadId;
@@ -56,6 +65,7 @@ export class EffectExecutor {
   private readonly store: OrchestrationStore;
   private readonly gateway: T3Gateway;
   private readonly budgets: Budgets;
+  private readonly operationSource: WorkerInbox["operationSource"] | undefined;
 
   private readonly onWorkerRegistered?:
     | ((
@@ -76,7 +86,9 @@ export class EffectExecutor {
       threadId: ThreadId,
       effect: EffectRecord,
     ) => void,
+    operationSource?: WorkerInbox["operationSource"],
   ) {
+    this.operationSource = operationSource;
     this.onWorkerRegistered = onWorkerRegistered;
     this.store = store;
     this.gateway = gateway;
@@ -108,7 +120,10 @@ export class EffectExecutor {
       input.payload.kind === "send_message"
         ? this.store.getManagedThread(input.payload.environmentId, input.payload.threadId)?.purpose
         : undefined;
-    input = { ...input, payload: prepareWorkerEffect(input.payload, purpose) };
+    // Detect language from the original request, before the worker protocol
+    // appends its English reporting instructions to the prompt.
+    const request = input.payload;
+    input = { ...input, payload: prepareWorkerEffect(request, purpose) };
     // Load the policy and mutable worker facts after the network round trip.
     // A user can change permissions while the pull request is being read.
     const pr =
@@ -167,7 +182,12 @@ export class EffectExecutor {
         createdAt: nowIso(),
         finishedAt: nowIso(),
       });
-      return { outcome: "refused", effect: record, reason: decision.reason };
+      return {
+        outcome: "refused",
+        effect: record,
+        reason: decision.reason,
+        ...(decision.failure && { failure: decision.failure }),
+      };
     }
 
     const nativeQuestion =
@@ -230,52 +250,105 @@ export class EffectExecutor {
           ? this.store.getThreadAssignment(input.payload.environmentId, input.payload.threadId)
           : null;
       const generation = assignment?.source === "move" ? `:${assignment.revision}` : "";
-      const action = this.store.actions.upsertAction(input.actor, {
-        spaceId: input.spaceId,
-        checkId: input.payload.kind === "launch_thread" ? (input.payload.checkId ?? null) : null,
-        environmentId: input.payload.environmentId,
-        threadId: "threadId" in input.payload ? (input.payload.threadId ?? null) : null,
-        source: "orchestrator",
-        sourceRef: effectId,
-        dedupeKey: `effect:${input.spaceId}:${payloadDigest}${generation}`,
-        kind: input.payload.kind === "merge_pr" ? "review" : "approval",
-        rank: 15,
-        ask: input.askTitle,
-        summary: `${input.summary}\n\nPolicy gate: ${decision.reason}`,
-        options: [
-          { id: "approve", label: "Approve and run", effect: input.payload },
-          { id: "dismiss", label: "Not now" },
-        ],
-        steps: [],
-        recommendation: null,
-        evidence: [],
-        effect: input.payload,
-        status: "open",
-        snoozedUntil: null,
-        resolvedBy: null,
-        resolution: null,
-        undo: null,
-        resolvedAt: null,
-      });
+      const approvalKey = workerApprovalKey(this.store, effectId);
+      const launch = approvalKey && request.kind === "launch_thread" ? request : null;
+      const french =
+        (launch || request.kind === "send_message" || request.kind === "settle_thread") &&
+        resolveServerActionLocale(this.store, {
+          spaceId: input.spaceId,
+          primaryTexts: launch
+            ? [launch.prompt, launch.title]
+            : request.kind === "send_message"
+              ? [request.message]
+              : [],
+          preferLiveConversation: true,
+        }) === "fr";
+      const gate =
+        request.kind === "send_message"
+          ? "Les règles de cet espace exigent votre accord avant d’envoyer un message de suivi."
+          : request.kind === "settle_thread"
+            ? "Les règles de cet espace exigent votre accord avant d’archiver ce worker."
+            : launch?.supervisedAssistance
+              ? "Chaque demande d’assistance supervisée nécessite votre accord."
+              : launch?.provider && launch.model
+                ? `Utiliser ${launch.provider} / ${launch.model} sur ${launch.environmentId} à la place du modèle configuré ?`
+                : "Les règles de cet espace exigent votre accord avant de démarrer ou de guider un worker.";
+      const approveLabel =
+        request.kind === "send_message"
+          ? "Autoriser et envoyer"
+          : request.kind === "settle_thread"
+            ? "Autoriser et archiver"
+            : "Autoriser et démarrer";
+      return this.store.atomic(() => {
+        const action = this.store.actions.upsertAction(input.actor, {
+          spaceId: input.spaceId,
+          checkId: input.payload.kind === "launch_thread" ? (input.payload.checkId ?? null) : null,
+          environmentId: input.payload.environmentId,
+          threadId: "threadId" in input.payload ? (input.payload.threadId ?? null) : null,
+          source: "orchestrator",
+          sourceRef: effectId,
+          dedupeKey: approvalKey ?? `effect:${input.spaceId}:${payloadDigest}${generation}`,
+          kind: input.payload.kind === "merge_pr" ? "review" : "approval",
+          rank: 15,
+          ask:
+            french && launch
+              ? launch.title
+                ? `Démarrer « ${shortWorkerName(redactCredentials(launch.title))} » ?`
+                : "Démarrer un nouveau worker ?"
+              : input.askTitle,
+          summary: french
+            ? `${input.summary}\n\nAutorisation requise. ${gate}`
+            : `${input.summary}\n\nPolicy gate: ${decision.reason}`,
+          options: [
+            {
+              id: "approve",
+              label: french ? approveLabel : "Approve and run",
+              effect: input.payload,
+            },
+            { id: "dismiss", label: french ? "Pas maintenant" : "Not now" },
+          ],
+          steps: [],
+          recommendation: null,
+          evidence: [],
+          effect: input.payload,
+          status: "open",
+          snoozedUntil: null,
+          resolvedBy: null,
+          resolution: null,
+          undo: null,
+          resolvedAt: null,
+        });
 
-      const record = this.store.actions.recordEffect(input.actor, {
-        id: effectId,
-        actionId: action.id,
-        wakeId: input.wakeId,
-        effectClass: decision.effectClass,
-        kind: input.payload.kind,
-        payload: input.payload,
-        payloadDigest,
-        gateVerdict: "ask",
-        gateReason: decision.reason,
-        status: "planned",
-        t3CommandId,
-        attempts: 0,
-        createdAt: nowIso(),
-        finishedAt: null,
-      });
+        if (approvalKey && (action.sourceRef !== effectId || action.status !== "open"))
+          throw new Error("This worker request already has a decision. Inspect its operation.");
+        const record = this.store.actions.recordEffect(
+          input.actor,
+          {
+            id: effectId,
+            actionId: action.id,
+            wakeId: input.wakeId,
+            effectClass: decision.effectClass,
+            kind: input.payload.kind,
+            payload: input.payload,
+            payloadDigest,
+            gateVerdict: "ask",
+            gateReason: decision.reason,
+            status: "planned",
+            t3CommandId,
+            attempts: 0,
+            createdAt: nowIso(),
+            finishedAt: null,
+          },
+          input.spaceId,
+        );
 
-      return { outcome: "needs_approval", effect: record, action, reason: decision.reason };
+        return {
+          outcome: "needs_approval" as const,
+          effect: record,
+          action,
+          reason: decision.reason,
+        };
+      });
     }
 
     // Verdict === "allow": commit EFFECT row BEFORE calling T3Gateway
@@ -363,6 +436,7 @@ export class EffectExecutor {
     return {
       outcome: executed.record.status === "done" ? "executed" : "refused",
       effect: executed.record,
+      ...(executed.failure && { failure: executed.failure }),
       ...(handledAction === undefined ? {} : { action: handledAction }),
       ...(executed.threadId === undefined ? {} : { threadId: executed.threadId }),
       reason:
@@ -370,6 +444,10 @@ export class EffectExecutor {
           ? decision.reason
           : (executed.error ?? "Execution failed."),
     };
+  }
+
+  workerApproval(action: Action, payloadDigest: string, deliveryId?: EffectId) {
+    return checkWorkerApproval(this.store, action, payloadDigest, this.operationSource, deliveryId);
   }
 
   /**
@@ -592,9 +670,11 @@ export class EffectExecutor {
     readonly record: EffectRecord;
     readonly threadId?: ThreadId;
     readonly error?: string;
+    readonly failure?: "limit" | SourceControlFailure;
     readonly action?: Action;
   }> {
     const automatic = effect.actionId === null;
+    let failure: EffectRequestResult["failure"];
     let commandAccepted = false;
     let release: (() => void) | undefined;
     let releaseFollowUp: (() => void) | undefined;
@@ -656,6 +736,29 @@ export class EffectExecutor {
           headShaMatches: true,
           ciGreen: pr.allChecksGreen,
           reviewClean: reviewClean === true,
+        };
+      }
+
+      // Startup and resume can dispatch a saved decision long after its
+      // approval. Verify the original checkout before the final policy and
+      // ownership checks, including automatically allowed picker launches.
+      let ensureCheckout: CheckoutGuard | undefined;
+      if (effect.payload.kind === "launch_thread" && effect.payload.checkoutDigest && spaceId) {
+        const check = await verifyCheckout(
+          { store: this.store, gateway: this.gateway },
+          spaceId,
+          effect.payload,
+          effect.payload.checkoutDigest,
+        ).catch(() => {
+          throw new Error(CHECKOUT_CHANGED);
+        });
+        ensureCheckout = (project) => {
+          try {
+            check(project);
+          } catch {
+            throw new Error(CHECKOUT_CHANGED);
+          }
+          if (automatic) checkLaunchSource(this.store, this.operationSource, spaceId, effect.id);
         };
       }
 
@@ -735,6 +838,10 @@ export class EffectExecutor {
       // exact native answer is still theirs to give, independent of management.
       const payload = effect.payload;
       const approval = effect.actionId ? this.store.actions.getAction(effect.actionId) : null;
+      const approvedOperation =
+        approval && effect.t3CommandId.startsWith("echo:user:")
+          ? this.workerApproval(approval, effect.payloadDigest, effect.id)
+          : undefined;
       const nativeAnswer =
         payload.kind === "answer_request" &&
         approval?.source === payload.source &&
@@ -777,7 +884,7 @@ export class EffectExecutor {
       // Recheck all automatic work after asynchronous reads and on crash recovery.
       // An explicit approval still authorizes the exact requested operation.
       // Archiving additionally requires a managed Echo worker even with approval.
-      if (automatic || payload.kind === "settle_thread") {
+      const checkGate = () => {
         const policy = spaceId && this.store.getPolicy(spaceId);
         if (!spaceId || !policy) throw new Error("The worker’s Space no longer exists.");
         const gate = evaluateActionGate(payload, policy, {
@@ -785,9 +892,11 @@ export class EffectExecutor {
           ...mergeFacts,
         });
         if (gate.verdict === "refuse" || (automatic && gate.verdict === "ask")) {
+          failure = gate.failure;
           throw new Error(gate.reason);
         }
-      }
+      };
+      if (automatic || payload.kind === "settle_thread") checkGate();
 
       const launchPolicy =
         effect.payload.kind === "launch_thread" && spaceId ? this.store.getPolicy(spaceId) : null;
@@ -805,6 +914,29 @@ export class EffectExecutor {
         throw new AutomationPausedError({ message: "Automation is paused." });
       if (automatic && payload.kind === "send_message")
         releaseFollowUp = this.budgets.reserveFollowUp(payload.environmentId, payload.threadId);
+      ensureCheckout?.();
+      // The gateway can await model or connection setup before submitting a
+      // command. Recheck the source at that boundary, even for messages with
+      // no checkout. Once sent, the original receipt remains authoritative.
+      let beforeSend = ensureCheckout;
+      if (automatic && payload.kind === "launch_thread") {
+        beforeSend = (project) => {
+          ensureCheckout?.(project);
+          // Project selection grants no consent. Read the current policy with
+          // the original wake so a stricter gate can stop an unsent launch.
+          checkGate();
+        };
+      } else if (approvedOperation && approval) {
+        beforeSend = (project) => {
+          ensureCheckout?.(project);
+          const current = this.store.actions.getAction(approval.id);
+          if (
+            !current ||
+            this.workerApproval(current, effect.payloadDigest, effect.id) !== approvedOperation
+          )
+            throw new Error("The approved worker request changed before dispatch.");
+        };
+      }
       release = this.store.automationDispatches.begin();
       const result = await this.gateway.executeEffect(
         payload,
@@ -812,6 +944,7 @@ export class EffectExecutor {
         workerModel,
         spaceId,
         pauseId,
+        ...(beforeSend ? ([beforeSend] as const) : []),
       );
       if (payload.kind === "launch_thread" && !result.threadId)
         throw new Error("Worker launch returned no thread.");
@@ -924,6 +1057,7 @@ export class EffectExecutor {
           status: "done",
           finishedAt: acceptedAt,
         });
+        if (effect.actionId) finishWorkerApproval(this.store, effect.id, "executed");
         return {
           record: done,
           ...(result.threadId === undefined ? {} : { threadId: result.threadId }),
@@ -969,7 +1103,16 @@ export class EffectExecutor {
         const action = this.openWorkerModelAction(spaceId, effect.payload, message);
         return { record: failed, error: message, action };
       }
-      return { record: failed, error: message };
+      // Only a gateway write can yield a repository rejection. In particular,
+      // the merge evidence read and policy checks happen before dispatch.
+      if (
+        release &&
+        (effect.kind === "publish_branch" ||
+          effect.kind === "open_pr" ||
+          effect.kind === "merge_pr")
+      )
+        failure = sourceControlFailure(err);
+      return { record: failed, error: message, ...(failure && { failure }) };
     } finally {
       releaseFollowUp?.();
       release?.();
@@ -978,8 +1121,15 @@ export class EffectExecutor {
 
   private openWorkerModelAction(spaceId: SpaceId, launch: WorkerLaunch, reason: string): Action {
     const machine = this.store.fleet.getEnvironment(launch.environmentId)?.name.trim();
+    const machineName = machine && machine !== launch.environmentId ? machine : null;
     const title = workerThreadTitle(launch.title, null);
     const role = launch.purpose === "review" ? "review" : "worker";
+    const locale = resolveServerActionLocale(this.store, {
+      spaceId,
+      primaryTexts: [title, launch.prompt],
+      preferLiveConversation: true,
+    });
+    const copy = workerModelCopy(role, machineName, title, reason, locale);
     return this.store.actions.upsertAction("system:worker_model", {
       spaceId,
       environmentId: launch.environmentId,
@@ -990,15 +1140,9 @@ export class EffectExecutor {
       dedupeKey: workerModelActionKey(spaceId, launch),
       kind: "failed",
       rank: 12,
-      ask:
-        machine && machine !== launch.environmentId
-          ? `Choose a ${role} model for ${machine}`
-          : `Choose a ${role} model`,
-      summary: `${reason}\n\nEcho couldn’t start ${title ? `“${title}”` : "this worker"}.`,
-      options: [
-        { id: "configured", label: "I’ve updated the model", hint: "Ask Echo to try again." },
-        { id: "skip", label: "Continue without this worker" },
-      ],
+      ask: copy.ask,
+      summary: copy.summary,
+      options: copy.options,
       steps: [],
       recommendation: null,
       evidence: [],
@@ -1010,6 +1154,14 @@ export class EffectExecutor {
       undo: null,
       resolvedAt: null,
     });
+  }
+
+  checkWakeBudget(spaceId: SpaceId, policy: SpacePolicy, wakeId: WakeId | null) {
+    // A delivered wake has already consumed one slot, including the last slot of the hour.
+    const wake = wakeId ? this.store.getWake(wakeId) : null;
+    const charged =
+      wake?.spaceId === spaceId && (wake.status === "delivered" || wake.status === "queued");
+    return charged ? null : this.budgets.checkWakeBudget(spaceId, policy);
   }
 
   private buildFacts(
@@ -1029,11 +1181,7 @@ export class EffectExecutor {
     ciGreen?: boolean;
     headShaMatches?: boolean;
   } {
-    // A delivered wake has already consumed one slot, including the last slot of the hour.
-    const wake = overrides.wakeId ? this.store.getWake(overrides.wakeId) : null;
-    const charged =
-      wake?.spaceId === spaceId && (wake.status === "delivered" || wake.status === "queued");
-    const wakeBudget = charged ? null : this.budgets.checkWakeBudget(spaceId, policy);
+    const wakeBudget = this.checkWakeBudget(spaceId, policy, overrides.wakeId);
     let budgetsRemaining = wakeBudget?.ok ?? true;
     let budgetReason = wakeBudget?.reason;
 

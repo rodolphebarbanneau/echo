@@ -2,9 +2,11 @@ import { resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { orchestratorThreadDestination } from "../routes/orchestratorThread";
 import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import {
+  DEFAULT_ACTION_LOCALE,
   ECHO_RPC_METHODS,
   type Action,
   type ActionId,
+  type ActionLocale,
   type EnvironmentId,
   type ThreadId,
 } from "@echo/contracts";
@@ -30,6 +32,8 @@ import {
   canUseActionSideChat,
   resolveAttachedExchangeId,
 } from "./ActionView.logic";
+import { actionQuestionsCopy } from "./actionLocale";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { waitForClarification } from "./clarification";
 import { Button, ChatMarkdown, Spinner, cn, randomUUID, toastManager } from "../t3";
 
@@ -59,10 +63,12 @@ function mergeHistory(
   return [...history, ...remaining.values()];
 }
 
-export function explainActionQuestion(action: Action): string {
-  return action.kind === "input"
-    ? "What do you need from me, and how will you use my answer?"
-    : "Explain this decision in plain terms. What would each choice change?";
+export function explainActionQuestion(
+  action: Action,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): string {
+  const copy = actionQuestionsCopy(locale);
+  return action.kind === "input" ? copy.explainInput : copy.explainDecision;
 }
 
 function appendActionSideChatExchange(
@@ -180,6 +186,7 @@ export function useActionDiscussion({
     key,
     action?.createdAt,
     action?.payloadDigest,
+    action?.reviewRevision,
     action?.status,
     eligible,
   ]);
@@ -253,11 +260,14 @@ export function useActionDiscussion({
     rememberSession(key, next);
   };
 
+  const { locale: decisionLocale } = useActionDecisionLocale(action);
   const askedSet = new Set<string>(history.map((item) => item.question));
   if (pendingQuestion) {
     askedSet.add(pendingQuestion);
   }
-  const remainingSuggestions = actionQuestions(action).filter((chip) => !askedSet.has(chip));
+  const remainingSuggestions = actionQuestions(action, decisionLocale).filter(
+    (chip) => !askedSet.has(chip),
+  );
 
   const submitQuestion = async (raw: string): Promise<boolean> => {
     const trimmed = raw.trim();
@@ -281,6 +291,7 @@ export function useActionDiscussion({
           readonly sideChatThreadId?: ThreadId | null;
         }>(ECHO_RPC_METHODS.actionsAskFirst, {
           actionId,
+          ...(action?.reviewRevision && { expectedReviewRevision: action.reviewRevision }),
           question: trimmed,
         }),
         controller.signal,
@@ -324,7 +335,10 @@ export function useActionDiscussion({
         parentThreadId: ThreadId;
         sideChatThreadId: ThreadId;
         sideChatEnvironmentId: EnvironmentId;
-      }>(ECHO_RPC_METHODS.actionsAttachSideChat, { actionId: action.id });
+      }>(ECHO_RPC_METHODS.actionsAttachSideChat, {
+        actionId: action.id,
+        ...(action.reviewRevision && { expectedReviewRevision: action.reviewRevision }),
+      });
       const {
         sideChatEnvironmentId: sourceEnvId,
         parentThreadId: sourceThreadId,

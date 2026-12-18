@@ -22,6 +22,14 @@ If automatic updates are unavailable, [download and verify the installer](/docs/
 
 For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
 
+## Upgrading to Alpha 20
+
+Alpha 20 upgrades the host database to schema 23. Back up the workspace first. Update the host and clients together, then reload browser tabs before answering edited reviews or choosing a Project.
+
+Existing answers, stops and delivery records stay in place. If an older approval could refer to several worker requests, inspect the original tasks and their delivery history before requesting a fresh approval. Updating Echo does not retry those commands.
+
+Earlier worker reports can still contain examples mistaken for work. Review each affected item in [Work](/docs/actions#correct-an-extracted-item). The update leaves existing decisions and dependencies intact.
+
 ## Upgrading to Alpha 19
 
 Alpha 19 keeps Alpha 18’s database schema. Update the workspace host and connected clients, then reload browser tabs. Restarting several items together and keeping a selection across pages both require the updated host.

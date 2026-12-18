@@ -1,4 +1,4 @@
-import { isWorkerRecovery, type Action } from "@echo/contracts";
+import { localizeSystemOptionLabel, type Action, type ActionLocale } from "@echo/contracts";
 import { ExternalLinkIcon, ListChecksIcon, LockKeyholeIcon, ShieldCheckIcon } from "lucide-react";
 import { useId, useState } from "react";
 import {
@@ -19,37 +19,16 @@ import {
   actionDecision,
   isThreadDecision,
 } from "./ActionView.logic";
-import { useRecoveryLanguage } from "./recoverySubjects";
-
-function decisionSummary(action: Action): string {
-  const proposal = action.proposal;
-  switch (proposal?.kind) {
-    case "check":
-      return "Include this check in the Goal. This does not mark it met or authorize any command.";
-    case "goal":
-      return {
-        delete: "Delete the Goal and its checks permanently. Worker threads stay available.",
-        pause: "Stop scheduling new work for this Goal. Existing threads remain available.",
-        resume: "Allow Echo to continue work on the remaining checks.",
-      }[proposal.operation];
-    case "preference":
-      return "Guide future work in this Space without changing permissions.";
-    case "ask_before_steering":
-      return "Require your approval each time Echo starts or steers a worker in this Space.";
-    case "ask_before_merging":
-      return "Require your approval before Echo merges a pull request in this Space.";
-    case "protect_branch":
-      return `Apply branch protection to “${proposal.branch}” in this Space.`;
-    default:
-      return "Start a supervised worker for this task. You handle sign-in, tokens and verification codes in the browser.";
-  }
-}
+import { decisionOptionHint, decisionPanelCopy } from "./actionLocale";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
+import { ProjectLaunchPanel } from "./ProjectLaunchPanel";
 
 export function ActionDecisionPanel({
   action,
   disabled,
   automation = "running",
   canSavePermission = false,
+  decisionLocale,
   onChoose,
   onOpenThread,
 }: {
@@ -57,15 +36,36 @@ export function ActionDecisionPanel({
   readonly disabled: boolean;
   readonly automation?: ActionAutomation;
   readonly canSavePermission?: boolean;
+  readonly decisionLocale?: ActionLocale | undefined;
   readonly onChoose: (optionId: string) => void;
   readonly onOpenThread: () => void;
 }) {
   const decision = actionDecision(action);
-  const fr = useRecoveryLanguage() === "fr" && decision === "recovery" && isWorkerRecovery(action);
-  const heading = fr ? "Votre décision" : "Your decision";
+  const { locale, confirmedConversationLocale } = useActionDecisionLocale(action, {
+    overrideLocale: decisionLocale,
+  });
+  const copy = decisionPanelCopy(locale);
+  const heading = copy.heading;
   const id = useId();
   const [confirming, setConfirming] = useState<string | null>(null);
   if (!decision) return null;
+  if (decision === "project")
+    return (
+      <ProjectLaunchPanel
+        key={action.id}
+        action={action}
+        disabled={disabled}
+        held={automation !== "running"}
+        fr={locale === "fr"}
+        onChoose={onChoose}
+      />
+    );
+  if (decision === "guidance")
+    return (
+      <Button size="sm" variant="outline" disabled={disabled} onClick={() => onChoose("dismiss")}>
+        {copy.closeWithoutRetrying}
+      </Button>
+    );
 
   if (isThreadDecision(decision)) {
     const linked = Boolean(action.environmentId && action.threadId);
@@ -74,25 +74,26 @@ export function ActionDecisionPanel({
     return (
       <section
         className="space-y-3 rounded-xl border border-border bg-card p-4"
-        aria-label={privateStep ? "Private step" : "Worker question"}
+        aria-label={privateStep ? copy.privateStepLabel : copy.workerQuestionLabel}
       >
         <p className="flex items-start gap-2 text-sm text-muted-foreground">
           <Icon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
           {privateStep
             ? linked
-              ? "Enter private information only in the worker’s secure prompt. This Action updates automatically."
-              : "The worker thread is unavailable. Keep private information out of chat."
+              ? copy.privateLinked
+              : copy.privateUnlinked
             : linked
-              ? "Complete this question in the worker thread. This Action updates automatically."
-              : "The worker thread is unavailable."}
+              ? copy.nativeLinked
+              : copy.nativeUnlinked}
         </p>
         <Button size="sm" disabled={disabled || !linked} onClick={onOpenThread}>
           <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
-          Open worker thread
+          {copy.openWorkerThread}
         </Button>
       </section>
     );
   }
+  const panelDecision = decision;
   const destructive = action.proposal?.kind === "goal" && action.proposal.operation === "delete";
   const persistentOption = action.options.find((option) => option.id === "acceptAlways");
   const command = action.evidence.find((block) => block.kind === "command")?.command;
@@ -107,51 +108,8 @@ export function ActionDecisionPanel({
     command,
     persistentOption,
   ]);
-  function optionHint(id: string) {
-    if (decision === "recovery") {
-      if (fr)
-        return id === "retry"
-          ? "L’orchestrateur examinera ces rapports pour planifier la suite. Ce choix ne relance aucune commande."
-          : "Les tâches quittent la file d’examen. Aucune n’est marquée comme terminée.";
-      if (action.dedupeKey.startsWith("route-recovery:"))
-        return id === "retry"
-          ? "Ask Root to review the saved response again. This does not repeat the Space’s work."
-          : "Close the request without another review by Root.";
-      return id === "retry"
-        ? "Return these reports to the Orchestrator to plan the next steps. This choice repeats no commands."
-        : "Leave the work out of the review queue. Nothing is marked complete.";
-    }
-    if (decision === "delivery") {
-      return id === "inspect_delivery"
-        ? "Check whether the worker received your answer without sending it again."
-        : "Close this notice and leave the saved answer unchanged.";
-    }
-    if (decision === "manual") {
-      if (id === "ready")
-        return "Confirm you finished setup privately. Keep credentials out of chat.";
-      if (id === "blocked") return "Let Echo know setup is still blocked.";
-      return "Stop without confirming access.";
-    }
-    if (decision === "permission") {
-      switch (id) {
-        case "approve":
-          return "Allow this request once.";
-        case "acceptForSession":
-          return "Allow matching requests during this worker session.";
-        case "acceptAlways":
-          return "Save permission for matching requests in future sessions.";
-        case "cancel":
-          return "Cancel the worker’s current task.";
-        default:
-          return "Deny this request and notify the worker.";
-      }
-    }
-    if (id === "approve") return decisionSummary(action);
-    if (id === "manual") return "Keep control of this task. Echo will wait for your update.";
-    if (action.proposal?.kind === "check") return "Remove this proposed check.";
-    if (decision === "assistance") return "Do not start a worker for this task.";
-    if (action.proposal?.kind === "goal") return "Keep the Goal and its checks as they are.";
-    return "Keep the current Space settings.";
+  function optionHint(optionId: string) {
+    return decisionOptionHint(action, panelDecision, optionId, locale);
   }
 
   return (
@@ -161,11 +119,10 @@ export function ActionDecisionPanel({
       </div>
       {action.options.map((option, index) => {
         if (!acceptsActionReply(action, { optionId: option.id })) return null;
-        const label = fr
-          ? option.id === "retry"
-            ? "Demander un nouvel examen"
-            : "Clore sans nouvel examen"
-          : option.label;
+        const label =
+          decision === "permission"
+            ? option.label
+            : localizeSystemOptionLabel(action, option, locale, { confirmedConversationLocale });
         const permanent = decision === "permission" && option.id === "acceptAlways";
         const changesRules =
           option.id === "approve" &&
@@ -209,8 +166,8 @@ export function ActionDecisionPanel({
             >
               {denied
                 ? changesRules
-                  ? "Changing Space rules requires access to workspace settings."
-                  : "Saving permission requires access to workspace settings."
+                  ? copy.deniedChangeRules
+                  : copy.deniedSavePermission
                 : optionHint(option.id)}
             </span>
             {showHint && (
@@ -237,7 +194,7 @@ export function ActionDecisionPanel({
           >
             <AlertDialogPopup>
               <AlertDialogHeader>
-                <AlertDialogTitle>Always allow matching requests?</AlertDialogTitle>
+                <AlertDialogTitle>{copy.alwaysAllowTitle}</AlertDialogTitle>
                 <AlertDialogDescription className="max-h-[40dvh] overflow-y-auto whitespace-pre-wrap wrap-anywhere">
                   {action.ask}
                   {action.summary && action.summary !== action.ask && action.summary !== command
@@ -254,13 +211,10 @@ export function ActionDecisionPanel({
                       <span className="block text-warning-foreground">{persistentOption.hint}</span>
                     )}
                 </AlertDialogDescription>
-                <p className="text-sm text-muted-foreground">
-                  The provider can approve matching requests in future sessions without asking you
-                  again.
-                </p>
+                <p className="text-sm text-muted-foreground">{copy.alwaysAllowNote}</p>
               </AlertDialogHeader>
               <AlertDialogFooter>
-                <AlertDialogClose render={<Button variant="outline">Go back</Button>} />
+                <AlertDialogClose render={<Button variant="outline">{copy.goBack}</Button>} />
                 <Button
                   disabled={disabled || optionOnHold(action, persistentOption, automation)}
                   onClick={() => {
@@ -268,7 +222,7 @@ export function ActionDecisionPanel({
                     onChoose("acceptAlways");
                   }}
                 >
-                  Always allow
+                  {copy.alwaysAllowConfirm}
                 </Button>
               </AlertDialogFooter>
             </AlertDialogPopup>

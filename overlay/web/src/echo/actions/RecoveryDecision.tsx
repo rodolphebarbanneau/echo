@@ -10,7 +10,8 @@ import type { EchoContextValue } from "../EchoProvider";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { Button } from "../t3";
 import type { ReportCommit } from "./reportItems";
-import { useRecoveryAccess, useRecoveryLanguage } from "./recoverySubjects";
+import { useRecoveryAccess } from "./recoverySubjects";
+import { useActionDecisionLocale, usePublishRecoveryPageLocale } from "./useActionDecisionLocale";
 
 type Client = Pick<EchoContextValue, "rpc" | "activeHostEnvironmentId" | "status" | "state"> &
   Partial<Pick<EchoContextValue, "refreshSnapshot">>;
@@ -219,8 +220,6 @@ export function useRecoveryDecision(
   submit: (target: Action, payload: { optionId: string }, commit: ReportCommit) => Promise<boolean>,
 ) {
   const active = !!action && isWorkerRecovery(action);
-  const language = useRecoveryLanguage();
-  const fr = language === "fr";
   const { activeHostEnvironmentId, rpc, status, state, refreshSnapshot } = client;
   const connected = status === "connected" && !!activeHostEnvironmentId;
   const identity = JSON.stringify([
@@ -308,6 +307,12 @@ export function useRecoveryDecision(
 
   const page =
     connected && current?.source === origin && current.access === access ? current.page : undefined;
+  usePublishRecoveryPageLocale(active ? action : null, page);
+  const { locale } = useActionDecisionLocale(active ? action : null, {
+    recoveryPage: page,
+    state,
+  });
+  const fr = locale === "fr";
   const disabled =
     active &&
     (!canOperate ||
@@ -377,7 +382,7 @@ export function useRecoveryDecision(
         page={page}
         action={action}
         fr={fr}
-        change={current?.change?.[language]}
+        change={current?.change?.[locale]}
         next={() => {
           if (!loading && page.next !== null) reload(page.next);
         }}

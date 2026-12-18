@@ -1,8 +1,13 @@
 import {
   ASSISTANCE_TTL_MS,
   assistanceExpiresAt,
+  assistanceProposalCopy,
   assistanceWindowClosed,
+  checkProposalCopy,
   EchoRpcError,
+  goalChangeProposalCopy,
+  ruleProposalCopy,
+  stripAssistanceFooter,
   type Action,
   type ActionProposal,
   type EffectPayload,
@@ -15,6 +20,7 @@ import {
 } from "@echo/contracts";
 import { redactCredentials } from "../redaction.ts";
 import { SHARED_BROWSER_GUIDANCE } from "./assistanceThread.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
 import { epochMillis, isoAt } from "../time.ts";
 import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
@@ -43,15 +49,18 @@ export function proposeGoalChange(
   ) {
     throw new Error(`Cannot ${operation} a ${goal.status} Goal.`);
   }
-  const verb = { pause: "Pause", resume: "Resume", delete: "Delete" }[operation];
+  const locale = resolveServerActionLocale(store, {
+    spaceId,
+    primaryTexts: [reason],
+    secondaryTexts: [goal.title],
+  });
+  const copy = goalChangeProposalCopy(goal.title, operation, reason, locale);
   return createProposal(store, actor, spaceId, {
     proposal: { kind: "goal", goalId: goal.id, operation, expectedDigest: goalDigest(store, goal) },
-    ask: `${verb} “${goal.title}”?`,
-    summary:
-      operation === "delete"
-        ? `This permanently removes the Goal, its checks and their links. Worker threads are kept.\n\n${reason}`
-        : reason,
-    confirm: `${verb} Goal`,
+    ask: copy.ask,
+    summary: copy.summary,
+    confirm: copy.confirm,
+    decline: copy.decline,
   });
 }
 
@@ -66,21 +75,18 @@ export function proposeCheckDecision(
     checkId: check.id,
     expectedDigest: sha256Hex(canonicalJson(check)),
   };
+  const locale = resolveServerActionLocale(store, {
+    spaceId: goal.spaceId,
+    primaryTexts: [check.text, check.expectedProof],
+    secondaryTexts: [goal.title],
+  });
+  const copy = checkProposalCopy(goal.title, check, locale);
   return createProposal(store, actor, goal.spaceId, {
     proposal,
-    ask: `Add this check to “${goal.title}”?`,
-    summary: [
-      check.text,
-      check.expectedProof,
-      check.verifierKind === "command"
-        ? "The command needs separate approval before it can run."
-        : check.decider === "human"
-          ? "You decide when this check is met."
-          : `Verified by Echo using ${check.verifierKind.replaceAll("_", " ")}.`,
-    ]
-      .filter(Boolean)
-      .join("\n\n"),
-    confirm: "Add check",
+    ask: copy.ask,
+    summary: copy.summary,
+    confirm: copy.confirm,
+    decline: copy.decline,
   });
 }
 
@@ -94,22 +100,17 @@ export function proposeRule(
   if (rule.kind === "protect_branch" && /[\s\u0000-\u001f]/u.test(rule.branch)) {
     throw new Error("Choose a valid branch or branch pattern.");
   }
-  const ask =
-    rule.kind === "preference"
-      ? "Save this Space preference?"
-      : rule.kind === "protect_branch"
-        ? `Protect branch “${rule.branch}” in this Space?`
-        : rule.kind === "ask_before_steering"
-          ? "Require approval before Echo starts or steers workers?"
-          : "Require approval before Echo merges pull requests?";
+  const locale = resolveServerActionLocale(store, {
+    spaceId,
+    primaryTexts: [rule.kind === "preference" ? rule.text : reason],
+  });
+  const copy = ruleProposalCopy(rule, reason, locale);
   return createProposal(store, actor, spaceId, {
     proposal: rule,
-    ask,
-    summary:
-      rule.kind === "preference"
-        ? `${rule.text}\n\nThis guides the orchestrator. It cannot change permissions.`
-        : `This changes the enforced Space policy.\n\n${reason}`,
-    confirm: rule.kind === "preference" ? "Save preference" : "Apply restriction",
+    ask: copy.ask,
+    summary: copy.summary,
+    confirm: copy.confirm,
+    decline: copy.decline,
   });
 }
 
@@ -154,17 +155,9 @@ export function proposalReceipt(action: Action) {
   return { actionId: action.id, status: action.status, ...assistanceTiming(action) };
 }
 
-const assistanceFooter =
-  "\n\nAfter approval, open the shared browser here and keep that tab visible. Handle sign-in and private details yourself.";
-
 /** Manual handoff needs the task, without instructions for an approved browser session. */
 export function assistanceTaskSummary(summary: string) {
-  if (summary.endsWith(assistanceFooter)) return summary.slice(0, -assistanceFooter.length);
-  // Older approvals also persisted a machine and project identifier in the footer.
-  return summary.replace(
-    /\n\nMachine: [^\n]+ · Project: [^\n]+\nA supervised worker will use the available browser tools for this task\.[^\n]*$/u,
-    "",
-  );
+  return stripAssistanceFooter(summary);
 }
 
 export function proposeAssistance(
@@ -206,11 +199,18 @@ export function proposeAssistance(
       task,
     ].join("\n"),
   });
+  const locale = resolveServerActionLocale(store, {
+    spaceId,
+    primaryTexts: [task],
+  });
+  const copy = assistanceProposalCopy(machine.name, task, locale);
   return createProposal(store, actor, spaceId, {
     effect,
-    ask: `Open a supervised browser on ${machine.name}?`,
-    summary: task + assistanceFooter,
-    confirm: "Start supervised assistance",
+    ask: copy.ask,
+    summary: copy.summary,
+    confirm: copy.confirm,
+    decline: copy.decline,
+    ...(copy.manual ? { manual: copy.manual } : {}),
   });
 }
 
@@ -218,7 +218,7 @@ function createProposal(
   store: OrchestrationStore,
   actor: string,
   spaceId: SpaceId,
-  input: { ask: string; summary: string; confirm: string } & (
+  input: { ask: string; summary: string; confirm: string; decline: string; manual?: string } & (
     | { proposal: ActionProposal; effect?: never }
     | { effect: Extract<EffectPayload, { kind: "launch_thread" }>; proposal?: never }
   ),
@@ -248,8 +248,8 @@ function createProposal(
     ...(input.proposal ? { proposal: input.proposal } : {}),
     options: [
       { id: "approve", label: input.confirm, ...(input.effect ? { effect: input.effect } : {}) },
-      ...(input.effect ? [{ id: "manual", label: "I’ll do it myself" }] : []),
-      { id: "decline", label: "Decline" },
+      ...(input.effect ? [{ id: "manual", label: input.manual ?? "I’ll do it myself" }] : []),
+      { id: "decline", label: input.decline },
     ],
     steps: [],
     recommendation: null,

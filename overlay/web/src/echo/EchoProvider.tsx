@@ -47,6 +47,8 @@ import { EchoWindowHost } from "./desktop/EchoWindowHost";
 
 export interface EchoContextValue {
   readonly state: EchoClientState;
+  /** Latest server state for event-time access checks, ahead of React's next commit. */
+  readonly getState?: () => EchoClientState;
   readonly layout: ReturnType<typeof useWorkspaceLayout>;
   readonly status: EchoClientState["status"];
   /** True only while awaiting the first workspace snapshot, never on a reconnect with cached data. */
@@ -214,6 +216,7 @@ function EchoConnectionSession({
 
   // Keep command identities stable for effects that load data when the Master changes.
   const [commands] = useState(() => ({
+    getState: () => connection.getState(),
     retryConnection: () => connection.retryNow(),
     refreshSnapshot: () => connection.refreshSnapshot(),
     rpc: <TResult,>(method: EchoRpcMethod, payload: Record<string, unknown> = {}) =>

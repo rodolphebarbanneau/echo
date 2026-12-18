@@ -5,20 +5,27 @@ import type {
   Action,
   ActionId,
   EnvironmentId,
+  GoalCheckId,
+  GoalId,
   IsoDateTime,
   ProjectId,
   RunId,
   SpaceId,
+  ThreadAssignment,
   ThreadId,
   WorkerResult,
 } from "@echo/contracts";
 import {
   buildPendingDecisionPreview,
   buildSavedDecisionReceipt,
+  canLookupReportDecision,
   decisionReports,
   formatReportItemDecisionLabel,
+  hasUncheckedStoppedPrerequisite,
   isOrdinaryReviewDecision,
+  itemPrerequisiteState,
   labelDecisionReports,
+  prerequisiteStatusLabel,
   recordedStopCount,
   recordedStopRefs,
   reportDecisionListReceipt,
@@ -1187,5 +1194,839 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       { text: "Check internal links", status: "Waiting on another Action" },
       { text: "Confirm legal copy", status: "Stopped by another decision" },
     ]);
+  });
+
+  it("surfaces stopped and open prerequisites separately after partial restart, single stop, and split decisions (#70)", () => {
+    const state = emptyEchoState();
+    const first = makeReview({
+      id: "act_first" as ActionId,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: {
+        optionId: "internal",
+        stopItems: [{ resultId: "res_guide", revision: 1, itemIds: ["a", "b"] }],
+      },
+    });
+    const second = makeReview({
+      id: "act_second" as ActionId,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: {
+        optionId: "internal",
+        stopItems: [{ resultId: "res_guide", revision: 2, itemIds: ["b"] }],
+      },
+    });
+
+    const stopDecision = (actionId: ActionId) => ({
+      actionId,
+      optionId: "internal",
+      label: "Keep the guide internal",
+      operation: "stop" as const,
+      phase: "initial" as const,
+      at: RESOLVED_AT,
+    });
+    const restartDecision = (actionId: ActionId) => ({
+      actionId,
+      optionId: "internal",
+      label: "Keep the guide internal",
+      operation: "restart" as const,
+      phase: "later" as const,
+      at: RESTARTED_AT,
+    });
+
+    // 1. Same decision stopped A and B; user restarted ONLY B while A stays stopped.
+    const partialRestartReport = makeReport({
+      revision: 3,
+      items: [
+        {
+          id: "a",
+          kind: "task",
+          text: "Prepare an export",
+          canStop: false,
+          disposition: { kind: "stopped", reference: first.id, reason: "Stopped", at: RESOLVED_AT },
+          userDecisions: [stopDecision(first.id)],
+        },
+        {
+          id: "b",
+          kind: "task",
+          text: "Check the export",
+          dependsOn: ["a"],
+          canStop: true,
+          userDecisions: [stopDecision(first.id), restartDecision(first.id)],
+        },
+      ],
+    });
+    const partialReceipt = buildSavedDecisionReceipt({
+      action: first,
+      reports: decisionReports(state, first, [partialRestartReport]),
+      lookup: "ready",
+    })!;
+    expect(partialReceipt.stoppedItems).toMatchObject([
+      {
+        itemId: "a",
+        initialStopLabel: "Stopped with this answer",
+        laterChanges: [],
+        currentStatus: null,
+      },
+      {
+        itemId: "b",
+        initialStopLabel: "Stopped with this answer",
+        laterChanges: [{ label: "Restarted later", at: RESTARTED_AT }],
+        currentStatus: "Blocked by a stopped prerequisite",
+      },
+    ]);
+
+    // After A is also restarted, A is pending so B transitions to waiting on an open prerequisite.
+    const bothRestartedReport = makeReport({
+      revision: 4,
+      items: [
+        {
+          id: "a",
+          kind: "task",
+          text: "Prepare an export",
+          canStop: true,
+          userDecisions: [stopDecision(first.id), restartDecision(first.id)],
+        },
+        partialRestartReport.items[1]!,
+      ],
+    });
+    const afterARestart = buildSavedDecisionReceipt({
+      action: first,
+      reports: decisionReports(state, first, [bothRestartedReport]),
+      lookup: "ready",
+    })!;
+    expect(afterARestart.stoppedItems).toMatchObject([
+      { itemId: "a", currentStatus: null },
+      {
+        itemId: "b",
+        laterChanges: [{ label: "Restarted later", at: RESTARTED_AT }],
+        currentStatus: "Waiting on an open prerequisite",
+      },
+    ]);
+
+    // 2. Only A stopped; linked B left unstopped with canStop=true distinguishes eligibility from readiness.
+    const singleStopAction = makeReview({
+      id: "act_single" as ActionId,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: {
+        optionId: "internal",
+        stopItems: [{ resultId: "res_guide", revision: 1, itemIds: ["a"] }],
+      },
+    });
+    const singleStopReport = makeReport({
+      revision: 2,
+      items: [
+        {
+          id: "a",
+          kind: "task",
+          text: "Prepare an export",
+          canStop: false,
+          disposition: {
+            kind: "stopped",
+            reference: singleStopAction.id,
+            reason: "Stopped",
+            at: RESOLVED_AT,
+          },
+          userDecisions: [stopDecision(singleStopAction.id)],
+        },
+        {
+          id: "b",
+          kind: "task",
+          text: "Check the export",
+          dependsOn: ["a"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+      ],
+    });
+    const singleStopReceipt = buildSavedDecisionReceipt({
+      action: singleStopAction,
+      reports: decisionReports(state, singleStopAction, [singleStopReport]),
+      lookup: "ready",
+    })!;
+    expect(singleStopReceipt.unstoppedLinkedItems).toMatchObject([
+      { itemId: "b", status: "Eligible to stop · Blocked by a stopped prerequisite" },
+    ]);
+
+    // 3. Split decisions: decision 1 stopped A, decision 2 stopped B.
+    // Filtering for decision 2 hides A from decision 2's list while preserving the stop warning and receipt state.
+    const splitBeforeRestart = makeReport({
+      revision: 3,
+      items: [
+        {
+          id: "a",
+          kind: "task",
+          text: "Confidential prereq A",
+          canStop: false,
+          disposition: { kind: "stopped", reference: first.id, reason: "Stopped", at: RESOLVED_AT },
+          userDecisions: [stopDecision(first.id)],
+        },
+        {
+          id: "b",
+          kind: "task",
+          text: "Check the export",
+          dependsOn: ["a"],
+          canStop: false,
+          disposition: {
+            kind: "stopped",
+            reference: second.id,
+            reason: "Stopped",
+            at: RESOLVED_AT,
+          },
+          userDecisions: [stopDecision(second.id)],
+        },
+      ],
+    });
+    const secondReports = decisionReports(state, second, [splitBeforeRestart]);
+    expect(secondReports).toHaveLength(1);
+    expect(secondReports[0]!.items.map((item) => item.id)).toEqual(["b"]);
+    const bKey = reportItemKey(secondReports[0]!, secondReports[0]!.items[0]!);
+    expect(
+      hasUncheckedStoppedPrerequisite(
+        secondReports[0]!,
+        secondReports[0]!.items[0]!,
+        new Set([bKey]),
+      ),
+    ).toBe(true);
+
+    // Same-decision restart selecting BOTH A and B clears the unchecked-stop warning.
+    const bothStoppedSame = makeReport({
+      revision: 3,
+      items: [
+        splitBeforeRestart.items[0]!,
+        {
+          ...splitBeforeRestart.items[1]!,
+          disposition: { kind: "stopped", reference: first.id, reason: "Stopped", at: RESOLVED_AT },
+          userDecisions: [stopDecision(first.id)],
+        },
+      ],
+    });
+    const sameReports = decisionReports(state, first, [bothStoppedSame]);
+    const sameAKey = reportItemKey(sameReports[0]!, sameReports[0]!.items[0]!);
+    const sameBKey = reportItemKey(sameReports[0]!, sameReports[0]!.items[1]!);
+    expect(
+      hasUncheckedStoppedPrerequisite(
+        sameReports[0]!,
+        sameReports[0]!.items[1]!,
+        new Set([sameBKey]),
+      ),
+    ).toBe(true);
+    expect(
+      hasUncheckedStoppedPrerequisite(
+        sameReports[0]!,
+        sameReports[0]!.items[1]!,
+        new Set([sameAKey, sameBKey]),
+      ),
+    ).toBe(false);
+
+    // After restarting B under decision 2 (A still stopped under decision 1), receipt shows blocked prerequisite without leaking A.
+    const splitAfterRestartB = makeReport({
+      revision: 4,
+      items: [
+        splitBeforeRestart.items[0]!,
+        {
+          id: "b",
+          kind: "task",
+          text: "Check the export",
+          dependsOn: ["a"],
+          canStop: true,
+          userDecisions: [stopDecision(second.id), restartDecision(second.id)],
+        },
+      ],
+    });
+    const splitReceipt = buildSavedDecisionReceipt({
+      action: second,
+      reports: decisionReports(state, second, [splitAfterRestartB]),
+      lookup: "ready",
+    })!;
+    expect(splitReceipt.stoppedItems).toMatchObject([
+      {
+        itemId: "b",
+        laterChanges: [{ label: "Restarted later", at: RESTARTED_AT }],
+        currentStatus: "Blocked by a stopped prerequisite",
+      },
+    ]);
+    expect(JSON.stringify(splitReceipt)).not.toContain("Confidential prereq A");
+  });
+
+  it("evaluates genuine prerequisite semantics across decisions, checks, delegations, extraction dismissals, and chains (#70)", () => {
+    const decisionAction = makeReview({
+      id: "act_q" as ActionId,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: { optionId: "internal" },
+    });
+    const openQuestion = makeReview({ id: "act_open_q" as ActionId, status: "open" });
+    const checkId = "chk_1" as GoalCheckId;
+    const goalId = "goal_1" as GoalId;
+    const state = {
+      ...emptyEchoState(),
+      actions: new Map([
+        [decisionAction.id, decisionAction],
+        [openQuestion.id, openQuestion],
+      ]),
+      checks: new Map([
+        [
+          checkId,
+          {
+            id: checkId,
+            goalId,
+            text: "Tests pass",
+            position: 0,
+            status: "active" as const,
+            decider: "human" as const,
+            verifierKind: "none" as const,
+            verifierConfig: { kind: "none" as const },
+            verifierApprovalDigest: null,
+            expectedProof: null,
+            met: true,
+            heldOpen: false,
+            proofKind: "attestation" as const,
+            proofText: "Verified",
+            proofBy: "user",
+            proofAt: RESOLVED_AT,
+            lastVerifiedAt: RESOLVED_AT,
+            lastCommandResult: null,
+          },
+        ],
+      ]),
+    };
+    const owner = makeReview({
+      id: "act_owner" as ActionId,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: { optionId: "internal" },
+    });
+    const report = makeReport({
+      items: [
+        {
+          id: "q_ready",
+          kind: "decision",
+          text: "Resolved choice",
+          disposition: {
+            kind: "action",
+            reference: decisionAction.id,
+            reason: "Answered",
+            at: RESOLVED_AT,
+          },
+        },
+        {
+          id: "q_open",
+          kind: "decision",
+          text: "Open choice",
+          disposition: {
+            kind: "action",
+            reference: openQuestion.id,
+            reason: "Open",
+            at: CREATED_AT,
+          },
+        },
+        {
+          id: "chk_ok",
+          kind: "task",
+          text: "Verify build",
+          disposition: {
+            kind: "verification",
+            reference: checkId,
+            reason: "Passed",
+            at: RESOLVED_AT,
+          },
+        },
+        {
+          id: "ext_err",
+          kind: "blocker",
+          text: "False extraction",
+          disposition: { kind: "extraction_error", reason: "Example only", at: RESOLVED_AT },
+        },
+        {
+          id: "deleg",
+          kind: "task",
+          text: "Run export worker",
+          disposition: {
+            kind: "delegated",
+            reference: "eff_1",
+            reason: "Dispatched",
+            at: RESOLVED_AT,
+          },
+        },
+        {
+          id: "root_stop",
+          kind: "task",
+          text: "Root stopped",
+          disposition: {
+            kind: "stopped",
+            reference: "act_other",
+            reason: "Stopped",
+            at: RESOLVED_AT,
+          },
+        },
+        { id: "mid_pending", kind: "task", text: "Middle pending", dependsOn: ["root_stop"] },
+        {
+          id: "t_ready",
+          kind: "task",
+          text: "Ready task",
+          dependsOn: ["q_ready", "chk_ok"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "t_open",
+          kind: "task",
+          text: "Behind open q",
+          dependsOn: ["q_open"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "t_deleg",
+          kind: "task",
+          text: "Behind delegated",
+          dependsOn: ["deleg"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "t_ext",
+          kind: "task",
+          text: "Behind extraction err",
+          dependsOn: ["ext_err"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "t_chain",
+          kind: "task",
+          text: "Transitive stopped",
+          dependsOn: ["mid_pending"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "t_missing",
+          kind: "task",
+          text: "Missing dep",
+          dependsOn: ["nope"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "cyc_a",
+          kind: "task",
+          text: "Cycle A",
+          dependsOn: ["cyc_b"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "cyc_b",
+          kind: "task",
+          text: "Cycle B",
+          dependsOn: ["cyc_a"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+      ],
+    });
+    const [filtered] = decisionReports(state, owner, [report]);
+    const stateOf = (id: string) =>
+      itemPrerequisiteState(
+        filtered!,
+        filtered!.items.find((item) => item.id === id)!,
+      );
+
+    expect(stateOf("t_ready").status).toBe("ready");
+    expect(stateOf("t_open").status).toBe("waiting");
+    expect(stateOf("t_deleg").status).toBe("waiting");
+    expect(stateOf("t_ext").status).toBe("review");
+    expect(stateOf("t_chain")).toEqual({
+      status: "stopped",
+      stoppedIds: ["root_stop"],
+      hasWaiting: true,
+      hasReview: false,
+    });
+    expect(stateOf("t_missing").status).toBe("review");
+    expect(stateOf("cyc_a").status).toBe("waiting");
+  });
+
+  it("hides decision reports and skips receipt lookup when the decision thread moved, predates a move-back, or its environment was removed", () => {
+    const decisionThread = "thread_decision" as ThreadId;
+    const resolvedDecision = makeReview({
+      environmentId: ENV_ID,
+      threadId: decisionThread,
+      createdRevision: 2,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: { optionId: "internal" },
+    });
+    const report = makeReport({
+      assignmentRevision: 1,
+      items: [
+        {
+          id: "preview",
+          kind: "task",
+          text: "Prepare public preview",
+          canStop: true,
+          linkedToDecision: true,
+        },
+      ],
+    });
+    const activeSpace = {
+      id: SPACE_ID,
+      name: "Guide",
+      color: "#3b82f6",
+      description: "",
+      pinned: false,
+      position: 0,
+      icon: null,
+      status: "active" as const,
+      orchestratorThreadId: null,
+      createdAt: CREATED_AT,
+      updatedAt: CREATED_AT,
+    };
+    const baseState = {
+      ...emptyEchoState(),
+      hydrated: true,
+      spaces: new Map([[SPACE_ID, activeSpace]]),
+      threadAssignments: new Map<string, ThreadAssignment>([
+        [
+          scopedThreadIdentityKey(ENV_ID, THREAD_ID),
+          {
+            environmentId: ENV_ID,
+            threadId: THREAD_ID,
+            spaceId: SPACE_ID,
+            revision: 1,
+            source: "bind",
+          },
+        ],
+        [
+          scopedThreadIdentityKey(ENV_ID, decisionThread),
+          {
+            environmentId: ENV_ID,
+            threadId: decisionThread,
+            spaceId: SPACE_ID,
+            revision: 1,
+            source: "bind",
+          },
+        ],
+      ]),
+    };
+
+    expect(canLookupReportDecision(baseState, resolvedDecision)).toBe(true);
+    expect(decisionReports(baseState, resolvedDecision, [report])).toHaveLength(1);
+
+    // Move ONLY the decision thread to another Space while the report thread stays.
+    const movedAwayState = {
+      ...baseState,
+      threadAssignments: new Map<string, ThreadAssignment>([
+        ...baseState.threadAssignments,
+        [
+          scopedThreadIdentityKey(ENV_ID, decisionThread),
+          {
+            environmentId: ENV_ID,
+            threadId: decisionThread,
+            spaceId: OTHER_SPACE_ID,
+            revision: 4,
+            source: "move",
+          },
+        ],
+      ]),
+    };
+    expect(canLookupReportDecision(movedAwayState, resolvedDecision)).toBe(false);
+    expect(decisionReports(movedAwayState, resolvedDecision, [report])).toEqual([]);
+
+    // Move the decision thread back; pre-move createdRevision < owner.revision stays hidden.
+    const movedBackState = {
+      ...baseState,
+      threadAssignments: new Map<string, ThreadAssignment>([
+        ...baseState.threadAssignments,
+        [
+          scopedThreadIdentityKey(ENV_ID, decisionThread),
+          {
+            environmentId: ENV_ID,
+            threadId: decisionThread,
+            spaceId: SPACE_ID,
+            revision: 5,
+            source: "move",
+          },
+        ],
+      ]),
+    };
+    expect(canLookupReportDecision(movedBackState, resolvedDecision)).toBe(false);
+    expect(decisionReports(movedBackState, resolvedDecision, [report])).toEqual([]);
+
+    // Post-move decision on the returned thread IS allowed.
+    const postMoveDecision = { ...resolvedDecision, createdRevision: 5 };
+    expect(canLookupReportDecision(movedBackState, postMoveDecision)).toBe(true);
+    expect(decisionReports(movedBackState, postMoveDecision, [report])).toHaveLength(1);
+
+    // Removed environment hides decision reports and skips lookup.
+    const removedEnvState = {
+      ...baseState,
+      environments: new Map([
+        [
+          ENV_ID,
+          {
+            environmentId: ENV_ID,
+            name: "Removed",
+            role: "worker" as const,
+            endpointUrl: "http://127.0.0.1:3773",
+            sessionSecretRef: "sec_removed",
+            status: "removed" as const,
+            scopes: [],
+            t3Version: null,
+            capabilities: [],
+            versionWarning: null,
+            lastSeenAt: null,
+          },
+        ],
+      ]),
+    };
+    expect(canLookupReportDecision(removedEnvState, resolvedDecision)).toBe(false);
+    expect(decisionReports(removedEnvState, resolvedDecision, [report])).toEqual([]);
+  });
+
+  it("maps server-derived prerequisiteState for stripped includePending prerequisites and retains independent hasWaiting/hasReview flags alongside stoppedIds", () => {
+    const owner = makeReview({
+      id: "act_owner" as ActionId,
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: { optionId: "internal" },
+    });
+    // Simulate includePending: true where server stripped `prepare`, `fmt`, and `deleg_done`,
+    // and attached server-derived prerequisiteState on the returned items.
+    const pendingReport = makeReport({
+      items: [
+        {
+          id: "inspect",
+          kind: "task",
+          text: "Check the export",
+          dependsOn: ["prepare"],
+          canStop: true,
+          prerequisiteState: {
+            status: "stopped",
+            stoppedIds: ["prepare"],
+            hasWaiting: false,
+            hasReview: false,
+          },
+        },
+        {
+          id: "after_fmt",
+          kind: "task",
+          text: "Run after format choice",
+          dependsOn: ["fmt"],
+          canStop: true,
+          prerequisiteState: {
+            status: "ready",
+            stoppedIds: [],
+            hasWaiting: false,
+            hasReview: false,
+          },
+        },
+        {
+          id: "after_deleg",
+          kind: "task",
+          text: "Run after completed delegation",
+          dependsOn: ["deleg_done"],
+          canStop: true,
+          prerequisiteState: {
+            status: "ready",
+            stoppedIds: [],
+            hasWaiting: false,
+            hasReview: false,
+          },
+        },
+        {
+          id: "both_stop_wait",
+          kind: "task",
+          text: "Depends on stopped and open",
+          dependsOn: ["a_stopped", "c_open"],
+          canStop: true,
+          prerequisiteState: {
+            status: "stopped",
+            stoppedIds: ["a_stopped"],
+            hasWaiting: true,
+            hasReview: false,
+          },
+        },
+        {
+          id: "both_stop_review",
+          kind: "task",
+          text: "Depends on stopped and review",
+          dependsOn: ["a_stopped", "ext_err"],
+          canStop: true,
+          prerequisiteState: {
+            status: "stopped",
+            stoppedIds: ["a_stopped"],
+            hasWaiting: false,
+            hasReview: true,
+          },
+        },
+      ],
+    });
+    const [otherFiltered] = decisionReports(emptyEchoState(), owner, [pendingReport], true);
+    const stateOf = (id: string) =>
+      itemPrerequisiteState(
+        otherFiltered!,
+        otherFiltered!.items.find((item) => item.id === id)!,
+      );
+
+    expect(stateOf("inspect")).toEqual({
+      status: "stopped",
+      stoppedIds: ["prepare"],
+      hasWaiting: false,
+      hasReview: false,
+    });
+    expect(prerequisiteStatusLabel(stateOf("inspect"))).toBe("Blocked by a stopped prerequisite");
+    expect(stateOf("after_fmt")).toEqual({
+      status: "ready",
+      stoppedIds: [],
+      hasWaiting: false,
+      hasReview: false,
+    });
+    expect(prerequisiteStatusLabel(stateOf("after_fmt"))).toBeNull();
+    expect(stateOf("after_deleg").status).toBe("ready");
+    expect(stateOf("both_stop_wait")).toEqual({
+      status: "stopped",
+      stoppedIds: ["a_stopped"],
+      hasWaiting: true,
+      hasReview: false,
+    });
+    expect(stateOf("both_stop_review")).toEqual({
+      status: "stopped",
+      stoppedIds: ["a_stopped"],
+      hasWaiting: false,
+      hasReview: true,
+    });
+
+    // Fallback path (without wire prerequisiteState) also scopes multi-step report-question answers
+    // to stepId and preserves independent hasWaiting/hasReview flags when stoppedIds is non-empty.
+    const multiStep = makeReview({
+      id: "act_multi" as ActionId,
+      source: "engine",
+      dedupeKey: "report-question:multi",
+      kind: "input",
+      options: [],
+      steps: [
+        {
+          id: "step_1",
+          kind: "choice",
+          heading: "Telemetry",
+          question: "Include telemetry?",
+          choices: [
+            { label: "No", value: "No" },
+            { label: "Yes", value: "Yes" },
+          ],
+        },
+        {
+          id: "step_2",
+          kind: "choice",
+          heading: "Format",
+          question: "Which format?",
+          choices: [
+            { label: "CSV", value: "CSV" },
+            { label: "JSON", value: "JSON" },
+          ],
+        },
+      ],
+      status: "resolved",
+      resolvedBy: "user",
+      resolvedAt: RESOLVED_AT,
+      resolution: { answers: { step_1: "No", step_2: "CSV" } },
+    });
+    const fallbackState = {
+      ...emptyEchoState(),
+      actions: new Map([[multiStep.id, multiStep]]),
+    };
+    const fallbackReport = makeReport({
+      items: [
+        {
+          id: "step_2",
+          kind: "decision",
+          text: "Which format?",
+          disposition: {
+            kind: "action",
+            reference: multiStep.id,
+            stepId: "step_2",
+            reason: "Routed",
+            at: RESOLVED_AT,
+          },
+        },
+        {
+          id: "t_after_step2",
+          kind: "task",
+          text: "Export CSV",
+          dependsOn: ["step_2"],
+          canStop: true,
+          linkedToDecision: true,
+        },
+        {
+          id: "a_stopped",
+          kind: "task",
+          text: "Stopped prereq",
+          canStop: false,
+          disposition: { kind: "stopped", reference: owner.id, reason: "Stopped", at: RESOLVED_AT },
+          userDecisions: [
+            {
+              actionId: owner.id,
+              optionId: "internal",
+              label: "Keep the guide internal",
+              operation: "stop",
+              phase: "initial",
+              at: RESOLVED_AT,
+            },
+          ],
+        },
+        { id: "c_open", kind: "task", text: "Open prereq", canStop: true },
+        {
+          id: "b_both",
+          kind: "task",
+          text: "Depends on A and C",
+          dependsOn: ["a_stopped", "c_open"],
+          canStop: false,
+          disposition: { kind: "stopped", reference: owner.id, reason: "Stopped", at: RESOLVED_AT },
+          userDecisions: [
+            {
+              actionId: owner.id,
+              optionId: "internal",
+              label: "Keep the guide internal",
+              operation: "stop",
+              phase: "initial",
+              at: RESOLVED_AT,
+            },
+          ],
+        },
+      ],
+    });
+    const [fallbackFiltered] = decisionReports(fallbackState, owner, [fallbackReport]);
+    const tAfterStep2 = fallbackFiltered!.items.find((i) => i.id === "t_after_step2")!;
+    const aStopped = fallbackFiltered!.items.find((i) => i.id === "a_stopped")!;
+    const bBoth = fallbackFiltered!.items.find((i) => i.id === "b_both")!;
+    expect(itemPrerequisiteState(fallbackFiltered!, tAfterStep2)).toEqual({
+      status: "ready",
+      stoppedIds: [],
+      hasWaiting: false,
+      hasReview: false,
+    });
+    const bBothState = itemPrerequisiteState(fallbackFiltered!, bBoth);
+    expect(bBothState).toEqual({
+      status: "stopped",
+      stoppedIds: ["a_stopped"],
+      hasWaiting: true,
+      hasReview: false,
+    });
+    const checkedBoth = new Set([
+      reportItemKey(fallbackFiltered!, aStopped),
+      reportItemKey(fallbackFiltered!, bBoth),
+    ]);
+    expect(hasUncheckedStoppedPrerequisite(fallbackFiltered!, bBoth, checkedBoth)).toBe(false);
+    expect(bBothState.hasWaiting).toBe(true);
   });
 });

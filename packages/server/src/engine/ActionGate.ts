@@ -21,6 +21,7 @@ export interface GateDecision {
   readonly effectClass: EffectClass;
   readonly verdict: GateVerdict;
   readonly reason: string;
+  readonly failure?: "limit";
 }
 
 /**
@@ -34,6 +35,12 @@ export function evaluateActionGate(
   facts: GateFacts,
 ): GateDecision {
   const effectClass = effectClassOf(effect.kind);
+  const budgetRefusal = (): GateDecision => ({
+    effectClass,
+    verdict: "refuse",
+    failure: "limit",
+    reason: facts.budgetReason ?? "Space automation budget exhausted.",
+  });
 
   switch (effect.kind) {
     case "launch_thread": {
@@ -44,13 +51,7 @@ export function evaluateActionGate(
           reason: "Supervised assistance requires explicit permission for each task.",
         };
       }
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "refuse",
-          reason: facts.budgetReason ?? "Space automation budget exhausted.",
-        };
-      }
+      if (!facts.budgetsRemaining) return budgetRefusal();
       if (effect.provider !== undefined || effect.model !== undefined) {
         if (!effect.provider?.trim() || !effect.model?.trim()) {
           return {
@@ -94,13 +95,7 @@ export function evaluateActionGate(
           reason: "Only a worker launched and still managed by this Space can be archived.",
         };
       }
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "refuse",
-          reason: facts.budgetReason ?? "Space automation budget exhausted.",
-        };
-      }
+      if (!facts.budgetsRemaining) return budgetRefusal();
       return policy.handleSmallThings
         ? {
             effectClass,
@@ -123,13 +118,7 @@ export function evaluateActionGate(
           reason: "Echo never sends a message into a thread that is not managed.",
         };
       }
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "refuse",
-          reason: facts.budgetReason ?? "Space automation budget exhausted.",
-        };
-      }
+      if (!facts.budgetsRemaining) return budgetRefusal();
       if (!policy.handleSmallThings) {
         return {
           effectClass,
@@ -183,13 +172,7 @@ export function evaluateActionGate(
     }
 
     case "publish_branch": {
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "refuse",
-          reason: facts.budgetReason ?? "Space automation budget exhausted.",
-        };
-      }
+      if (!facts.budgetsRemaining) return budgetRefusal();
       if (!facts.managedThread || !facts.managedThread.managed) {
         return {
           effectClass,
@@ -219,13 +202,7 @@ export function evaluateActionGate(
     }
 
     case "open_pr": {
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "refuse",
-          reason: facts.budgetReason ?? "Space automation budget exhausted.",
-        };
-      }
+      if (!facts.budgetsRemaining) return budgetRefusal();
       if (!facts.managedThread || !facts.managedThread.managed) {
         return {
           effectClass,
@@ -250,13 +227,7 @@ export function evaluateActionGate(
     }
 
     case "merge_pr": {
-      if (!facts.budgetsRemaining) {
-        return {
-          effectClass,
-          verdict: "refuse",
-          reason: facts.budgetReason ?? "Space automation budget exhausted.",
-        };
-      }
+      if (!facts.budgetsRemaining) return budgetRefusal();
       if (effect.threadId !== undefined && (!facts.managedThread || !facts.managedThread.managed)) {
         return {
           effectClass,

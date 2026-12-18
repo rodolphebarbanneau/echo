@@ -1,12 +1,14 @@
 import { ECHO_RPC_METHODS, type OrchestratorWork, type SpaceId } from "@echo/contracts";
 import { useEffect, useEffectEvent, useState } from "react";
 import { useEcho } from "../EchoProvider";
+import { useRecoveryAccess } from "../actions/recoverySubjects";
 import { sessionKey } from "./threadSession";
 
 /** Poll only a visible scope. Fleet status can change without a new Action or native subscription. */
 export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean) {
   const { activeHostEnvironmentId, rpc, status, state } = useEcho();
-  const key = sessionKey(activeHostEnvironmentId, spaceId);
+  const access = useRecoveryAccess(state, !background);
+  const key = JSON.stringify([sessionKey(activeHostEnvironmentId, spaceId), access]);
   const [snapshot, setSnapshot] = useState<{
     key: string;
     work: OrchestratorWork | null;
@@ -23,6 +25,7 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
       )?.id
     : undefined;
   const currentSources = useEffectEvent(() => [
+    key,
     reportActivity,
     state.actions,
     state.threadAssignments,
@@ -36,6 +39,7 @@ export function useOrchestratorWork(spaceId: SpaceId | null, background: boolean
     // Drop a response if an accepted mutation changed its authority or
     // contents between the RPC and the next effect cleanup.
     const sources = [
+      key,
       reportActivity,
       state.actions,
       state.threadAssignments,

@@ -5,7 +5,9 @@ import { redactCredentials } from "../redaction.ts";
 import {
   DEFAULT_ORCHESTRATOR_PROFILE,
   DEFAULT_SPACE_BUDGETS,
+  dailyBudgetCopy,
   orchestratorTitle,
+  wakeDeliveryCopy,
   EchoRpcError,
   type SpaceId,
   type EnvironmentId,
@@ -19,6 +21,7 @@ import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import { isWakeNotDelivered, type T3Gateway } from "../fleet/T3Gateway.ts";
 import { newId } from "../recordIdentity.ts";
 import type { OrchestrationStore, PendingWake } from "../persistence/OrchestrationStore.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
 import { WorkerInbox } from "./WorkerInbox.ts";
 import type { Budgets } from "./Budgets.ts";
 import type { OrchestratorThreads } from "./OrchestratorThreads.ts";
@@ -518,21 +521,18 @@ export class WakeDispatcher {
     detail?: string,
   ): void {
     const spaceId = wake.spaceId;
-    const name = spaceId ? this.store.getSpace(spaceId)?.name : null;
-    const scope = name ? ` for ${name}` : "";
-    const uncertain = failure === "uncertain";
-    const ask =
-      failure === "turn"
-        ? `Orchestrator turns keep failing${scope}`
-        : uncertain
-          ? `Check the Orchestrator${scope}: an update may not have arrived`
-          : `Orchestrator updates are not being delivered${scope}`;
-    const summary =
-      failure === "turn"
-        ? "The Orchestrator accepted the updates, but its turns failed repeatedly. Echo kept the pending work and stopped timed retries. New work can trigger another attempt. Check the conversation and provider before retrying."
-        : uncertain
-          ? `Delivery could not be confirmed (${detail}). This update is on hold. Check the Orchestrator conversation before sending again, because a second turn could repeat the work.\n\n${cutUtf16Safe(redactCredentials(wake.reason), 600)}`
-          : `Repeated delivery attempts failed (${detail}). Nothing reached the Orchestrator, no wake budget was used and the queued updates are kept. Echo stopped retrying on a timer and tries again when new work arrives. Check the Orchestrator account and model on the Master.`;
+    const name = spaceId ? (this.store.getSpace(spaceId)?.name ?? null) : null;
+    const locale = resolveServerActionLocale(this.store, {
+      spaceId,
+      secondaryTexts: [name],
+    });
+    const { ask, summary, options } = wakeDeliveryCopy(
+      failure,
+      name,
+      detail,
+      cutUtf16Safe(redactCredentials(wake.reason), 600),
+      locale,
+    );
     const existing = this.store.actions.findActionByDedupeKey(dedupeKey);
     if (
       existing &&
@@ -554,12 +554,7 @@ export class WakeDispatcher {
       rank: 15,
       ask,
       summary,
-      options: uncertain
-        ? [
-            { id: "acknowledge", label: "I confirmed it arrived" },
-            { id: "retry", label: "I checked, send again" },
-          ]
-        : [{ id: "acknowledge", label: "Retry delivery", recommended: true }],
+      options,
       steps: [],
       recommendation: null,
       evidence: [],
@@ -730,7 +725,18 @@ export class WakeDispatcher {
           const dayStamp = nowIso().slice(0, 10);
           const dedupeKey = pending.budgetNotice ?? `budget_daily:${spaceId ?? "root"}:${dayStamp}`;
           const existingBudgetAction = this.store.actions.findActionByDedupeKey(dedupeKey);
-          const summary = `Echo has kept your updates in the queue. The next slot opens at ${isoAt(budget.retryAt).slice(0, 19).replace("T", " ")} UTC. To continue sooner, raise or turn off the daily limit in ${spaceId ? "Space settings → Automation limits" : "Settings → Spaces → Root automation limits"}.`;
+          const space = spaceId ? this.store.getSpace(spaceId) : null;
+          const locale = resolveServerActionLocale(this.store, {
+            spaceId,
+            secondaryTexts: [space?.name ?? null],
+          });
+          const budgetCopy = dailyBudgetCopy(
+            space?.name ?? null,
+            spaceId === null,
+            isoAt(budget.retryAt).slice(0, 19).replace("T", " "),
+            locale,
+          );
+          const summary = budgetCopy.summary;
           if (
             existingBudgetAction?.status === "open" ||
             existingBudgetAction?.status === "snoozed"
@@ -742,7 +748,6 @@ export class WakeDispatcher {
                 summary,
               });
           } else if (!existingBudgetAction || existingBudgetAction.status === "expired") {
-            const space = spaceId ? this.store.getSpace(spaceId) : null;
             this.store.actions.upsertAction("system:wake_dispatcher", {
               spaceId,
               checkId: null,
@@ -753,13 +758,9 @@ export class WakeDispatcher {
               dedupeKey,
               kind: "failed",
               rank: 15,
-              ask: spaceId
-                ? space?.name
-                  ? `Daily wake limit reached for ${space.name}`
-                  : "Daily wake limit reached"
-                : "Daily Root wake limit reached",
+              ask: budgetCopy.ask,
               summary,
-              options: [{ id: "acknowledge", label: "Acknowledge", recommended: true }],
+              options: budgetCopy.options,
               steps: [],
               recommendation: null,
               evidence: [],

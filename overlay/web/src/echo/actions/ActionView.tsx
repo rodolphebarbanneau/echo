@@ -11,7 +11,10 @@ import { useActionQueue, useRegisterDetailSnooze } from "./useActionOrigin";
 import { ActionContinuation, DeliverySource } from "./ActionContinuation";
 import {
   ECHO_RPC_METHODS,
+  isProjectPicker,
   isRecoveryChoice,
+  localizeSystemOptionLabel,
+  presentSystemActionCopy,
   workerThreadTitle,
   type Action,
   type ActionId,
@@ -95,6 +98,9 @@ import { AskFirst, explainActionQuestion, useActionSideChat } from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
+import { actionHistoryLabels, presentActionForDisplay } from "./actionLocale";
+import { useRecoveryLanguage } from "./recoverySubjects";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { useActionPermissions } from "./useActionPermissions";
 import { useActionOptionPick } from "./useActionOptionPick";
 import { ActionModeToggle, ActionReply, useActionDrafts } from "./ActionReply";
@@ -301,6 +307,7 @@ export function ActionView({ selectedActionId }: { readonly selectedActionId: Ac
         selectedActionId,
         initialActionId,
         state.actions.get(selectedActionId)?.payloadDigest,
+        state.actions.get(selectedActionId)?.reviewRevision,
       ])}
       selectedActionId={selectedActionId}
       background={modalOpen}
@@ -367,9 +374,34 @@ function ActionViewContent({
 
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const decision = actionDecision(activeAction);
+  const appLanguage = useRecoveryLanguage();
+  const { locale: decisionLocale, confirmedConversationLocale } =
+    useActionDecisionLocale(activeAction);
+  const historyLabels = actionHistoryLabels(decisionLocale);
+  const displayTitleFor = (item: Action) =>
+    item.source === "engine"
+      ? presentActionForDisplay(item, {
+          state,
+          appLanguage,
+          ...(item === activeAction ? { overrideLocale: decisionLocale } : {}),
+        }).ask
+      : titleFor(item);
   const { canAsk, canSaveRule, canSavePermission, automation, replyHeld } =
     useActionPermissions(activeAction);
-  const summary = activeAction ? actionDetailSummary(activeAction) : "";
+  const presentedActive = activeAction
+    ? presentSystemActionCopy(activeAction, decisionLocale, { confirmedConversationLocale })
+    : null;
+  const summary = activeAction
+    ? actionDetailSummary(
+        activeAction.source === "engine" && presentedActive
+          ? {
+              ...activeAction,
+              ask: displayTitleFor(activeAction),
+              summary: presentedActive.summary,
+            }
+          : activeAction,
+      )
+    : "";
   const isSingleStepOpen = isOpenAction && !decision && activeAction.steps.length === 0;
   const isMultiStepOpen = isOpenAction && !decision && activeAction.steps.length > 0;
   const optionCount = activeAction?.options.length ?? 0;
@@ -428,7 +460,7 @@ function ActionViewContent({
       : null;
   const enterOptionId = isSingleStepOpen ? keyboardDefault(activeAction) : null;
 
-  const resolved = formatActionResolution(activeAction);
+  const resolved = formatActionResolution(activeAction, decisionLocale);
 
   const openBoard = queue.leave;
 
@@ -468,8 +500,14 @@ function ActionViewContent({
     if (!queue.begin(action)) return false;
     setBusy(true);
     try {
+      const submitLocale =
+        action.id === activeAction?.id
+          ? decisionLocale
+          : presentActionForDisplay(action, { state, appLanguage }).locale;
+      const submitLabels = actionHistoryLabels(submitLocale);
       const resolution = {
         ...payload,
+        locale: submitLocale,
         ...(!decision && attachedSideChatNote ? { sideChatNote: attachedSideChatNote } : {}),
       };
       const saved = await mutate<Action>(ECHO_RPC_METHODS.actionsResolve, {
@@ -485,16 +523,18 @@ function ActionViewContent({
 
       if (approvedAssistance(saved)) return true;
       const reportNotice = reportStopNotice(saved, commit);
-      const savedToast = actionSavedToast(saved, titleFor(action), reportNotice);
+      const savedAsk = displayTitleFor(action);
+      const savedToast = actionSavedToast(saved, savedAsk, reportNotice, submitLocale);
       if (!canReopenAction(saved)) {
         toastManager.add(savedToast);
-        queue.advance();
+        // Keep the selected checkout visible while the separate approval arrives.
+        if (!isProjectPicker(saved) || saved.resolution?.optionId === "cancel") queue.advance();
         return true;
       }
       const toastId = toastManager.add({
         ...savedToast,
         actionProps: {
-          children: "Undo",
+          children: submitLabels.undoToastButton,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
@@ -503,11 +543,14 @@ function ActionViewContent({
             })
               .then(() => {
                 queue.go(action.id);
-                toastManager.add({ title: "Action reopened", description: titleFor(action) });
+                toastManager.add({
+                  title: submitLabels.reopenedToastTitle,
+                  description: savedAsk,
+                });
               })
               .catch((undoErr) => {
                 toastManager.add({
-                  title: "Couldn't save change",
+                  title: submitLabels.saveErrorToastTitle,
                   description: undoErr instanceof Error ? undoErr.message : String(undoErr),
                   type: "error",
                 });
@@ -695,7 +738,11 @@ function ActionViewContent({
     activeAction !== null &&
     activeAction.options.length > 0;
   const canOpenThread = Boolean(activeAction?.environmentId && activeAction?.threadId);
-  const missingContext = missingActionContextNote(activeAction, { canOpenThread, canAsk });
+  const missingContext = missingActionContextNote(
+    activeAction,
+    { canOpenThread, canAsk },
+    decisionLocale,
+  );
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (snoozeOpen || resnoozeOpen) {
@@ -735,7 +782,7 @@ function ActionViewContent({
         !controlsDisabled && canAsk && activeAction
           ? () => {
               enterAskMode();
-              void sideChat.submitQuestion(explainActionQuestion(activeAction));
+              void sideChat.submitQuestion(explainActionQuestion(activeAction, decisionLocale));
             }
           : undefined,
       onSnooze:
@@ -762,7 +809,7 @@ function ActionViewContent({
     }
   };
 
-  const activeTitle = activeAction ? titleFor(activeAction) : null;
+  const activeTitle = activeAction ? displayTitleFor(activeAction) : null;
 
   const breadcrumbLeft = (
     <Breadcrumb
@@ -780,7 +827,7 @@ function ActionViewContent({
 
   const pager = showPager ? (
     <ActionPager
-      openActions={openActions.map((item) => ({ ...item, ask: titleFor(item) }))}
+      openActions={openActions.map((item) => ({ ...item, ask: displayTitleFor(item) }))}
       activeIndex={activeIndex}
       spaces={state.spaces}
       queueLabel={queue.label}
@@ -821,7 +868,9 @@ function ActionViewContent({
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span className="flex flex-wrap items-center gap-2">
                   <span className="min-w-0 text-sm font-medium wrap-anywhere text-foreground">
-                    {opt.label}
+                    {localizeSystemOptionLabel(activeAction, opt, decisionLocale, {
+                      confirmedConversationLocale,
+                    })}
                   </span>
                   {isRecommended ? (
                     <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
@@ -1172,7 +1221,9 @@ function ActionViewContent({
                         <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
                           <SparklesIcon className="mt-0.5 size-3.5 shrink-0 text-primary" />
                           <div className="min-w-0 flex-1">
-                            <span className="font-medium text-foreground">Saved rule: </span>
+                            <span className="font-medium text-foreground">
+                              {historyLabels.savedRuleLabel}
+                            </span>
                             <span className="text-muted-foreground">
                               {activeAction.resolution.savedRule}
                             </span>
@@ -1184,7 +1235,9 @@ function ActionViewContent({
                         <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/60 px-3 py-2 text-xs">
                           <PaperclipIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
                           <div className="min-w-0 flex-1">
-                            <span className="font-medium text-foreground">Attached context: </span>
+                            <span className="font-medium text-foreground">
+                              {historyLabels.attachedContextLabel}
+                            </span>
                             <span className="whitespace-pre-wrap text-muted-foreground">
                               {activeAction.resolution.sideChatNote}
                             </span>

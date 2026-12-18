@@ -7,6 +7,24 @@ import {
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { ReportItem } from "./WorkerReport.ts";
 
+/** Verify that an Action's machine wasn't removed and any bound thread still
+ * belongs to this Space without predating a move (including move away & back). */
+export function isActionThreadCurrentInSpace(
+  store: OrchestrationStore,
+  action: Pick<Action, "id" | "environmentId" | "threadId">,
+  spaceId: SpaceId,
+): boolean {
+  if (
+    action.environmentId &&
+    store.fleet.getEnvironment(action.environmentId)?.status === "removed"
+  )
+    return false;
+  if (!action.threadId) return true;
+  if (!action.environmentId) return false;
+  const owner = store.getThreadAssignment(action.environmentId, action.threadId);
+  return owner?.spaceId === spaceId && !store.actions.actionPredatesMove(action.id, owner);
+}
+
 /** Recheck the decision's scope independently of the worker owning each item. */
 export function canManageReportDecision(store: OrchestrationStore, action: Action) {
   return (
@@ -14,9 +32,7 @@ export function canManageReportDecision(store: OrchestrationStore, action: Actio
     store.getSpace(action.spaceId)?.status === "active" &&
     action.status === "resolved" &&
     isReportDecision(action) &&
-    (!action.threadId ||
-      (!!action.environmentId &&
-        store.resolveThreadSpace(action.environmentId, action.threadId) === action.spaceId))
+    isActionThreadCurrentInSpace(store, action, action.spaceId)
   );
 }
 

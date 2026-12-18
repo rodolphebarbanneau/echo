@@ -22,7 +22,11 @@ import {
   assistanceExpiresAt,
   effectClassOf,
   isManualSetupAction,
+  isProjectPicker,
+  isOperationApproval,
+  isTargetGuidance,
   isReportDecision,
+  manualHandoffCopy,
   reportDecisionContext,
   isTerminalRecovery,
   ECHO_RPC_METHODS,
@@ -37,16 +41,21 @@ import {
   type RunId,
 } from "@echo/contracts";
 import type { DecisionDelivery } from "../engine/DecisionDelivery.ts";
+import { syncUnsentApproval } from "../engine/WorkerApproval.ts";
 import { assertWorkerLaunchMode, prepareWorkerEffect } from "../engine/workerDispatch.ts";
 import type { EffectExecutor } from "../engine/EffectExecutor.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
+import { cancelLaunch, selectLaunchProject } from "../mcp/launchProject.ts";
+import { machineProblem, verifyCheckout } from "../mcp/launchTargets.ts";
+import type { WorkerOperations } from "../mcp/WorkerOperations.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { canonicalJson, sha256Hex, newId } from "../recordIdentity.ts";
 import { workerAnswerTargets, workerQuestionContext } from "../engine/WorkerQuestionHistory.ts";
+import { recordConversationText, resolveServerActionLocale } from "../engine/conversationLocale.ts";
 import {
   requireGoal,
   requireCheck,
@@ -107,6 +116,7 @@ function formatResolutionForForwarding(
 }
 
 interface ActionServices {
+  readonly operations: WorkerOperations;
   readonly store: OrchestrationStore;
   readonly host: EchoHost;
   readonly ensureOrchestratorThread: EnsureOrchestratorThread;
@@ -120,6 +130,7 @@ interface ActionServices {
 }
 
 export function createActionHandlers({
+  operations,
   store,
   host,
   ensureOrchestratorThread,
@@ -245,6 +256,18 @@ export function createActionHandlers({
   const pendingQuestions = new Map<ActionId, { question: string; result: Promise<unknown> }>();
   async function clarifyAction(request: RpcRequest) {
     const action = readAction(requireRpcString(request.payload, "actionId") as ActionId);
+    if ((request.payload.expectedReviewRevision ?? 0) !== (action.reviewRevision ?? 0)) {
+      throw new EchoRpcError({
+        code: "conflict",
+        reason: "The review changed. Read the updated question before asking about it.",
+      });
+    }
+    if (isProjectPicker(action) || isTargetGuidance(action)) {
+      throw new EchoRpcError({
+        code: "invalid_input",
+        reason: "Project selection and setup details cannot be sent to a side chat.",
+      });
+    }
     if (action.status === "expired" && assistanceExpiresAt(action) !== null) {
       // History is a lookup only. Never ensure a parent, replace a fork, change
       // its model or send a question on the strength of expired consent.
@@ -273,6 +296,7 @@ export function createActionHandlers({
     if (request.method === ECHO_RPC_METHODS.actionsAttachSideChat)
       return runClarification(request, action, context);
     const question = requireRpcString(request.payload, "question");
+    recordConversationText(store, action.spaceId, question);
     const current = pendingQuestions.get(action.id);
     if (current) {
       if (current.question === question) return current.result;
@@ -312,6 +336,7 @@ export function createActionHandlers({
         current.threadId !== action.threadId ||
         current.sourceRef !== action.sourceRef ||
         current.payloadDigest !== action.payloadDigest ||
+        current.reviewRevision !== action.reviewRevision ||
         clarificationContext(current) !== context
       )
         throw new EchoRpcError({
@@ -470,6 +495,40 @@ export function createActionHandlers({
         throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
       }
       const coordinatorChoice = isReportDecision(action);
+      if (
+        isOperationApproval(action) &&
+        selectedOption?.id !== "approve" &&
+        selectedOption?.id !== "dismiss"
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Choose an explicit response to the worker approval.",
+        });
+      }
+      if (isProjectPicker(action) || isTargetGuidance(action)) {
+        if (
+          !selectedOption ||
+          saveRuleText ||
+          Object.keys(resolution).some((field) => field !== "optionId" && field !== "locale") ||
+          payload.reportVersion !== undefined ||
+          payload.expectedDecision !== undefined ||
+          payload.expectedReviewRevision !== undefined ||
+          payload.recoveryVersion !== undefined
+        )
+          throw new EchoRpcError({
+            code: "invalid_input",
+            reason: "Choose one of the listed options.",
+          });
+        if (isProjectPicker(action))
+          return selectLaunchProject(
+            { store, gateway, executor, mirror, dispatcher: wakeDispatcher, operations },
+            action,
+            actor,
+            selectedOption.id,
+            payload.mutationId,
+            resolution.locale,
+          );
+      }
       if (isRecoveryChoice(action) && (saveRuleText || !acceptsRecoveryChoice(action, resolution)))
         throw new EchoRpcError({
           code: "invalid_input",
@@ -508,7 +567,7 @@ export function createActionHandlers({
         isManualSetupAction(action) &&
         (!selectedOption ||
           saveRuleText ||
-          Object.keys(resolution).some((field) => field !== "optionId"))
+          Object.keys(resolution).some((field) => field !== "optionId" && field !== "locale"))
       ) {
         throw new EchoRpcError({
           code: "invalid_input",
@@ -695,8 +754,33 @@ export function createActionHandlers({
         });
       }
 
-      if (effectToRun?.kind === "launch_thread" && action.spaceId)
+      const ensureMachine = () => {
+        if (!effectToRun) return;
+        const write = effectClassOf(effectToRun.kind) !== "steer";
+        if (!write && !(effectToRun.kind === "launch_thread" && action.source === "orchestrator"))
+          return;
+        const problem = machineProblem(store, effectToRun.environmentId, write);
+        if (problem)
+          throw new EchoRpcError({
+            code: "unavailable",
+            reason:
+              problem === "source_control"
+                ? "This machine needs source-control:write. In Settings → Environments, choose Edit permissions and enable “Write to source control”."
+                : "Check the worker connection and orchestration permissions under Environments before approving.",
+          });
+      };
+      let ensureCheckout: (() => void) | undefined;
+      if (effectToRun?.kind === "launch_thread" && action.spaceId) {
+        ensureMachine();
+        if (effectToRun.checkoutDigest)
+          ensureCheckout = await verifyCheckout(
+            { store, gateway },
+            action.spaceId,
+            effectToRun,
+            effectToRun.checkoutDigest,
+          );
         assertWorkerLaunchMode(effectToRun, store.getPolicy(action.spaceId));
+      }
       if (
         effectToRun &&
         "projectId" in effectToRun &&
@@ -727,13 +811,7 @@ export function createActionHandlers({
             reason:
               "Approving branch pushes or pull request changes requires source-control:write.",
           });
-        const machine = store.fleet.getEnvironment(effectToRun.environmentId);
-        if (machine?.role === "worker" && !machine.scopes.includes(AuthSourceControlWriteScope))
-          throw new EchoRpcError({
-            code: "unavailable",
-            reason:
-              "This machine needs source-control:write. In Settings → Environments, choose Edit permissions and enable “Write to source control”.",
-          });
+        ensureMachine();
       }
       if (effectToRun?.kind === "merge_pr") {
         const pr = await readPullRequestEvidence(
@@ -762,8 +840,12 @@ export function createActionHandlers({
         action.dedupeKey.startsWith(`wake_delivery:${action.spaceId ?? "root"}:`);
       const atomic = guardActionCommit(action, (write) => store.atomic(write));
       const { saved, pending, delivery, resume, afterDeliveryDecision } = atomic(() => {
+        ensureMachine();
+        ensureCheckout?.();
         const current = requireAction(actionId);
         if (
+          current.reviewRevision !== action.reviewRevision ||
+          (payload.expectedReviewRevision ?? 0) !== (current.reviewRevision ?? 0) ||
           (payload.expectedDecision !== undefined &&
             (!isReportDecision(current) ||
               canonicalJson(payload.expectedDecision) !==
@@ -1015,6 +1097,7 @@ export function createActionHandlers({
         const delivery = effectToRun
           ? deliveries.reserve(actor, updated, effectToRun, expectedDigest)
           : null;
+        if (!delivery) syncUnsentApproval(store, updated);
         if (isRouteRecovery(current)) {
           if (selectedOption?.id === "retry") wakeDispatcher.inbox.routes.resumeRoute(current);
           else if (selectedOption?.id === "dismiss")
@@ -1071,6 +1154,15 @@ export function createActionHandlers({
           };
         }
         if (assisted && resolution.optionId === "manual" && action.spaceId) {
+          const taskSummary = assistanceTaskSummary(action.summary);
+          const handoffLocale =
+            resolution.locale ??
+            resolveServerActionLocale(store, {
+              spaceId: action.spaceId,
+              primaryTexts: [taskSummary],
+              fallbackAction: action,
+            });
+          const handoff = manualHandoffCopy(taskSummary, handoffLocale);
           store.actions.upsertAction(actor, {
             spaceId: action.spaceId,
             checkId: action.checkId,
@@ -1081,12 +1173,9 @@ export function createActionHandlers({
             dedupeKey: `handoff:${action.id}`,
             kind: "input",
             rank: 20,
-            ask: "Is the manual step complete?",
-            summary: assistanceTaskSummary(action.summary),
-            options: [
-              { id: "ready", label: "Done, continue" },
-              { id: "blocked", label: "I need help" },
-            ],
+            ask: handoff.ask,
+            summary: handoff.summary,
+            options: handoff.options,
             steps: [],
             recommendation: null,
             evidence: [],
@@ -1098,6 +1187,9 @@ export function createActionHandlers({
             undo: null,
             resolvedAt: null,
           });
+        }
+        if (resolution.note || saveRuleText) {
+          recordConversationText(store, action.spaceId, resolution.note, saveRuleText);
         }
         const receipt = delivery ? { ...updated, deliveryId: delivery } : updated;
         const unblocked = wakeDispatcher.inbox.recheckAction(receipt);
@@ -1191,8 +1283,10 @@ export function createActionHandlers({
         });
       }
       let unblocked = false;
+      let cancellation: ReturnType<typeof cancelLaunch> | undefined;
       const save = guardActionCommit(action, commit);
       const dismissed = save(() => {
+        if (isProjectPicker(action)) cancellation = cancelLaunch(store, action);
         const updated = store.actions.updateAction(
           actor,
           {
@@ -1204,15 +1298,27 @@ export function createActionHandlers({
           },
           "action.dismissed",
         );
+        syncUnsentApproval(store, updated);
         unblocked = wakeDispatcher.inbox.recheckAction(updated);
         return updated;
       });
+      if (cancellation) wakeDispatcher.enqueueWake(cancellation);
       if (unblocked) wakeDispatcher.inbox.recover();
       return dismissed;
     },
 
     async [ECHO_RPC_METHODS.actionsReopen]({ commit, actor, payload }) {
       const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (isOperationApproval(action))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This operation is closed. Review its delivery before making a new request.",
+        });
+      if (isProjectPicker(action) || isTargetGuidance(action))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This launch decision is closed. Review the current worker request.",
+        });
       if (isTerminalRecovery(action))
         throw new EchoRpcError({
           code: "conflict",
@@ -1377,6 +1483,11 @@ export function createActionHandlers({
     [ECHO_RPC_METHODS.actionsWorkerContext]({ payload }) {
       return workerQuestionContext(
         store,
+        readAction(requireRpcString(payload, "actionId") as ActionId),
+      );
+    },
+    [ECHO_RPC_METHODS.actionsApprovalSource]({ payload }) {
+      return wakeDispatcher.inbox.approvalSource(
         readAction(requireRpcString(payload, "actionId") as ActionId),
       );
     },

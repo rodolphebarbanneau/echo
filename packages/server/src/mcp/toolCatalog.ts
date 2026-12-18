@@ -573,6 +573,18 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, McpJsonSchema> = {
     type: "object",
     properties: {
       actionId: { type: "string" },
+      expectedReviewRevision: {
+        type: "integer",
+        minimum: 0,
+        description:
+          "Pass the reviewRevision from echo_read_action when editing an authored decision. A stale edit is rejected.",
+      },
+      ask: {
+        type: "string",
+        minLength: 1,
+        description:
+          "Correct the question when the scope of your open, operation-free review changes. Keep the question and its context consistent.",
+      },
       summary: {
         type: "string",
         description:
@@ -714,10 +726,15 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, McpJsonSchema> = {
       itemId: { type: "string" },
       environmentId: { type: "string" },
       projectId: { type: "string" },
+      repository: {
+        type: "string",
+        description:
+          "For work tied to a repository or public issue, supply its canonical host/owner/repository. Echo checks the Project root only. Tracked folders cannot be launch targets. A read establishes no write rights.",
+      },
       groupWithThreadId: {
         type: "string",
         description:
-          "Start in the existing native group of a managed thread in this Space and environment when Thread groups are enabled.",
+          "Start in the existing native group of a managed thread in this Space, environment and Project when Thread groups are enabled.",
       },
       provider: {
         type: "string",
@@ -970,7 +987,7 @@ export const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   echo_create_action:
     "Create a self-contained Action in the user's language with specific subject, latest relevant fact or prior choice, why a decision is needed now, blocked step, next actor, option consequences, explicit uncertainty when facts are missing, and scoped server-resolved evidence refs. Ask only when standing instructions do not settle the choice.",
   echo_update_action:
-    "Clarify context, evidence, or authored choices on an open Action without removing useful context or repeating the question. Never edit native approvals, provider choices, or protected engine controls.",
+    "Clarify context, evidence, or authored choices on an open Action. Correct ask only on your own open review without an operation. Update it along with changes to scope. Never edit native approvals, provider choices, or protected engine controls.",
   echo_archive_thread:
     "Settle an idle completed Echo-launched worker managed by this Space. Native settlement preserves history and may cancel queued automatic runs. Subject to policy.",
   echo_request_assistance:
@@ -985,7 +1002,7 @@ export const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   echo_propose_check: "Propose a new check on an existing Goal (starts as status='proposed').",
   echo_suggest_link: "Suggest linking a worker thread to a Goal check (respects user dismissals).",
   echo_launch_thread:
-    "Start a managed worker under Space policy. Omit environmentId for preferred connected machine. Choose the projectId when ambiguous. In an empty Space omit both for an isolated helper.",
+    "Start a managed worker under Space policy. Supply repository for repository-specific work. Omit unknown targets. If needs_project or needs_approval, show the returned Action and wait. Never guess, relink, change permissions or retry automatically. In an empty Space omit target fields for an isolated helper.",
   echo_send_message:
     "Request sending a follow-up message to a managed thread (subject to the Space policy).",
   echo_answer_input:

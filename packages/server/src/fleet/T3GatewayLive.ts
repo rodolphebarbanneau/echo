@@ -77,6 +77,7 @@ import {
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { WakeNotDeliveredError } from "./T3Gateway.ts";
 import type {
+  CheckoutGuard,
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
   GatewayPullRequestState,
@@ -243,11 +244,11 @@ export function parseUnifiedDiffStats(diffText: string): {
   return { files, additions: totalAdditions, deletions: totalDeletions };
 }
 
-function extractErrorMessageFromCause(cause: unknown): string {
+function extractErrorMessageFromCause(cause: unknown, method?: string): string {
   if (typeof cause === "string") return cause;
   if (Array.isArray(cause)) {
     for (const entry of cause) {
-      const msg = extractErrorMessageFromCause(entry);
+      const msg = extractErrorMessageFromCause(entry, method);
       if (msg) return msg;
     }
     return "Remote T3 RPC failed.";
@@ -255,8 +256,22 @@ function extractErrorMessageFromCause(cause: unknown): string {
   if (cause && typeof cause === "object") {
     const obj = cause as Record<string, unknown>;
     if (typeof obj.message === "string" && obj.message.length > 0) return obj.message;
-    if (obj.error !== undefined) return extractErrorMessageFromCause(obj.error);
-    if (obj.defect !== undefined) return extractErrorMessageFromCause(obj.defect);
+    if (obj.error !== undefined) return extractErrorMessageFromCause(obj.error, method);
+    if (obj.failure !== undefined) return extractErrorMessageFromCause(obj.failure, method);
+    if (obj.defect !== undefined) return extractErrorMessageFromCause(obj.defect, method);
+    // Tagged T3 errors lose their message getter on the wire. Retain the
+    // diagnostic only, never the command, account hint or full error object.
+    if (
+      (method === WS_METHODS.gitRunStackedAction || method === WS_METHODS.pullRequestsRunAction) &&
+      typeof obj.detail === "string" &&
+      (obj._tag === "GitCommandError" ||
+        obj._tag === "GitManagerError" ||
+        obj._tag === "PullRequestOperationError" ||
+        obj._tag === "SourceControlProviderError")
+    ) {
+      const code = typeof obj.reason === "string" ? ` (${obj.reason})` : "";
+      return `${obj._tag}${code}: ${obj.detail}`;
+    }
     if (typeof obj._tag === "string") return obj._tag;
   }
   return "Remote T3 RPC failed.";
@@ -656,7 +671,10 @@ export class T3GatewayLive implements T3Gateway {
               finish(() =>
                 reject(
                   new Error(
-                    redactCredentials(extractErrorMessageFromCause(exit?.cause)).slice(0, 1000),
+                    redactCredentials(extractErrorMessageFromCause(exit?.cause, tag)).slice(
+                      0,
+                      1000,
+                    ),
                     { cause: exit?.cause },
                   ),
                 ),
@@ -2148,8 +2166,10 @@ export class T3GatewayLive implements T3Gateway {
     workerModel?: ModelSelection | null,
     spaceId?: SpaceId | null,
     denialPauseId?: string | null,
+    ensureCheckout?: CheckoutGuard,
   ): Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }> {
-    const ensureRunning = () => {
+    const ensureRunning: CheckoutGuard = (project) => {
+      ensureCheckout?.(project);
       // Provider lookup or remote connection setup can outlive a permission change.
       if (effect.kind === "launch_thread" && spaceId)
         assertWorkerLaunchMode(effect, this.store.getPolicy(spaceId));
@@ -2194,8 +2214,8 @@ export class T3GatewayLive implements T3Gateway {
         }
       }
       const model = reviewSpaceId ? await this.inheritedReviewModel(reviewSpaceId) : workerModel;
-      return this.host.executeMasterEffect(effect, t3CommandId, model, () => {
-        ensureRunning();
+      return this.host.executeMasterEffect(effect, t3CommandId, model, (project) => {
+        ensureRunning(project);
         guard?.();
       });
     }
@@ -2458,7 +2478,12 @@ export class T3GatewayLive implements T3Gateway {
               ...workerOutput(effect, supportsRemoteLaunch(config, "echoWorkerReportV1")),
             },
           },
-          { beforeSend: ensureCurrent },
+          {
+            beforeSend: () => {
+              ensureRunning(project);
+              guard();
+            },
+          },
         );
         if (
           typeof launched?.threadId !== "string" ||

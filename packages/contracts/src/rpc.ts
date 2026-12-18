@@ -17,6 +17,7 @@ import {
   ReportDecisionContext,
   ReportItemSelection,
   ReportRestartSelections,
+  WorkerApprovalSource,
   WorkerQuestionContext,
 } from "./action.ts";
 import {
@@ -76,7 +77,7 @@ import {
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
-import { OrchestratorWork, PendingReportCursor } from "./orchestratorWork.ts";
+import { DismissExtraction, OrchestratorWork, PendingReportCursor } from "./orchestratorWork.ts";
 import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
 import {
   LearnedRule,
@@ -261,6 +262,7 @@ export const ECHO_RPC_METHODS = {
   actionsDismiss: "echo.actions.dismiss",
   actionsReopen: "echo.actions.reopen",
   actionsWorkerContext: "echo.actions.workerContext",
+  actionsApprovalSource: "echo.actions.approvalSource",
   actionsAskFirst: "echo.actions.askFirst",
   actionsAttachSideChat: "echo.actions.attachSideChat",
   goalsCreate: "echo.goals.create",
@@ -305,6 +307,7 @@ export const ECHO_RPC_METHODS = {
   orchestratorControlWorker: "echo.orchestrator.worker.control",
   orchestratorControlReportItems: "echo.orchestrator.reportItems.control",
   orchestratorRestartReportItems: "echo.orchestrator.reportItems.restart",
+  orchestratorDismissExtraction: "echo.orchestrator.reportItems.dismissExtraction",
   orchestratorControlAutomation: "echo.orchestrator.automation.control",
   orchestratorSetWorkerRuntimeMode: "echo.orchestrator.worker.setRuntimeMode",
   orchestratorHistory: "echo.orchestrator.history",
@@ -356,6 +359,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.actionsDismiss]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsReopen]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsWorkerContext]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.actionsApprovalSource]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsAskFirst]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsAttachSideChat]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.goalsCreate]: AuthOrchestrationOperateScope,
@@ -400,6 +404,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.orchestratorControlWorker]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorControlReportItems]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorRestartReportItems]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorDismissExtraction]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorControlAutomation]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
@@ -491,6 +496,7 @@ export const EchoRpcs = RpcGroup.make(
       /** Compare the follow-ups shown in the picker without persisting the read token. */
       reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
       expectedDecision: Schema.optionalKey(ReportDecisionContext),
+      expectedReviewRevision: Schema.optionalKey(NonNegativeInt),
       saveRuleText: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: Action,
@@ -543,8 +549,14 @@ export const EchoRpcs = RpcGroup.make(
     success: Schema.Array(WorkerQuestionContext),
     error: EchoRpcError,
   }),
+  Rpc.make(ECHO_RPC_METHODS.actionsApprovalSource, {
+    payload: Schema.Struct({ actionId: ActionId }),
+    success: Schema.NullOr(WorkerApprovalSource),
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.actionsAskFirst, {
     payload: Schema.Struct({
+      expectedReviewRevision: Schema.optionalKey(NonNegativeInt),
       mutationId: ClientMutationId,
       actionId: ActionId,
       question: TrimmedNonEmptyString,
@@ -558,6 +570,7 @@ export const EchoRpcs = RpcGroup.make(
   }),
   Rpc.make(ECHO_RPC_METHODS.actionsAttachSideChat, {
     payload: Schema.Struct({
+      expectedReviewRevision: Schema.optionalKey(NonNegativeInt),
       mutationId: ClientMutationId,
       actionId: ActionId,
       sideChatThreadId: Schema.optionalKey(ThreadId),
@@ -946,6 +959,11 @@ export const EchoRpcs = RpcGroup.make(
       ...ReportItemSelection.fields,
       operation: Schema.Literals(["stop", "restart"]),
     }),
+    success: Schema.Struct({ revision: NonNegativeInt }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorDismissExtraction, {
+    payload: Schema.Struct({ mutationId: ClientMutationId, ...DismissExtraction.fields }),
     success: Schema.Struct({ revision: NonNegativeInt }),
     error: EchoRpcError,
   }),

@@ -1,4 +1,9 @@
-import type { Action, ActionResolution, ActionStep } from "@echo/contracts";
+import {
+  isOperationApproval,
+  type Action,
+  type ActionResolution,
+  type ActionStep,
+} from "@echo/contracts";
 import {
   ArrowLeftIcon,
   ArrowUpIcon,
@@ -31,12 +36,15 @@ import { initialStepDrafts, stepAnswers, type StepDrafts } from "./actionSteps";
 import type { useStepWizard } from "./useStepWizard";
 import { isOrdinaryReviewDecision } from "./reportItems";
 import { WrittenReplyPreview } from "./ReportDecisionReceipt";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 
 interface Draft {
   readonly question: string;
   readonly answer: string;
+  readonly answerRevision?: number;
   readonly edits: StepDrafts;
   readonly stepIndex: number;
+  readonly stepRevision?: number;
 }
 
 const emptyDraft: Draft = { question: "", answer: "", edits: {}, stepIndex: 0 };
@@ -59,8 +67,8 @@ function updateDraft(key: string, change: (current: Draft) => Draft) {
   }, true);
 }
 
-function stepKey(step: ActionStep) {
-  return JSON.stringify([step.id, step.kind, step.question]);
+function stepKey(step: ActionStep, revision: number) {
+  return JSON.stringify([step.id, step.kind, step.question, revision]);
 }
 
 export function useActionDrafts(action: Action | null) {
@@ -81,15 +89,24 @@ export function useHostActionDrafts(host: string | null, action: Action | null) 
     action?.createdAt,
     handled ? null : action?.payloadDigest,
   ]);
-  const { question, answer, edits, stepIndex } = useDraftCache(
-    (cache) => cache.get(key) ?? emptyDraft,
-  );
+  const {
+    question,
+    answer: written,
+    answerRevision = 0,
+    edits,
+    stepIndex,
+    stepRevision = 0,
+  } = useDraftCache((cache) => cache.get(key) ?? emptyDraft);
+  // Keep the person's writing recoverable, but require a deliberate choice
+  // before sending it against the revised question.
+  const revision = action?.reviewRevision ?? 0;
+  const answer = answerRevision === revision ? written : "";
   const fields = action?.steps ?? [];
   // Derive defaults from the latest projection. A deliberate edit (including
   // clearing the field) wins over later suggestions for the same question.
   const stepDrafts = initialStepDrafts(fields);
   for (const step of fields) {
-    const edit = edits[stepKey(step)];
+    const edit = edits[stepKey(step, revision)];
     if (edit) stepDrafts[step.id] = edit;
   }
   const setStepDrafts = (update: SetStateAction<StepDrafts>) => {
@@ -98,14 +115,16 @@ export function useHostActionDrafts(host: string | null, action: Action | null) 
     for (const step of fields) {
       if (step.kind === "secret" || step.kind === "native" || !Object.hasOwn(next, step.id))
         continue;
-      const id = stepKey(step);
+      const id = stepKey(step, revision);
       if (edits[id] || next[step.id] !== stepDrafts[step.id]) changes[id] = next[step.id]!;
     }
     updateDraft(key, (current) => ({ ...current, edits: changes }));
   };
   const setStepIndex = (index: number) => {
     updateDraft(key, (current) =>
-      current.stepIndex === index ? current : { ...current, stepIndex: index },
+      current.stepIndex === index && current.stepRevision === revision
+        ? current
+        : { ...current, stepIndex: index, stepRevision: revision },
     );
   };
   const clearAnswer = (sent: ActionResolution) => {
@@ -113,7 +132,11 @@ export function useHostActionDrafts(host: string | null, action: Action | null) 
     if (sent.note === undefined && sent.answers === undefined) return;
     updateDraft(key, (current) => ({
       ...current,
-      ...(sent.note !== undefined && current.answer === answer ? { answer: "" } : {}),
+      ...(sent.note !== undefined &&
+      current.answer === answer &&
+      (current.answerRevision ?? 0) === revision
+        ? { answer: "" }
+        : {}),
       ...(sent.answers !== undefined && current.edits === edits
         ? { edits: emptyDraft.edits, stepIndex: 0 }
         : {}),
@@ -129,11 +152,13 @@ export function useHostActionDrafts(host: string | null, action: Action | null) 
         current.question.trim() === sent ? { ...current, question: "" } : current,
       ),
     answer,
-    setAnswer: (value: string) => updateDraft(key, (current) => ({ ...current, answer: value })),
+    previousAnswer: answerRevision === revision ? "" : written,
+    setAnswer: (value: string) =>
+      updateDraft(key, (current) => ({ ...current, answer: value, answerRevision: revision })),
     steps: stepAnswers(fields, stepDrafts),
     stepDrafts,
     setStepDrafts,
-    stepIndex,
+    stepIndex: stepRevision === revision ? stepIndex : 0,
     setStepIndex,
     clearAnswer,
     inputRef,
@@ -204,6 +229,7 @@ export function ActionReply({
   readonly orbit?: boolean;
 }) {
   const { activeHostEnvironmentId } = useEcho();
+  const french = useActionDecisionLocale(action).locale === "fr";
   const rows = useMediaQuery("(max-width: 40rem), (max-height: 34rem)") ? 1 : 2;
   const environmentId = activeHostEnvironmentId ?? action.environmentId;
   const step = asking ? null : editor;
@@ -227,27 +253,63 @@ export function ActionReply({
       await onAnswer(text);
     }
   };
+  const attachment = attachedNote && (
+    <div className="mx-3 mt-2.5 flex items-center gap-2 rounded-lg border border-border bg-muted px-2.5 py-1 text-xs">
+      <PaperclipIcon className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate">{attachedNote}</span>
+      <Button
+        variant="ghost-muted"
+        size="icon-micro"
+        aria-label="Remove attached side-chat note"
+        disabled={busy || blocked}
+        onClick={sideChat.clearAttached}
+      >
+        <XIcon className="size-3" />
+      </Button>
+    </div>
+  );
+  // An operation always requires an explicit choice. A side-chat note can accompany it.
+  if (!asking && isOperationApproval(action)) {
+    return (
+      <>
+        {attachment}
+        <div className="flex items-center justify-between gap-2 p-2">
+          {onToggle && (
+            <ActionModeToggle asking={false} onToggle={onToggle} disabled={busy || blocked} />
+          )}
+          <span className="px-2 text-xs text-muted-foreground">
+            {french ? "Choisissez une option pour répondre." : "Choose an option to respond."}
+          </span>
+        </div>
+      </>
+    );
+  }
   const render = (speech?: TextFieldSpeech) => (
     <div
       className={composerMainSurfaceClassName()}
       data-action-reply=""
       data-chat-composer-main-surface="true"
     >
-      {attachedNote && (
-        <div className="mx-3 mt-2.5 flex items-center gap-2 rounded-lg border border-border bg-muted px-2.5 py-1 text-xs">
-          <PaperclipIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">{attachedNote}</span>
+      {!asking && !step && drafts.previousAnswer && (
+        <div className="mx-3 mt-2.5 space-y-1 rounded-lg border border-border p-2 text-xs">
+          <p role="status">
+            {french
+              ? "La question a changé. Vérifiez votre brouillon avant de le réutiliser."
+              : "The review changed. Check your earlier draft before reusing it."}
+          </p>
+          <p className="max-h-24 overflow-auto whitespace-pre-wrap text-muted-foreground wrap-anywhere">
+            {drafts.previousAnswer}
+          </p>
           <Button
-            variant="ghost-muted"
-            size="icon-micro"
-            aria-label="Remove attached side-chat note"
+            size="xs"
             disabled={busy || blocked}
-            onClick={sideChat.clearAttached}
+            onClick={() => drafts.setAnswer(drafts.previousAnswer)}
           >
-            <XIcon className="size-3" />
+            {french ? "Reprendre le brouillon" : "Restore draft"}
           </Button>
         </div>
       )}
+      {attachment}
       <div className="relative px-4 pt-3.5 pb-2 sm:pt-4">
         <TextFieldDictationCover speech={speech} inset="flush">
           <Textarea

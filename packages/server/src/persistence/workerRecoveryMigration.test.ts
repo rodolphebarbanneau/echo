@@ -27,7 +27,7 @@ const legacyReport = JSON.stringify({
 const versionOf = (db: DatabaseSync) =>
   db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value;
 
-function fixture(version: 13 | 14 | 21) {
+function fixture(version: 13 | 14 | 21 | 22) {
   const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-worker-upgrade-"));
   cleanup.push(() => Fs.rmSync(home, { recursive: true, force: true }));
   const file = Path.join(home, "echo.sqlite");
@@ -117,6 +117,42 @@ function open(file: string, check: (database: OrchestrationDatabase) => void) {
 }
 
 describe("Worker recovery upgrades", () => {
+  it("preserves old decisions and pending operations without manufacturing a project selection or delivery", () => {
+    const { file } = fixture(22);
+    const old = new DatabaseSync(file);
+    try {
+      old.exec(`INSERT INTO worker_operation(id,space_id,tool,created_at,effect_id,state)
+        VALUES ('launch','a','echo_launch_thread','2026-01-02','launch','needs_approval')`);
+    } finally {
+      old.close();
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      open(file, ({ db }) => {
+        expect(
+          db.prepare("SELECT id,state,effect_id,project_request_json FROM worker_operation").all(),
+        ).toEqual([
+          {
+            id: "launch",
+            state: "needs_approval",
+            effect_id: "launch",
+            project_request_json: null,
+          },
+        ]);
+        expect(
+          db.prepare("SELECT id,status,review_revision FROM action ORDER BY id").all(),
+        ).toEqual([
+          { id: "answered", status: "resolved", review_revision: 0 },
+          { id: "later", status: "snoozed", review_revision: 0 },
+          { id: "pending", status: "open", review_revision: 0 },
+        ]);
+        expect(() =>
+          db.exec(`INSERT INTO worker_operation(id,space_id,tool,created_at,effect_id,state)
+          VALUES ('other','a','echo_launch_thread','2026-01-03','launch','executed')`),
+        ).toThrow(/unique/i);
+      });
+    }
+  });
+
   it("removes old recovery previews and replay copies without losing decisions or snoozes", () => {
     const { file } = fixture(21);
     const old = new DatabaseSync(file);

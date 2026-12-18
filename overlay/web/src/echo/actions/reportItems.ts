@@ -1,15 +1,18 @@
 import type { EchoClientState } from "@echo/client/sync";
 import {
+  acceptsStepAnswer,
   isReportDecision,
   reportDecisionContext,
   workerThreadTitle,
   type Action,
+  type ActionId,
+  type GoalCheckId,
   type OrchestratorWork,
   type ReportItemDecision,
   type ReportItemSelection,
   type WorkerResult,
 } from "@echo/contracts";
-import { currentOwner, itemProgress } from "../orchestrator/work";
+import { actionThreadCurrentInSpace, currentOwner, itemProgress } from "../orchestrator/work";
 
 type Item = WorkerResult["items"][number];
 
@@ -83,9 +86,11 @@ export function recordedStopCount(action: Action): number {
 // A freshly loaded report version can postdate the Action on screen if the
 // change feed lags. Check both snapshots, even on an answer-only retry.
 export function reportCommitFields(action: Action, commit?: ReportCommit) {
-  if (!commit) return {};
+  const review = action.reviewRevision ? { expectedReviewRevision: action.reviewRevision } : {};
+  if (!commit) return review;
   if (commit.recoveryVersion) return { recoveryVersion: commit.recoveryVersion };
   return {
+    ...review,
     expectedDecision: reportDecisionContext(action),
     ...(commit.reportVersion ? { reportVersion: commit.reportVersion } : {}),
   };
@@ -130,6 +135,199 @@ export function canRestartItem(action: Action, item: Item) {
   );
 }
 
+export type ItemPrerequisiteStatus = "ready" | "stopped" | "waiting" | "review";
+
+export interface ItemPrerequisiteState {
+  readonly status: ItemPrerequisiteStatus;
+  readonly stoppedIds: readonly string[];
+  readonly hasWaiting: boolean;
+  readonly hasReview: boolean;
+}
+
+const READY_PREREQUISITE: ItemPrerequisiteState = {
+  status: "ready",
+  stoppedIds: [],
+  hasWaiting: false,
+  hasReview: false,
+};
+
+function normalizePrerequisiteState(
+  state: NonNullable<Item["prerequisiteState"]>,
+): ItemPrerequisiteState {
+  const stoppedIds = [...state.stoppedIds];
+  const hasWaiting = state.hasWaiting;
+  const hasReview = state.hasReview;
+  const status: ItemPrerequisiteStatus =
+    stoppedIds.length > 0 || state.status === "stopped"
+      ? "stopped"
+      : hasWaiting
+        ? "waiting"
+        : hasReview
+          ? "review"
+          : "ready";
+  return { status, stoppedIds, hasWaiting, hasReview };
+}
+
+const NEGATIVE_DECISION_VALUE =
+  /^(?:no|reject|decline|dismiss|blocked|cancel|stop|non|refuser|annuler|arrêter|nein)(?:[.! ]*)$/iu;
+
+type PrerequisiteState = Pick<EchoClientState, "actions" | "threadAssignments"> &
+  Partial<Pick<EchoClientState, "checks" | "environments" | "spaces" | "hydrated">>;
+
+function dependencyDecisionStatus(
+  state: PrerequisiteState,
+  report: WorkerResult,
+  dependency: Item,
+): ItemPrerequisiteStatus {
+  if (dependency.delivery === "stopped") return "stopped";
+  if (
+    dependency.delivery === "saved" ||
+    dependency.delivery === "sending" ||
+    dependency.delivery === "waiting"
+  )
+    return "waiting";
+  if (dependency.delivery === "needs_attention") return "review";
+  const ref = dependency.disposition?.reference;
+  const action = ref ? state.actions?.get(ref as ActionId) : undefined;
+  if (
+    !action ||
+    action.spaceId !== report.spaceId ||
+    !actionThreadCurrentInSpace(state, report.spaceId, action)
+  )
+    return "review";
+  if (action.status === "open" || action.status === "snoozed") return "waiting";
+  const coordinatorQuestion =
+    action.source === "orchestrator" &&
+    !action.effect &&
+    !action.options.some((option) => option.effect);
+  if (action.status === "dismissed") return coordinatorQuestion ? "review" : "stopped";
+  if (action.status !== "resolved") return "review";
+  const option = action.resolution?.optionId;
+  const label = action.options.find((choice) => choice.id === option)?.label;
+  const answers = action.resolution?.answers;
+  if (
+    action.steps.length > 0 &&
+    action.source === "engine" &&
+    action.dedupeKey.startsWith("report-question:") &&
+    (!answers ||
+      action.steps.some(
+        (step) => !Object.hasOwn(answers, step.id) || !acceptsStepAnswer(step, answers[step.id]!),
+      ))
+  )
+    return "review";
+  const stepId = dependency.disposition?.stepId ?? dependency.id;
+  const relevantAnswers =
+    answers && Object.hasOwn(answers, stepId) ? [answers[stepId]] : Object.values(answers ?? {});
+  if (
+    !coordinatorQuestion &&
+    [option, label, ...(answers ? [] : [action.resolution?.note]), ...relevantAnswers].some(
+      (value) => typeof value === "string" && NEGATIVE_DECISION_VALUE.test(value.trim()),
+    )
+  )
+    return "stopped";
+  if (
+    option === "manual" &&
+    action.effect?.kind === "launch_thread" &&
+    action.effect.supervisedAssistance
+  ) {
+    const handoffKey = "handoff:" + action.id;
+    let handoff: Action | undefined;
+    for (const candidate of state.actions?.values() ?? []) {
+      if (candidate.dedupeKey === handoffKey) {
+        handoff = candidate;
+        break;
+      }
+    }
+    if (!handoff || handoff.spaceId !== report.spaceId || handoff.sourceRef !== action.id)
+      return "stopped";
+    if (handoff.status === "open" || handoff.status === "snoozed") return "waiting";
+    if (handoff.status !== "resolved" || handoff.resolution?.optionId !== "ready") return "stopped";
+  }
+  if (!action.resolution && !dependency.delivery) return "review";
+  return "ready";
+}
+
+function directDependencyStatus(
+  state: PrerequisiteState | undefined,
+  report: WorkerResult,
+  dependency: Item | undefined,
+): ItemPrerequisiteStatus {
+  if (!dependency) return "review";
+  const outcome = dependency.disposition;
+  if (
+    !outcome ||
+    outcome.kind === "deferred" ||
+    outcome.kind === "blocked" ||
+    outcome.kind === "waiting" ||
+    outcome.kind === "delegated"
+  )
+    return "waiting";
+  if (outcome.kind === "stopped") return "stopped";
+  if (outcome.kind === "extraction_error") return "review";
+  if (outcome.kind === "action") {
+    return state ? dependencyDecisionStatus(state, report, dependency) : "review";
+  }
+  if (outcome.kind === "verification") {
+    const check =
+      state && outcome.reference ? state.checks?.get(outcome.reference as GoalCheckId) : undefined;
+    return check?.met && check.status === "active" && check.proofAt ? "ready" : "review";
+  }
+  return "review";
+}
+
+function computeItemPrerequisiteState(
+  state: PrerequisiteState | undefined,
+  report: WorkerResult,
+  byId: ReadonlyMap<string, Item>,
+  item: Item,
+): ItemPrerequisiteState {
+  if (!item.dependsOn?.length) return READY_PREREQUISITE;
+  const visited = new Set<string>([item.id]);
+  const stoppedIds: string[] = [];
+  let hasWaiting = false;
+  let hasReview = false;
+  const queue = [...item.dependsOn];
+  while (queue.length > 0) {
+    const depId = queue.shift()!;
+    if (visited.has(depId)) continue;
+    visited.add(depId);
+    const dep = byId.get(depId);
+    const status = directDependencyStatus(state, report, dep);
+    if (status === "stopped") {
+      stoppedIds.push(depId);
+    } else if (status === "waiting") {
+      hasWaiting = true;
+    } else if (status === "review") {
+      hasReview = true;
+    }
+    if (status !== "ready" && dep?.dependsOn?.length) {
+      for (const next of dep.dependsOn) {
+        if (!visited.has(next)) queue.push(next);
+      }
+    }
+  }
+  if (stoppedIds.length > 0) return { status: "stopped", stoppedIds, hasWaiting, hasReview };
+  if (hasWaiting) return { status: "waiting", stoppedIds: [], hasWaiting: true, hasReview };
+  if (hasReview) return { status: "review", stoppedIds: [], hasWaiting: false, hasReview: true };
+  return READY_PREREQUISITE;
+}
+
+const decisionReportPrerequisites = new WeakMap<
+  DecisionReport,
+  ReadonlyMap<string, ItemPrerequisiteState>
+>();
+
+export function canLookupReportDecision(
+  state: Pick<EchoClientState, "threadAssignments"> &
+    Partial<Pick<EchoClientState, "spaces" | "environments" | "hydrated">>,
+  action: Action,
+): boolean {
+  if (!isReportDecision(action) || action.spaceId === null) return false;
+  const space = state.spaces?.get(action.spaceId);
+  if (space ? space.status !== "active" : state.hydrated === true) return false;
+  return actionThreadCurrentInSpace(state, action.spaceId, action);
+}
+
 /** A pending answer can only stop work explicitly blocked on that Action.
  * Other pending work is opt-in from history, even on the same worker run. */
 export function decisionReports(
@@ -138,7 +336,7 @@ export function decisionReports(
   reports: readonly WorkerResult[],
   includePending = false,
 ) {
-  if (!isReportDecision(action) || action.status === "snoozed") return [];
+  if (action.status === "snoozed" || !canLookupReportDecision(state, action)) return [];
   return reports.flatMap((report) => {
     if (
       report.spaceId !== action.spaceId ||
@@ -146,6 +344,7 @@ export function decisionReports(
       !currentOwner(state, report)
     )
       return [];
+    const byId = new Map(report.items.map((item) => [item.id, item]));
     const items = report.items.filter((item) => {
       if (item.kind !== "task" && item.kind !== "blocker") return false;
       const linked =
@@ -159,11 +358,57 @@ export function decisionReports(
         return !linked && action.status === "resolved" && canStopItem(action, item);
       return linked && (action.status === "resolved" || canStopItem(action, item));
     });
-    return items.length ? [{ ...report, revision: report.revision, items }] : [];
+    if (!items.length) return [];
+    const filtered = { ...report, revision: report.revision, items };
+    const prerequisites = new Map<string, ItemPrerequisiteState>();
+    for (const item of items) {
+      if (item.prerequisiteState) {
+        prerequisites.set(item.id, normalizePrerequisiteState(item.prerequisiteState));
+      } else if (item.dependsOn?.length) {
+        prerequisites.set(item.id, computeItemPrerequisiteState(state, report, byId, item));
+      }
+    }
+    decisionReportPrerequisites.set(filtered, prerequisites);
+    return [filtered];
   });
 }
 
 export type DecisionReport = ReturnType<typeof decisionReports>[number];
+
+export function reportItemKeyById(report: Pick<DecisionReport, "id" | "revision">, itemId: string) {
+  return JSON.stringify([report.id, report.revision, itemId]);
+}
+
+export function itemPrerequisiteState(report: DecisionReport, item: Item): ItemPrerequisiteState {
+  const cached = decisionReportPrerequisites.get(report)?.get(item.id);
+  if (cached) return cached;
+  if (item.prerequisiteState) return normalizePrerequisiteState(item.prerequisiteState);
+  if (!item.dependsOn?.length) return READY_PREREQUISITE;
+  const byId = new Map(report.items.map((entry) => [entry.id, entry]));
+  return computeItemPrerequisiteState(undefined, report, byId, item);
+}
+
+export function hasUncheckedStoppedPrerequisite(
+  report: DecisionReport,
+  item: Item,
+  checked: ReadonlySet<string>,
+): boolean {
+  const { stoppedIds } = itemPrerequisiteState(report, item);
+  return stoppedIds.some((id) => !checked.has(reportItemKeyById(report, id)));
+}
+
+export function prerequisiteStatusLabel(prerequisite: ItemPrerequisiteState): string | null {
+  switch (prerequisite.status) {
+    case "stopped":
+      return "Blocked by a stopped prerequisite";
+    case "waiting":
+      return "Waiting on an open prerequisite";
+    case "review":
+      return "Waiting on prerequisite review";
+    case "ready":
+      return null;
+  }
+}
 
 /** An incomplete projection (for example a pending ownership update) must
  * never be treated as an empty list that authorizes automatic submission. */
@@ -473,17 +718,46 @@ function describeLaterItemStatus(
   action: Action,
   item: Item,
   lastOperation: "stop" | "restart" | null,
+  prerequisite: ItemPrerequisiteState,
 ): string | null {
   if (item.disposition?.kind === "stopped") {
     return item.disposition.reference === action.id ? null : "Stopped by another decision";
   }
   if (!item.disposition) {
+    const prereqStatus = prerequisiteStatusLabel(prerequisite);
+    if (prereqStatus) return prereqStatus;
     return lastOperation === "restart" ? null : "Pending review";
+  }
+  if (item.disposition.kind === "deferred" && prerequisite.status === "stopped") {
+    return "Blocked by a stopped prerequisite";
   }
   if (item.disposition.kind === "blocked" && item.disposition.reference !== action.id) {
     return "Waiting on another Action";
   }
   return itemProgress(item, null);
+}
+
+function describeUnstoppedLinkedStatus(
+  action: Action,
+  item: Item,
+  prerequisite: ItemPrerequisiteState,
+): string {
+  if (item.disposition?.kind === "blocked" && item.disposition.reference !== action.id) {
+    return "Waiting on another Action";
+  }
+  if (item.disposition?.kind === "stopped" && item.disposition.reference !== action.id) {
+    return "Stopped by another decision";
+  }
+  const prereqStatus =
+    !item.disposition ||
+    item.disposition.kind === "deferred" ||
+    (item.disposition.kind === "blocked" && item.disposition.reference === action.id)
+      ? prerequisiteStatusLabel(prerequisite)
+      : null;
+  if (canStopItem(action, item)) {
+    return prereqStatus ? `Eligible to stop · ${prereqStatus}` : "Still eligible";
+  }
+  return prereqStatus ?? itemProgress(item, null);
 }
 
 /** Build the persisted receipt for a resolved ordinary coordinator review.
@@ -612,6 +886,7 @@ export function buildSavedDecisionReceipt({
           }
         }
         const lastOp = decisions.at(-1)?.operation ?? null;
+        const prerequisite = itemPrerequisiteState(report, item);
         stoppedItems.push({
           key,
           resultId: report.id,
@@ -622,7 +897,7 @@ export function buildSavedDecisionReceipt({
           initialStopLabel,
           initialStopAt,
           laterChanges,
-          currentStatus: describeLaterItemStatus(action, item, lastOp),
+          currentStatus: describeLaterItemStatus(action, item, lastOp, prerequisite),
         });
         continue;
       }
@@ -631,6 +906,7 @@ export function buildSavedDecisionReceipt({
         item.linkedToDecision === true ||
         (item.disposition?.kind === "blocked" && item.disposition.reference === action.id)
       ) {
+        const prerequisite = itemPrerequisiteState(report, item);
         unstoppedLinkedItems.push({
           key,
           resultId: report.id,
@@ -638,13 +914,7 @@ export function buildSavedDecisionReceipt({
           kind: item.kind,
           text,
           reportTitle,
-          status: canStopItem(action, item)
-            ? "Still eligible"
-            : item.disposition?.kind === "blocked" && item.disposition.reference !== action.id
-              ? "Waiting on another Action"
-              : item.disposition?.kind === "stopped" && item.disposition.reference !== action.id
-                ? "Stopped by another decision"
-                : itemProgress(item, null),
+          status: describeUnstoppedLinkedStatus(action, item, prerequisite),
         });
       }
     }

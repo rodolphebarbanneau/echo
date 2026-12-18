@@ -1,9 +1,10 @@
-import { isReportDecision, type Action } from "@echo/contracts";
+import type { Action } from "@echo/contracts";
 import type { ReactNode } from "react";
 import { useDecisionReports, type ReportClient } from "./useDecisionReports";
 import { Button, RelativeTime } from "../t3";
 import {
   buildSavedDecisionReceipt,
+  canLookupReportDecision,
   decisionReports,
   type PendingDecisionPreview,
 } from "./reportItems";
@@ -120,10 +121,7 @@ export function HostReportDecisionReceipt({
   readonly controls?: ReactNode;
 }) {
   const { state } = client;
-  const needsLookup =
-    isReportDecision(action) &&
-    !!action.spaceId &&
-    state.spaces.get(action.spaceId)?.status !== "archived";
+  const needsLookup = canLookupReportDecision(state, action);
   const { results, loading, error, connected, reload } = useDecisionReports(
     client,
     needsLookup ? action : null,
@@ -188,7 +186,17 @@ export function HostReportDecisionReceipt({
                     ) : null}
                   </span>
                 ))}
-                {item.currentStatus ? <span>Current status: {item.currentStatus}</span> : null}
+                {item.currentStatus ? (
+                  <span
+                    className={
+                      item.currentStatus.includes("stopped prerequisite")
+                        ? "font-medium text-warning-foreground"
+                        : undefined
+                    }
+                  >
+                    Current status: {item.currentStatus}
+                  </span>
+                ) : null}
               </div>
             </li>
           ))}

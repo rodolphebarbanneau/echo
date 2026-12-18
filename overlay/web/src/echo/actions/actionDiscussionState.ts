@@ -17,7 +17,7 @@ export interface SideChatSession {
 }
 
 export function attachmentTarget(action: Action) {
-  return JSON.stringify([action.createdAt, action.payloadDigest]);
+  return JSON.stringify([action.createdAt, action.payloadDigest, action.reviewRevision]);
 }
 
 // Preserves ephemeral UI attachment state & fallback cache per Action across navigation

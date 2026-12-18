@@ -138,8 +138,9 @@ export const SuggestLinkInput = Schema.Struct({
 });
 
 export const LaunchThreadInput = Schema.Struct({
-  environmentId: EnvironmentId,
-  projectId: ProjectId,
+  environmentId: Schema.optionalKey(EnvironmentId),
+  projectId: Schema.optionalKey(ProjectId),
+  repository: Schema.optionalKey(TrimmedNonEmptyString),
   groupWithThreadId: Schema.optionalKey(ThreadId),
   prompt: TrimmedNonEmptyString,
   title: Schema.optionalKey(Schema.String),
@@ -268,7 +269,20 @@ export const RouteInput = Schema.Struct({
 });
 
 export const McpEffectResult = Schema.Struct({
-  outcome: Schema.Literals(["executed", "needs_approval", "refused"]),
+  outcome: Schema.Literals([
+    "executed",
+    "needs_approval",
+    "needs_project",
+    "worker_failed",
+    "worker_stopped",
+    "refused",
+    "declined",
+    "queued",
+    "unknown",
+  ]),
+  operationId: Schema.optionalKey(Schema.String),
+  blocker: Schema.optionalKey(Schema.String),
+  actionPath: Schema.optionalKey(Schema.String),
   effectId: Schema.optionalKey(Schema.String),
   actionId: Schema.optionalKey(ActionId),
   reason: Schema.optionalKey(Schema.String),

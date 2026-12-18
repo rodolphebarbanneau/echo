@@ -1,6 +1,42 @@
 import { expect, it, vi } from "vite-plus/test";
 import { analyzeEvidence } from "./WorkerAnalysis.ts";
 import { fixture } from "./workerProse.fixture.ts";
+import { parseWorkerReport } from "./WorkerReport.ts";
+
+it.each([
+  "Registry access and a certificate are not required.",
+  "Registry access is available and a review is required.",
+  "No access to the registry and no certificate are required.",
+  "Aucun accès au registre et aucun certificat ne sont nécessaires.",
+  "L’accès et un certificat ne sont pas nécessaires.",
+  "No additional access to the registry is required.",
+])(
+  "retains a public access status in both prose and structured decisions for %s",
+  async (context) => {
+    const question = "Which format should we use?";
+    const { parsed, actions } = await fixture().runBothPasses("public", `${context} ${question}`);
+    expect(parsed.report.actionContext).toBe(context);
+    expect(parsed.report.proseSource?.incomplete).toBe(false);
+    expect(actions).toMatchObject([{ kind: "input", ask: question, summary: context }]);
+
+    const { report } = parseWorkerReport("", "completed", false, {
+      version: 1,
+      outcome: "partial",
+      summary: "The export format is undecided.",
+      changes: [],
+      verification: [],
+      evidence: [],
+      decisions: [
+        { key: "format", question, context, allowCustom: true, options: [], evidenceKeys: [] },
+      ],
+      blockers: [],
+      nextSteps: [],
+    });
+    expect(Object.values(report.decisionDetails ?? {})).toMatchObject([
+      { redacted: false, facts: [context] },
+    ]);
+  },
+);
 
 it("keeps a public decision and its context when no setup is needed", async () => {
   const { runBothPasses } = fixture();

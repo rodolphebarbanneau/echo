@@ -91,6 +91,7 @@ function main(): void {
         "src/echo/actions/ActionDrafts.browser.test.tsx",
         "src/echo/actions/AskFirst.browser.test.tsx",
         "src/echo/orchestrator/AutomationControls.browser.test.tsx",
+        "src/echo/orchestrator/ReportExtractionReview.browser.test.tsx",
         "src/echo/settings/RootBudgetsSection.browser.test.tsx",
         "src/echo/settings/ModelSetting.browser.test.tsx",
         "src/components/chat/EchoComposerOptions.browser.test.tsx",

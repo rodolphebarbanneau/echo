@@ -1,4 +1,4 @@
-import { ECHO_RPC_METHODS, type Action } from "@echo/contracts";
+import { ECHO_RPC_METHODS, presentSystemActionCopy, type Action } from "@echo/contracts";
 import { RotateCcwIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { useEcho } from "../EchoProvider";
@@ -14,6 +14,8 @@ import {
   toastManager,
 } from "../t3";
 import { canReopenAction, workerCorrection } from "./ActionView.logic";
+import { actionRecoveryCopy } from "./actionLocale";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { useActionPermissions } from "./useActionPermissions";
 
 /** Reopening is local. Sending a correction starts a worker turn and always
@@ -29,6 +31,9 @@ export function ActionRecovery({
 }) {
   const { activeHostEnvironmentId, state, mutate } = useEcho();
   const { canSavePermission, automation } = useActionPermissions(action);
+  const { locale, confirmedConversationLocale } = useActionDecisionLocale(action);
+  const copy = actionRecoveryCopy(locale);
+  const presented = presentSystemActionCopy(action, locale, { confirmedConversationLocale });
   const [confirming, setConfirming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
@@ -54,11 +59,11 @@ export function ActionRecovery({
         if (!savePreference || !space) return;
         await mutate(ECHO_RPC_METHODS.rulesCreate, {
           spaceId: space.id,
-          text: `Ask me before handling: ${action.ask}`,
+          text: `${copy.preferencePrefix}${presented.ask}`,
         });
         toastManager.add({
-          title: "Preference saved",
-          description: `Added to ${space.name}’s learned rules.`,
+          title: copy.preferenceSavedTitle,
+          description: copy.preferenceSavedDescription(space.name),
         });
       } else {
         if (choice === "correct" && (!correction || automation !== "running")) return;
@@ -77,17 +82,14 @@ export function ActionRecovery({
             : {}),
         });
         toastManager.add({
-          title: "Action reopened",
-          description:
-            choice === "correct"
-              ? "Correction sent. Check the worker thread for the result."
-              : action.ask,
+          title: copy.reopenedTitle,
+          description: choice === "correct" ? copy.correctionSentDescription : presented.ask,
         });
       }
       setConfirming(null);
     } catch (error) {
       toastManager.add({
-        title: choice === "preference" ? "Couldn’t save preference" : "Couldn’t reopen Action",
+        title: choice === "preference" ? copy.savePreferenceErrorTitle : copy.reopenErrorTitle,
         description: error instanceof Error ? error.message : String(error),
         type: "error",
       });
@@ -109,7 +111,7 @@ export function ActionRecovery({
         }}
       >
         <RotateCcwIcon className="size-3" />
-        {correction ? "Undo…" : "Reopen"}
+        {correction ? copy.undoButton : copy.reopenButton}
       </Button>
       {savePreference && (
         <Button
@@ -118,7 +120,7 @@ export function ActionRecovery({
           disabled={disabled || busy}
           onClick={() => void apply("preference")}
         >
-          Ask me next time
+          {copy.askNextTime}
         </Button>
       )}
       {correction && confirming === confirmationKey && (
@@ -130,34 +132,29 @@ export function ActionRecovery({
         >
           <AlertDialogPopup>
             <AlertDialogHeader>
-              <AlertDialogTitle>Send a correction to the worker?</AlertDialogTitle>
-              <AlertDialogDescription>
-                Reopening puts this Action back in your queue. The worker can try to reverse the
-                decision if you send this instruction.
-              </AlertDialogDescription>
+              <AlertDialogTitle>{copy.dialogTitle}</AlertDialogTitle>
+              <AlertDialogDescription>{copy.dialogDescription}</AlertDialogDescription>
               <p className="max-h-[35dvh] overflow-y-auto text-sm whitespace-pre-wrap wrap-anywhere">
                 {correction}
               </p>
               {automation !== "running" && (
-                <p className="text-sm text-muted-foreground">
-                  Resume automation to send a correction.
-                </p>
+                <p className="text-sm text-muted-foreground">{copy.pausedNote}</p>
               )}
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogClose render={<Button variant="outline">Cancel</Button>} />
+              <AlertDialogClose render={<Button variant="outline">{copy.cancel}</Button>} />
               <Button
                 variant="outline"
                 disabled={busy || disabled}
                 onClick={() => void apply("reopen")}
               >
-                Reopen only
+                {copy.reopenOnly}
               </Button>
               <Button
                 disabled={busy || disabled || automation !== "running"}
                 onClick={() => void apply("correct")}
               >
-                Reopen and send
+                {copy.reopenAndSend}
               </Button>
             </AlertDialogFooter>
           </AlertDialogPopup>

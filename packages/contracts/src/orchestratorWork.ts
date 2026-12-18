@@ -52,17 +52,57 @@ export const ReportItemDecision = Schema.Struct({
 });
 export type ReportItemDecision = typeof ReportItemDecision.Type;
 
+/** Only the owner of the current, single report item may confirm a correction. */
+export const DismissExtraction = Schema.Struct({
+  spaceId: SpaceId,
+  resultId: TrimmedNonEmptyString,
+  revision: NonNegativeInt,
+  assignmentRevision: NonNegativeInt,
+  itemId: TrimmedNonEmptyString,
+  reason: TrimmedNonEmptyString.check(Schema.isMinLength(12), Schema.isMaxLength(500)),
+  confirmed: Schema.Literal(true),
+});
+export type DismissExtraction = typeof DismissExtraction.Type;
+
+const ExtractionReview = Schema.Struct({
+  excerpt: Schema.String,
+  operationActionId: Schema.optionalKey(ActionId),
+  blockedBy: Schema.optionalKey(
+    Schema.Literals(["operation", "decision", "run", "dependency", "ambiguous"]),
+  ),
+});
+export type ExtractionReview = typeof ExtractionReview.Type;
+
+export const ReportItemPrerequisiteStatus = Schema.Literals([
+  "ready",
+  "stopped",
+  "waiting",
+  "review",
+]);
+export type ReportItemPrerequisiteStatus = typeof ReportItemPrerequisiteStatus.Type;
+
+export const ReportItemPrerequisiteState = Schema.Struct({
+  status: ReportItemPrerequisiteStatus,
+  stoppedIds: Schema.Array(Schema.String),
+  hasWaiting: Schema.Boolean,
+  hasReview: Schema.Boolean,
+});
+export type ReportItemPrerequisiteState = typeof ReportItemPrerequisiteState.Type;
+
 const ReportItem = Schema.Struct({
   id: Schema.String,
   kind: Schema.Literals(["review", "task", "decision", "blocker"]),
   text: Schema.String,
   canStop: Schema.optionalKey(Schema.Boolean),
+  extractionReview: Schema.optionalKey(ExtractionReview),
   /** Previously blocked on the saved decision being viewed, including after later progress. */
   linkedToDecision: Schema.optionalKey(Schema.Boolean),
   userDecisions: Schema.optionalKey(Schema.Array(ReportItemDecision)),
   origin: Schema.optionalKey(Schema.String),
   suggestedKind: Schema.optionalKey(Schema.Literals(["task", "decision", "blocker"])),
   dependsOn: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Server-derived transitive prerequisite summary, computed before any item filtering. */
+  prerequisiteState: Schema.optionalKey(ReportItemPrerequisiteState),
   delivery: Schema.optionalKey(
     Schema.Literals(["saved", "sending", "waiting", "completed", "stopped", "needs_attention"]),
   ),
@@ -78,6 +118,7 @@ const ReportItem = Schema.Struct({
       kind: Schema.String,
       reason: Schema.String,
       reference: Schema.optionalKey(Schema.String),
+      stepId: Schema.optionalKey(Schema.String),
       at: Schema.String,
       until: Schema.optionalKey(Schema.String),
       wait: Schema.optionalKey(ReportItemRunWait),

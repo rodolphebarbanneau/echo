@@ -119,8 +119,8 @@ function fixture() {
 
 it("hides report text immediately when another device pauses the only linked Goal", async () => {
   const { Detail, rpc } = fixture();
-  const goal = { id: "goal", spaceId: action.spaceId, status: "active" } as Goal;
-  const check = { id: "check", goalId: goal.id, status: "active" } as GoalCheck;
+  const goal = { id: "goal", spaceId: action.spaceId, title: "Guide", status: "active" } as Goal;
+  const check = { id: "check", goalId: goal.id, text: "Preview", status: "active" } as GoalCheck;
   const link = { id: "link", checkId: check.id, role: "works_for", status: "linked" } as ThreadLink;
   const snapshot = {
     ...emptyEchoState(),

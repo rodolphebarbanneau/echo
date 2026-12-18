@@ -227,6 +227,10 @@ export function mapAction(r: Record<string, unknown>): Action {
     undo: r.undo_json ? JSON.parse(String(r.undo_json)) : null,
     sideChatThreadId: (r.side_chat_thread_id as ThreadId | null) ?? null,
     askHistory: r.ask_history_json ? JSON.parse(String(r.ask_history_json)) : [],
+    ...(r.created_revision !== undefined && r.created_revision !== null
+      ? { createdRevision: Number(r.created_revision) }
+      : {}),
+    ...(r.review_revision ? { reviewRevision: Number(r.review_revision) } : {}),
     createdAt: r.created_at as IsoDateTime,
     resolvedAt: (r.resolved_at as IsoDateTime | null) ?? null,
   });

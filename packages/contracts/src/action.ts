@@ -9,6 +9,7 @@ import {
   GoalId,
   IsoDateTime,
   NonNegativeInt,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./ids.ts";
@@ -84,6 +85,18 @@ export const WorkerQuestionContext = Schema.Struct({
 });
 export type WorkerQuestionContext = typeof WorkerQuestionContext.Type;
 
+/** Live source of one proposed worker operation. Never stored in the shared Action. */
+export const WorkerApprovalSource = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  runId: RunId,
+  itemId: TrimmedNonEmptyString,
+  assignmentRevision: NonNegativeInt,
+  title: Schema.String,
+  task: Schema.String,
+});
+export type WorkerApprovalSource = typeof WorkerApprovalSource.Type;
+
 export const ActionStep = Schema.Struct({
   id: TrimmedNonEmptyString,
   kind: ActionStepKind,
@@ -151,6 +164,8 @@ export const ActionResolution = Schema.Struct({
   rationale: Schema.optionalKey(Schema.String),
   savedRule: Schema.optionalKey(Schema.String),
   sideChatNote: Schema.optionalKey(Schema.String),
+  /** Locale of Echo-generated decision copy shown when this choice was saved. */
+  locale: Schema.optionalKey(Schema.Literals(["en", "fr"])),
 });
 export type ActionResolution = typeof ActionResolution.Type;
 
@@ -216,10 +231,48 @@ export const Action = Schema.Struct({
   undo: Schema.NullOr(ActionUndo),
   sideChatThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
   askHistory: Schema.optionalKey(Schema.Array(ActionAskExchange)),
+  /** Store revision when the Action was first created. Used with thread move revisions. */
+  createdRevision: Schema.optionalKey(NonNegativeInt),
+  /** Present after a material edit to an authored review, including edits that reuse choice IDs. */
+  reviewRevision: Schema.optionalKey(NonNegativeInt),
   createdAt: IsoDateTime,
   resolvedAt: Schema.NullOr(IsoDateTime),
 });
 export type Action = typeof Action.Type;
+
+/** A gate decision authorizes one operation. Retiring a delivery must never
+ * turn its approval back into a reusable question. */
+export function isOperationApproval(action: Action): boolean {
+  return (
+    action.source === "orchestrator" &&
+    action.effect != null &&
+    action.dedupeKey.startsWith("effect:")
+  );
+}
+
+/** Project selection is a separate, non-executable decision. Neither provider
+ * text nor a coordinator-authored option can turn a reply into a launch. */
+export function isProjectPicker(action: Action): boolean {
+  return (
+    action.source === "engine" &&
+    action.kind === "input" &&
+    !!action.sourceRef &&
+    action.dedupeKey === `launch-picker:${action.sourceRef}` &&
+    action.effect === null &&
+    !action.options.some((option) => option.effect)
+  );
+}
+
+export function isTargetGuidance(action: Action): boolean {
+  return (
+    action.source === "engine" &&
+    action.kind === "failed" &&
+    !!action.spaceId &&
+    !!action.sourceRef &&
+    action.dedupeKey.startsWith(`launch-guide:${action.spaceId}:${action.sourceRef}:`) &&
+    action.effect === null
+  );
+}
 
 /** The choice as shown to the person. An option ID can survive an edit. */
 export const ReportDecisionContext = Schema.Struct({
@@ -264,7 +317,11 @@ export function acceptsRecoveryChoice(action: Action, resolution: ActionResoluti
     isRecoveryChoice(action) &&
     (resolution.optionId === "retry" || resolution.optionId === "dismiss") &&
     action.options.some((option) => option.id === resolution.optionId) &&
-    Object.keys(resolution).every((key) => key === "optionId")
+    Object.keys(resolution).every(
+      (key) =>
+        key === "optionId" ||
+        (key === "locale" && (resolution.locale === "en" || resolution.locale === "fr")),
+    )
   );
 }
 

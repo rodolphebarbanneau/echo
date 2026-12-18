@@ -4,12 +4,14 @@ import {
   ActionStep,
   actionSummaryContext,
   deriveProviderInputAsk,
+  failedWorkerOptionCopy,
   scopedThreadIdentityKey,
   withoutWorkerContext,
   workerThreadTitle,
 } from "@echo/contracts";
 import { isPrivateSetup, redactCredentials } from "../redaction.ts";
 import { failedWorkerSummary, failedWorkerTitle } from "./actionTitles.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
 import { prepareWorkerEffect } from "./workerDispatch.ts";
 import * as Schema from "effect/Schema";
 import type {
@@ -303,17 +305,26 @@ export class ActionFactory {
     const threadTitle = workerThreadTitle(String(event.payload.threadTitle ?? ""), event.threadId);
     const managed = this.store.getManagedThread(event.environmentId, event.threadId);
     const canRetry = managed?.managed === true && managed.spaceId === spaceId;
+    const failureText = redactCredentials(
+      String(event.payload.failure || event.payload.latestReply || ""),
+    ).slice(0, 600);
+    const locale = resolveServerActionLocale(this.store, {
+      spaceId,
+      primaryTexts: [threadTitle],
+      secondaryTexts: [failureText],
+    });
+    const labels = failedWorkerOptionCopy(locale);
     const options: Array<ActionOption> = [];
     if (canRetry) {
       if (spaceId)
         options.push({
           id: "investigate",
-          label: "Have Echo investigate",
-          hint: "Review the failure before deciding whether to retry.",
+          label: labels.investigateLabel,
+          hint: labels.investigateHint,
         });
       options.push({
         id: "retry",
-        label: "Retry last step",
+        label: labels.retryLabel,
         effect: prepareWorkerEffect(
           {
             kind: "send_message",
@@ -325,7 +336,7 @@ export class ActionFactory {
         ),
       });
     }
-    options.push({ id: "dismiss", label: "I'll inspect it in T3 Code" });
+    options.push({ id: "dismiss", label: labels.dismissLabel });
     return this.store.actions.upsertAction("system:action_factory", {
       spaceId,
       checkId,
@@ -336,16 +347,8 @@ export class ActionFactory {
       dedupeKey: `failed:${scopedThreadIdentityKey(event.environmentId, event.threadId)}:${event.runId}`,
       kind: "failed",
       rank: this.computeRank({ kind: "failed", blocked: true }),
-      ask: failedWorkerTitle(threadTitle, canRetry),
-      summary: [
-        redactCredentials(String(event.payload.failure || event.payload.latestReply || "")).slice(
-          0,
-          600,
-        ),
-        failedWorkerSummary(canRetry),
-      ]
-        .filter(Boolean)
-        .join("\n\n"),
+      ask: failedWorkerTitle(threadTitle, canRetry, locale),
+      summary: [failureText, failedWorkerSummary(canRetry, locale)].filter(Boolean).join("\n\n"),
       options,
       steps: [],
       recommendation: null,

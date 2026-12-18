@@ -39,6 +39,8 @@ import {
   useThreadPreviewState,
 } from "../t3";
 import { AssistanceViewer } from "./AssistanceViewer";
+import { assistanceNoticeCopy } from "./actionLocale";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import {
   approvedAssistance,
   assistanceWorker,
@@ -53,7 +55,11 @@ export function AssistanceSession({ action }: { action: Action }) {
   return <AssistanceNotice action={action} state={state} />;
 }
 
-function deliveryIssue(action: Action, state: Pick<EchoClientState, "effects" | "actions">) {
+function deliveryIssue(
+  action: Action,
+  state: Pick<EchoClientState, "effects" | "actions">,
+  failedLaunchCopy: string,
+) {
   if (action.deliveryId && approvedAssistance(action)) {
     const delivery = state.effects.get(action.deliveryId as EffectId);
     // A restart can leave the launch planned but marked for attention.
@@ -69,8 +75,7 @@ function deliveryIssue(action: Action, state: Pick<EchoClientState, "effects" | 
         return notice.summary;
       }
     }
-    if (delivery?.actionId === action.id && delivery.status === "failed")
-      return "Echo couldn’t confirm the browser started. Check the worker before requesting fresh approval.";
+    if (delivery?.actionId === action.id && delivery.status === "failed") return failedLaunchCopy;
   }
   return null;
 }
@@ -82,38 +87,31 @@ export function AssistanceNotice({
   action: Action;
   state: Pick<EchoClientState, "effects" | "actions">;
 }) {
+  const { locale } = useActionDecisionLocale(action);
+  const copy = assistanceNoticeCopy(locale);
   const expires = assistanceExpiresAt(action);
   if (expires === null) return null;
   if (action.status === "expired" || !Number.isFinite(expires))
-    return (
-      <p className="my-2 text-sm text-muted-foreground">
-        This approval expired. Ask the Orchestrator for a fresh request to start a browser.
-      </p>
-    );
+    return <p className="my-2 text-sm text-muted-foreground">{copy.expired}</p>;
   if (action.status === "open" || action.status === "snoozed")
     return (
       <p className="my-2 text-xs text-muted-foreground">
-        Approval expires at{" "}
+        {copy.expiresPrefix}
         <time dateTime={new Date(expires).toISOString()}>
-          {new Date(expires).toLocaleTimeString()}
-        </time>{" "}
-        (15 minutes after the request).
+          {new Date(expires).toLocaleTimeString(locale === "fr" ? "fr-FR" : undefined)}
+        </time>
+        {copy.expiresSuffix}
       </p>
     );
   if (!approvedAssistance(action)) return null;
-  const failure = deliveryIssue(action, state);
+  const failure = deliveryIssue(action, state, copy.failedLaunch);
   if (failure)
     return (
       <p role="status" className="my-2 text-sm text-warning-foreground">
         {failure}
       </p>
     );
-  return (
-    <p className="my-2 text-sm text-muted-foreground">
-      Waiting for the helper to start. Return to this approval under Actions → By you to open the
-      shared browser.
-    </p>
-  );
+  return <p className="my-2 text-sm text-muted-foreground">{copy.waitingHelper}</p>;
 }
 
 // Embedded worker chats do not own a native Browser panel. Offer an explicit

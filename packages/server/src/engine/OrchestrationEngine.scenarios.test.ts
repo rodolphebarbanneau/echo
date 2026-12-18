@@ -2132,7 +2132,9 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     ).toEqual(result);
     expect(report().items.find((i) => i.id === other.id)?.disposition).toEqual(result.disposition);
     expect(report().revision).toBe(result.revision);
-    expect(() => inbox.operationSource(space.id, id, task.id)).toThrow(/pending task/);
+    expect(() => inbox.operationSource(space.id, id, task.id)).toThrow(
+      new RegExp(`${question.id}.*/echo/actions/${question.id}.*${why}`),
+    );
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsDismiss, {
       mutationId: "no-tests",
       actionId: question.id,
@@ -3273,7 +3275,8 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       mode: "move",
       expectedRevision: existingOwner.revision,
     });
-    expect((await unstopped.load()).results).toEqual([]);
+    // The decision's own thread moved. Even the linked lookup is now out of scope.
+    await expect(unstopped.load()).rejects.toMatchObject({ code: "invalid_input" });
   });
 
   it("stops only selected obligations from archived workers and restarts one across recovery cycles", async () => {

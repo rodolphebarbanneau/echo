@@ -114,7 +114,7 @@ const outstandingTask =
 const unresolved =
   /(?<![\p{L}\p{N}])(?:not (?:yet )?(?:fixed|resolved|cleared)|(?:non|pas) (?:encore )?(?:résolue?s?|corrigée?s?)|no fix yet)(?![\p{L}\p{N}])/iu;
 const outstandingDependency =
-  /(?:^(?:blocked|blocker)\b|\b(?:is|are|remains?|still)\s+blocked\b|\bblocked\s+(?:by|on)\b|(?<![\p{L}\p{N}])bloqué[es]?(?![\p{L}\p{N}])|(?:waiting (?:for|on)|en attente d['’e])\s+[^,.?]*\bcertificats?\b|^(?:waiting for|en attente de validation)\b|\bstill waiting (?:for|on)\b|(?:\byour|^manual) intervention (?:is )?(?:still )?(?:required|needed)|(?:votre|ton) intervention (?:est )?(?:(?:toujours|encore) )?(?:nécessaire|requise)|\bcertificate (?:has |is )?expired\b)/iu;
+  /(?:^(?:blocked|blocker)\b|\b(?:is|are|remains?|still|now)\s+blocked\b|\bblocked\s+(?:by|on)\b|(?<![\p{L}\p{N}])bloqué[es]?(?![\p{L}\p{N}])|(?:waiting (?:for|on)|en attente d['’e])\s+[^,.?]*\bcertificats?\b|^(?:waiting for|en attente de validation)\b|\b(?:still|now) waiting (?:for|on)\b|(?<![\p{L}\p{N}])(?:toujours|encore|maintenant)\s+en\s+attente(?![\p{L}\p{N}])|(?:\byour|^manual) intervention (?:is )?(?:still )?(?:required|needed)|(?:votre|ton) intervention (?:est )?(?:(?:toujours|encore) )?(?:nécessaire|requise)|\bcertificate (?:has |is )?expired\b)/iu;
 
 function classifyClause(unquoted: string): CandidateKind | undefined {
   if (!unquoted) return "information";
@@ -185,7 +185,10 @@ function classify(quote: string): CandidateKind {
     if (accessDependency(tail) === "clear" && /\b(?:was|were|était|étaient)\b/iu.test(clauses[0]!))
       return "information";
   }
-  const ongoing = /,\s*((?:still |now )?(?:waiting (?:for|on)|blocked by)\b.+)$/iu.exec(unquoted);
+  const ongoing =
+    /(?:,\s*|\s+(?:and|et)\s+)((?:(?:still|now)\s+(?:blocked|waiting\s+(?:for|on))|waiting\s+(?:for|on)|blocked\s+by|(?:toujours|encore|maintenant)\s+(?:bloquée?s?|en\s+attente))(?![\p{L}\p{N}]).*)$/iu.exec(
+      unquoted,
+    );
   if (ongoing && classifyClause(ongoing[1]!) === "blocker") return "blocker";
   const explicit = classifyClause(unquoted);
   if (explicit) return explicit;

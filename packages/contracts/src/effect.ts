@@ -37,6 +37,9 @@ export const EffectPayload = Schema.Union([
     kind: Schema.Literal("launch_thread"),
     environmentId: EnvironmentId,
     projectId: ProjectId,
+    /** Server-derived identity and display text of the checkout verified at dispatch. */
+    checkoutDigest: Schema.optionalKey(TrimmedNonEmptyString),
+    checkoutLabel: Schema.optionalKey(TrimmedNonEmptyString),
     group: Schema.optionalKey(ThreadGroup),
     prompt: TrimmedNonEmptyString,
     title: Schema.optionalKey(Schema.String),

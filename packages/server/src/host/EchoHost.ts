@@ -18,6 +18,7 @@ import type {
 } from "@echo/contracts";
 import type { AssistanceBrowserStatus } from "../engine/assistanceDiagnostics.ts";
 import type {
+  CheckoutGuard,
   GatewayDeletionProbe,
   GatewayDiffSnapshot,
   GatewayPullRequestState,
@@ -161,7 +162,7 @@ export interface EchoHost {
     effect: EffectPayload,
     t3CommandId: string,
     workerModel?: ModelSelection | null,
-    ensureRunning?: () => void,
+    ensureRunning?: CheckoutGuard,
   ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
   /** Read rotated conversations from the existing Master workspace without starting a thread. */
   readonly listMasterOrchestratorHistory?: (input: {

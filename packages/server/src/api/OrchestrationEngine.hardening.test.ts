@@ -266,20 +266,16 @@ function createEngineFixture(gatewayOverrides: Partial<T3Gateway> = {}) {
 }
 
 async function proposeMerge(engine: OrchestrationEngine, targetBranch = "main") {
+  const { environmentId } = engine.enrolment.ensureMasterEnvironment();
   const space = engine.store.createSpace({ actor: "user", name: "Release", color: "#123" });
-  engine.store.addSpaceProject(
-    "test",
-    space.id,
-    "env_master" as EnvironmentId,
-    "t3proj_1" as ProjectId,
-  );
+  engine.store.addSpaceProject("test", space.id, environmentId, "t3proj_1" as ProjectId);
   const proposal = await engine.executor.proposeAutomatedEffect({
     actor: "test",
     spaceId: space.id,
     wakeId: null,
     payload: {
       kind: "merge_pr",
-      environmentId: "env_master" as EnvironmentId,
+      environmentId,
       projectId: "t3proj_1" as ProjectId,
       pullRequestNumber: 7,
       method: "squash",
@@ -671,7 +667,7 @@ describe("Orchestration RPC authorization and recovery", () => {
       const { engine, executedEffects } = createEngineFixture();
       const { store, executor } = engine;
       const { id: spaceId } = store.createSpace({ actor: "user", name: "Team", color: "#123" });
-      const environmentId = "env_master" as EnvironmentId;
+      const { environmentId } = engine.enrolment.ensureMasterEnvironment();
       const projectId = "project" as ProjectId;
       store.addSpaceProject("user", spaceId, environmentId, projectId);
       store.updatePolicy("user", spaceId, {
@@ -725,7 +721,7 @@ describe("Orchestration RPC authorization and recovery", () => {
     });
     const { store, executor } = engine;
     const { id: spaceId } = store.createSpace({ actor: "user", name: "Recovery", color: "#123" });
-    const environmentId = "env_master" as EnvironmentId;
+    const { environmentId } = engine.enrolment.ensureMasterEnvironment();
     const threadId = "thr_worker" as ThreadId;
     const projectId = "project" as ProjectId;
     store.addSpaceProject("user", spaceId, environmentId, projectId);
@@ -912,8 +908,9 @@ describe("Orchestration RPC authorization and recovery", () => {
   );
 
   it("only executes the explicitly approved review effect and checks rule permissions first", async () => {
-    const { engine, executedEffects } = createEngineFixture();
+    const { engine, gateway, executedEffects } = createEngineFixture();
     const action = await proposeMerge(engine);
+    const read = vi.spyOn(gateway, "readPullRequest");
     const approval = { actionId: action.id, resolution: { optionId: "approve" } };
     const operator: EchoAuthenticatedUser = { ...ADMIN_B, scopes: [AuthOrchestrationOperateScope] };
     await expect(
@@ -937,12 +934,25 @@ describe("Orchestration RPC authorization and recovery", () => {
         }),
       ).rejects.toMatchObject({ code: "invalid_input" });
     }
+    await expect(
+      engine.handleRpc(operator, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: action.id,
+        resolution: { note: "Wait for QA." },
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
     expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
+    const decline = { optionId: "dismiss", note: "Wait for QA." };
     await engine.handleRpc(operator, ECHO_RPC_METHODS.actionsResolve, {
       actionId: action.id,
-      resolution: { note: "Wait for QA." },
+      resolution: decline,
     });
+    expect(engine.store.actions.getAction(action.id)).toMatchObject({
+      status: "resolved",
+      resolution: decline,
+    });
+    expect(read).not.toHaveBeenCalled();
     expect(executedEffects).toHaveLength(0);
+    expect(engine.store.pendingWakes()).toHaveLength(0);
     expect(engine.store.getSnapshot().rules).toHaveLength(0);
   });
 
@@ -995,6 +1005,7 @@ describe("Orchestration RPC authorization and recovery", () => {
       code: "unavailable",
       reason: expect.not.stringContaining("private-value"),
     });
+    expect(read).toHaveBeenCalledTimes(1);
     expect(engine.store.actions.getAction(action.id)?.status).toBe("open");
     expect(executedEffects).toHaveLength(0);
     const evidence = () =>

@@ -529,6 +529,28 @@ export class OrchestrationStore extends StoreTransactions {
     return Number(res.changes) > 0;
   }
 
+  /** Pickers are Space decisions, not thread actions. Their private launch
+   * reservations identify the original task and the exact links offered. */
+  private expireUnavailablePickers(spaceId: SpaceId, emit: (delta: EchoDeltaEntity) => void) {
+    const obsolete = this.db
+      .prepare(`SELECT o.id FROM worker_operation o
+      WHERE o.space_id=? AND o.state='needs_project' AND (
+        (o.result_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM worker_result r JOIN thread_assignment t
+            ON t.environment_id=r.environment_id AND t.thread_id=r.thread_id
+          WHERE r.id=o.result_id AND t.space_id=o.space_id AND t.revision=o.owner_revision
+        )) OR NOT EXISTS (
+          SELECT 1 FROM json_each(o.project_request_json,'$.targets') target
+          JOIN space_file_access link ON link.space_id=o.space_id
+            AND link.environment_id=json_extract(target.value,'$.environmentId')
+            AND link.project_id=json_extract(target.value,'$.projectId')
+            AND link.revision=json_extract(target.value,'$.linkRevision')
+        )
+      )`)
+      .all(spaceId);
+    for (const row of obsolete) this.actions.expireActionInTx("launch-picker:" + row.id, emit);
+  }
+
   removeSpaceProject(
     actor: string,
     spaceId: SpaceId,
@@ -549,6 +571,7 @@ export class OrchestrationStore extends StoreTransactions {
           .run(spaceId, environmentId, projectId);
         if (Number(res.changes) > 0) {
           emit({ kind: "member_deleted", spaceId, environmentId, projectId });
+          this.expireUnavailablePickers(spaceId, emit);
           return true;
         }
         return false;
@@ -813,6 +836,7 @@ export class OrchestrationStore extends StoreTransactions {
           emit,
         );
         if (mode === "move" && changing) {
+          if (existing?.spaceId) this.expireUnavailablePickers(existing.spaceId, emit);
           if (input.boundaryRunId !== undefined)
             this.workerCapture.register(owner, false, undefined, input.boundaryRunId);
           for (const row of this.db
@@ -1200,9 +1224,13 @@ export class OrchestrationStore extends StoreTransactions {
         const removedAssignments = this.db
           .prepare(`
           DELETE FROM thread_assignment WHERE environment_id = ?
-            AND thread_id IN (SELECT value FROM json_each(?)) RETURNING thread_id
+            AND thread_id IN (SELECT value FROM json_each(?)) RETURNING thread_id, space_id
         `)
           .all(environmentId, threadList);
+        for (const spaceId of new Set(
+          [...members, ...removedAssignments].map((row) => row.space_id),
+        ))
+          if (spaceId) this.expireUnavailablePickers(spaceId as SpaceId, emit);
         if (removedAssignments.length) {
           emit({
             kind: "thread_assignments_deleted",

@@ -838,6 +838,14 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
       },
       (tag, payload) => {
         wsCalls.push({ tag, payload });
+        if (tag === WS_METHODS.gitRunStackedAction && payload.actionId === "cmd_rejected") {
+          return new RpcFailure({
+            _tag: "GitCommandError",
+            reason: "push_rejected_by_remote",
+            detail: "Rejected by https://user:private@example.test/team/repo",
+            command: "private command",
+          });
+        }
         if (tag === WS_METHODS.serverGetConfig) {
           return {
             ...(supportsLaunchSchema ? { echoWorkerReportV1: true } : {}),
@@ -1176,6 +1184,12 @@ describe("T3GatewayLive against real T3 Code HTTP endpoints", () => {
     expect(gitCalls).toHaveLength(2);
     expect(gitCalls[0]?.payload.cwd).toBe("/srv/worktrees/feat-wt");
     expect(gitCalls[1]?.payload.cwd).toBe("/srv/worktrees/feat-wt");
+    await expect(
+      gateway.executeEffect({ kind: "publish_branch", ...target, force: false }, "cmd_rejected"),
+    ).rejects.toMatchObject({
+      message:
+        "GitCommandError (push_rejected_by_remote): Rejected by [redacted]@example.test/team/repo",
+    });
 
     // 4. 0-run thread diff returns empty snapshot without calling getFullThreadDiff
     const zeroDiff = await gateway.readThreadDiff(workerEnvId, "thr_zero" as ThreadId);

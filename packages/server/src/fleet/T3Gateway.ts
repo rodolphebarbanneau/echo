@@ -15,6 +15,15 @@ import type {
 import * as Schema from "effect/Schema";
 import type { AssistanceBrowserStatus } from "../engine/assistanceDiagnostics.ts";
 
+/** Project fields returned by either the native service or the remote inventory. */
+export type CheckoutGuard = (project?: {
+  readonly workspaceRoot?: unknown;
+  readonly createdAt?: unknown;
+  readonly archivedAt?: unknown;
+  readonly deletedAt?: unknown;
+  readonly title?: unknown;
+}) => void;
+
 export interface NativeThreadIdentity {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -376,6 +385,8 @@ export interface T3Gateway {
     spaceId?: SpaceId | null,
     /** A human denial may proceed only under the same pause it was approved under. */
     denialPauseId?: string | null,
+    /** Recheck a verified launch after asynchronous provider and connection reads. */
+    ensureCheckout?: CheckoutGuard,
   ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
 
   readonly ensureMasterOrchestratorThread?: (input: {

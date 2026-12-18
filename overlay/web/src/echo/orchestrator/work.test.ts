@@ -3,17 +3,22 @@ import type {
   Action,
   EffectRecord,
   EnvironmentId,
+  FleetEnvironment,
   OrchestratorWork,
   RunId,
   SpaceId,
+  ThreadAssignment,
   ThreadId,
 } from "@echo/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import {
+  actionThreadCurrentInSpace,
+  actionThreadInSpace,
   activityEntries,
   captureNotice,
   itemAction,
   itemProgress,
+  reportHistoryAction,
   reportNotice,
   reportOutcome,
   reportProgress,
@@ -338,4 +343,213 @@ it("links each accepted or failed follow-up to the decision without exposing raw
   expect(timeline[0]).toMatchObject({ kind: "action", action });
   expect(JSON.stringify(timeline)).not.toContain("private!");
   expect(activityEntries(state, work, otherSpace).some((e) => e.kind === "action")).toBe(false);
+});
+
+it("links authorized cross-thread and Space-level blocking decisions and rechecks thread ownership on move (#66)", () => {
+  const decisionThread = { environmentId, threadId: "decision" as ThreadId };
+  const otherMachineThread = {
+    environmentId: otherMachine,
+    threadId: "remote-decision" as ThreadId,
+  };
+  const taskItem = {
+    kind: "task" as const,
+    id: "export",
+    text: "Prepare an export",
+    canStop: true,
+    disposition: {
+      kind: "blocked",
+      reason: "The export format is undecided.",
+      reference: "act_blocked",
+      at: completedAt,
+    },
+  };
+  const makeBlockedAction = (overrides: Partial<Action> = {}) =>
+    ({
+      id: "act_blocked",
+      ask: "Which export format should we use?",
+      spaceId,
+      environmentId,
+      threadId: decisionThread.threadId,
+      source: "orchestrator",
+      sourceRef: null,
+      dedupeKey: "fmt",
+      kind: "review",
+      status: "open",
+      options: [{ id: "csv", label: "CSV" }],
+      steps: [],
+      createdAt: startedAt,
+      ...overrides,
+    }) as Action;
+
+  const activeSpace = {
+    id: spaceId,
+    name: "Alpha",
+    color: "#3b82f6",
+    description: "",
+    pinned: false,
+    position: 0,
+    icon: null,
+    status: "active" as const,
+    orchestratorThreadId: null,
+    createdAt: startedAt,
+    updatedAt: startedAt,
+  };
+  const baseState = {
+    ...emptyEchoState(),
+    hydrated: true,
+    spaces: new Map([[spaceId, activeSpace]]),
+    threadAssignments: new Map<string, ThreadAssignment>([
+      [workerKey(ref), { ...ref, spaceId, revision: 1, source: "bind" }],
+      [workerKey(decisionThread), { ...decisionThread, spaceId, revision: 1, source: "bind" }],
+      [
+        workerKey(otherMachineThread),
+        { ...otherMachineThread, spaceId, revision: 1, source: "bind" },
+      ],
+    ]),
+  };
+  const ownedResult = { ...result, assignmentRevision: 1 };
+
+  // Open and snoozed cross-thread decisions in the same Space are visible.
+  for (const status of ["open", "snoozed"] as const) {
+    const cross = makeBlockedAction({ status });
+    const crossState = { ...baseState, actions: new Map([[cross.id, cross]]) };
+    expect(itemAction(crossState, ownedResult, taskItem, spaceId)).toBe(cross);
+    expect(reportHistoryAction(crossState, ownedResult, cross.id)).toBe(cross);
+    expect(itemProgress(taskItem, cross)).toBe(status === "open" ? "Waiting on you" : "Snoozed");
+
+    // Cross-machine thread in the same Space is also visible.
+    const remote = makeBlockedAction({ ...otherMachineThread, status });
+    const remoteState = { ...baseState, actions: new Map([[remote.id, remote]]) };
+    expect(itemAction(remoteState, ownedResult, taskItem, spaceId)).toBe(remote);
+
+    // Space-level decision (no thread) is visible even with canStop=false (stop permissions stay separate).
+    const spaceLevel = makeBlockedAction({ environmentId: null, threadId: null, status });
+    const spaceState = { ...baseState, actions: new Map([[spaceLevel.id, spaceLevel]]) };
+    expect(itemAction(spaceState, ownedResult, { ...taskItem, canStop: false }, spaceId)).toBe(
+      spaceLevel,
+    );
+  }
+
+  // Moving ONLY the decision thread to another Space hides the link immediately.
+  const cross = makeBlockedAction();
+  const movedDecisionState = {
+    ...baseState,
+    actions: new Map([[cross.id, cross]]),
+    threadAssignments: new Map<string, ThreadAssignment>([
+      ...baseState.threadAssignments,
+      [
+        workerKey(decisionThread),
+        { ...decisionThread, spaceId: otherSpace, revision: 2, source: "move" },
+      ],
+    ]),
+  };
+  expect(itemAction(movedDecisionState, ownedResult, taskItem, spaceId)).toBeNull();
+  expect(reportHistoryAction(movedDecisionState, ownedResult, cross.id)).toBeNull();
+  expect(itemProgress(taskItem, null)).toBe("Blocked");
+
+  // Unassigned decision thread, expired, archived Space, cross-Space scope, and removed machine stay hidden.
+  const unassignedDecision = {
+    ...baseState,
+    actions: new Map([[cross.id, cross]]),
+    threadAssignments: new Map([
+      [workerKey(ref), { ...ref, spaceId, revision: 1, source: "bind" as const }],
+    ]),
+  };
+  expect(itemAction(unassignedDecision, ownedResult, taskItem, spaceId)).toBeNull();
+
+  const expired = makeBlockedAction({ status: "expired" });
+  expect(
+    itemAction({ ...baseState, actions: new Map([[expired.id, expired]]) }, ownedResult, taskItem),
+  ).toBeNull();
+
+  const archivedSpaceState = {
+    ...baseState,
+    actions: new Map([[cross.id, cross]]),
+    spaces: new Map([[spaceId, { ...activeSpace, status: "archived" as const }]]),
+  };
+  expect(itemAction(archivedSpaceState, ownedResult, taskItem, spaceId)).toBeNull();
+
+  expect(
+    itemAction(
+      { ...baseState, actions: new Map([[cross.id, cross]]) },
+      ownedResult,
+      taskItem,
+      otherSpace,
+    ),
+  ).toBeNull();
+
+  const removedEnvState = {
+    ...baseState,
+    actions: new Map([[cross.id, cross]]),
+    environments: new Map<EnvironmentId, FleetEnvironment>([
+      [
+        environmentId,
+        {
+          environmentId,
+          name: "Removed",
+          role: "worker",
+          endpointUrl: "http://127.0.0.1:3773",
+          sessionSecretRef: "sec_removed",
+          status: "removed",
+          scopes: [],
+          t3Version: null,
+          capabilities: [],
+          versionWarning: null,
+          lastSeenAt: null,
+        },
+      ],
+    ]),
+  };
+  expect(itemAction(removedEnvState, ownedResult, taskItem, spaceId)).toBeNull();
+  expect(reportHistoryAction(removedEnvState, ownedResult, cross.id)).toBeNull();
+  expect(
+    reportHistoryAction(
+      { ...baseState, actions: new Map([[expired.id, expired]]) },
+      ownedResult,
+      expired.id,
+    ),
+  ).toBeNull();
+
+  // Moving the decision thread away and back (predating move revision) keeps links hidden,
+  // including for same-thread links and actions without createdRevision.
+  const preMoveCross = makeBlockedAction({ createdRevision: 2 });
+  const moveBackCrossState = {
+    ...baseState,
+    actions: new Map([[preMoveCross.id, preMoveCross]]),
+    threadAssignments: new Map<string, ThreadAssignment>([
+      ...baseState.threadAssignments,
+      [workerKey(decisionThread), { ...decisionThread, spaceId, revision: 5, source: "move" }],
+    ]),
+  };
+  expect(actionThreadCurrentInSpace(moveBackCrossState, spaceId, preMoveCross)).toBe(false);
+  expect(actionThreadInSpace(moveBackCrossState, ownedResult, preMoveCross)).toBe(false);
+  expect(itemAction(moveBackCrossState, ownedResult, taskItem, spaceId)).toBeNull();
+  expect(reportHistoryAction(moveBackCrossState, ownedResult, preMoveCross.id)).toBeNull();
+  // Missing createdRevision also fails closed when owner.source === "move".
+  expect(actionThreadCurrentInSpace(moveBackCrossState, spaceId, makeBlockedAction())).toBe(false);
+
+  // Same-thread pre-move action must NOT bypass move revision check even when report is post-move.
+  const sameThreadPreMove = makeBlockedAction({ threadId, createdRevision: 2 });
+  const postMoveReport = { ...result, assignmentRevision: 5 };
+  const moveBackSameState = {
+    ...baseState,
+    actions: new Map([[sameThreadPreMove.id, sameThreadPreMove]]),
+    threadAssignments: new Map<string, ThreadAssignment>([
+      [workerKey(ref), { ...ref, spaceId, revision: 5, source: "move" }],
+    ]),
+  };
+  expect(actionThreadInSpace(moveBackSameState, postMoveReport, sameThreadPreMove)).toBe(false);
+  expect(itemAction(moveBackSameState, postMoveReport, taskItem, spaceId)).toBeNull();
+
+  // A new action created AFTER the move-back (createdRevision >= owner.revision) IS visible.
+  const postMoveCross = makeBlockedAction({ createdRevision: 5 });
+  expect(actionThreadCurrentInSpace(moveBackCrossState, spaceId, postMoveCross)).toBe(true);
+  expect(
+    itemAction(
+      { ...moveBackCrossState, actions: new Map([[postMoveCross.id, postMoveCross]]) },
+      ownedResult,
+      taskItem,
+      spaceId,
+    ),
+  ).toBe(postMoveCross);
 });

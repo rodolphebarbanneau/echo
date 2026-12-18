@@ -1,16 +1,18 @@
 // oxlint-disable effecttsgo/global-timers -- Background proof checks use a cancellable interval tied to verifier lifetime.
 import { nowIso } from "../time.ts";
-import type {
-  CommandVerificationResult,
-  EnvironmentId,
-  GoalCheck,
-  GoalCheckId,
-  ThreadId,
-  VerifierConfig,
+import {
+  verifierReadyCopy,
+  type CommandVerificationResult,
+  type EnvironmentId,
+  type GoalCheck,
+  type GoalCheckId,
+  type ThreadId,
+  type VerifierConfig,
 } from "@echo/contracts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
+import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
 import { type OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
 export interface VerificationResult {
@@ -379,6 +381,17 @@ export class CheckVerifier {
           ...run,
         });
         if (!check.met && goal) {
+          const locale = resolveServerActionLocale(this.store, {
+            spaceId: goal.spaceId,
+            primaryTexts: [check.text, check.expectedProof],
+            secondaryTexts: [goal.title],
+          });
+          const copy = verifierReadyCopy(
+            check.text,
+            check.verifierKind,
+            evaluation.proofText,
+            locale,
+          );
           this.store.actions.upsertAction("system:check_verifier", {
             spaceId: goal.spaceId,
             checkId: check.id,
@@ -390,12 +403,9 @@ export class CheckVerifier {
             dedupeKey: `verifier_ready:${check.id}`,
             kind: "input",
             rank: 25,
-            ask: `Check looks satisfied. Mark "${check.text}" as met?`,
-            summary: `Deterministic verifier (${check.verifierKind}) passed: ${evaluation.proofText}`,
-            options: [
-              { id: "mark_met", label: "Mark as met", recommended: true },
-              { id: "keep_open", label: "Keep open for now" },
-            ],
+            ask: copy.ask,
+            summary: copy.summary,
+            options: copy.options,
             steps: [],
             recommendation: {
               optionId: "mark_met",
@@ -405,7 +415,7 @@ export class CheckVerifier {
               {
                 kind: "note",
                 tone: "info",
-                title: `Verifier (${check.verifierKind})`,
+                title: copy.evidenceTitle,
                 body: evaluation.proofText,
                 provenance: { source: "t3_ci", readAt: now },
               },

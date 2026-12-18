@@ -92,6 +92,27 @@ function makeAction(id: string, overrides: Partial<Action> = {}): Action {
   };
 }
 
+it("requires a listed choice on an operation approval, even with an attached note", () => {
+  const approval = makeAction("operation", {
+    dedupeKey: "effect:space:hash",
+    effect: {
+      kind: "launch_thread",
+      purpose: "work",
+      environmentId: "local" as EnvironmentId,
+      projectId: "app" as ProjectId,
+      prompt: "Build the app",
+    },
+    options: [
+      { id: "approve", label: "Approve" },
+      { id: "dismiss", label: "Not now" },
+    ],
+  });
+  expect(acceptsActionReply(approval, { note: "Yes" })).toBe(false);
+  expect(acceptsActionReply(approval, { optionId: "approve" })).toBe(true);
+  expect(acceptsActionReply(approval, { optionId: "dismiss", note: "Wait" })).toBe(true);
+  expect(acceptsActionReply({ ...approval, options: [] }, { optionId: "approve" })).toBe(false);
+});
+
 describe("supervised browser handoff", () => {
   const spaceId = "test" as SpaceId;
   const environmentId = "local" as EnvironmentId;
@@ -393,6 +414,76 @@ describe("human decisions on worker reports", () => {
 });
 
 describe("ActionView.logic", () => {
+  it("uses only authorized, engine-owned destinations for worker launch problems", () => {
+    const all = { settings: true, projects: true, machines: true };
+    for (const [sourceRef, expected] of [
+      ["no_member", "space-projects"],
+      ["not_member", "space-projects"],
+      ["repository", "space-projects"],
+      ["unverified", "space-projects"],
+      ["offline", "connections"],
+      ["access", "connections"],
+      ["source_control", "connections"],
+      ["limit", "space-budgets"],
+      ["remote_rights", null],
+    ] as const) {
+      const notice = makeAction(sourceRef, {
+        source: "engine",
+        sourceRef,
+        kind: "failed",
+        spaceId: "team" as SpaceId,
+        dedupeKey: `launch-guide:team:${sourceRef}:operation`,
+        options: [{ id: "dismiss", label: "Close without retrying" }],
+      });
+      expect(actionSettingsLink(notice, all)?.hash ?? null).toBe(expected);
+      expect(actionSettingsLink(notice)).toBeNull();
+      for (const [grant, destination] of [
+        ["projects", "space-projects"],
+        ["machines", "connections"],
+        ["settings", "space-budgets"],
+      ] as const) {
+        const only = { settings: false, projects: false, machines: false, [grant]: true };
+        expect(actionSettingsLink(notice, only)?.hash ?? null).toBe(
+          expected === destination ? expected : null,
+        );
+        expect(actionSettingsLink(notice, { ...all, [grant]: false })?.hash ?? null).toBe(
+          expected === destination ? null : expected,
+        );
+      }
+      expect(actionSettingsLink({ ...notice, source: "orchestrator" }, all)).toBeNull();
+      expect(actionSettingsLink({ ...notice, spaceId: "elsewhere" as SpaceId }, all)).toBeNull();
+      expect(acceptsActionReply(notice, { optionId: "approve" })).toBe(false);
+      expect(acceptsActionReply(notice, { optionId: "dismiss" })).toBe(true);
+    }
+  });
+
+  it("keeps checkout choices explicit, non-executable and one-time", () => {
+    const picker = makeAction("request", {
+      source: "engine",
+      kind: "input",
+      spaceId: "team" as SpaceId,
+      sourceRef: "operation",
+      dedupeKey: "launch-picker:operation",
+      options: [
+        { id: "opaque", label: "Project", hint: "github.com/test/repo · /two" },
+        { id: "cancel", label: "Cancel" },
+      ],
+    });
+    expect(actionDecision(picker)).toBe("project");
+    expect(
+      formatActionResolution({ ...picker, status: "resolved", resolution: { optionId: "opaque" } })
+        .headline,
+    ).toBe("Project · github.com/test/repo · /two");
+    expect(canAskAboutAction(picker)).toBe(false);
+    expect(keyboardDefault(picker)).toBeNull();
+    expect(acceptsActionReply(picker, { note: "Choose the first" })).toBe(false);
+    expect(acceptsActionReply(picker, { optionId: "opaque" })).toBe(true);
+    expect(optionOnHold(picker, picker.options[0]!, "paused")).toBe(true);
+    expect(optionOnHold(picker, picker.options[1]!, "paused")).toBe(false);
+    expect(canReopenAction({ ...picker, status: "resolved" })).toBe(false);
+    expect(canReopenAction({ ...picker, status: "dismissed" })).toBe(false);
+  });
+
   it("links engine notices to the right settings without trusting thread text", () => {
     const sourceRef = "budget_daily:root:2026-01-01";
     expect(actionSettingsLink(makeAction("root", { source: "engine", sourceRef }))?.hash).toBe(
@@ -413,6 +504,14 @@ describe("ActionView.logic", () => {
     expect(actionSettingsLink({ ...space, sourceRef: "worker-model" })?.hash).toBe(
       "space-worker-model",
     );
+    for (const sourceRef of ["budget_daily:team:2026-01-01", "review-model", "worker-model"]) {
+      expect(
+        actionSettingsLink(
+          { ...space, sourceRef },
+          { settings: false, projects: true, machines: true },
+        ),
+      ).toBeNull();
+    }
   });
 
   it("keeps the original question alongside each saved response in grouped worker history", () => {
@@ -831,6 +930,7 @@ describe("ActionView.logic", () => {
       true,
     );
     expect(canBeginAction({ ...pending, summary: "Changed context" }, pending, false)).toBe(false);
+    expect(canBeginAction({ ...pending, reviewRevision: 1 }, pending, false)).toBe(false);
     expect(
       canBeginAction({ ...pending, options: [{ id: "other", label: "Changed" }] }, pending, false),
     ).toBe(false);

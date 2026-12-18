@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { AuthOrchestrationReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { ECHO_RPC_METHODS, reportDecisionContext } from "@echo/contracts";
 import type { ActionId, EnvironmentId, ThreadId } from "@echo/contracts";
 import { createMcpHarness } from "./mcp.fixture.ts";
 
@@ -21,6 +23,116 @@ const changed = {
 };
 
 describe("echo_update_action", () => {
+  it("keeps duplicate creates from overwriting edits and protects snoozed choices with the same IDs", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "Guide", color: "#fff" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const request = {
+      kind: "review",
+      ask: "Review two entries?",
+      summary: "Two draft entries await the editor.",
+      options: changed.options,
+      dedupeKey: "entries",
+    };
+    const create = (details: Record<string, unknown>) =>
+      engine.mcpServer.callTool(binding, "echo_create_action", details);
+    const { actionId } = (await create(request)) as { actionId: ActionId };
+    await expect(create(request)).resolves.toMatchObject({ actionId });
+    await expect(create({ ...request, ask: "Review four entries?" })).rejects.toThrow(
+      /echo_update_action/,
+    );
+    const original = engine.store.actions.getAction(actionId)!;
+    engine.store.actions.updateAction("test", { ...original, status: "snoozed" });
+    const update = (expectedReviewRevision: number) =>
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId,
+        summary: "Two draft entries need sign-off before the guide ships.",
+        expectedReviewRevision,
+      });
+    await expect(update(0)).resolves.toMatchObject({ actionId, reviewRevision: 1 });
+    await expect(update(0)).rejects.toThrow(/review changed/i);
+    expect(engine.store.actions.getAction(actionId)).toMatchObject({
+      status: "snoozed",
+      ask: request.ask,
+      reviewRevision: 1,
+    });
+    const user = {
+      sessionId: "test",
+      subject: "user",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    };
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.actionsAskFirst, {
+        actionId,
+        question: "Which entries?",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        resolution: { optionId: "pause" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("revises an open review in place and requires the new scope on submission", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "Guide", color: "#fff" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const { actionId } = (await engine.mcpServer.callTool(binding, "echo_create_action", {
+      kind: "review",
+      ask: "Review two entries?",
+      summary: "Two pending entries are ready for a final check.",
+      options: changed.options,
+      evidenceRefs: [{ kind: "note", tone: "info", title: "Log", body: "Both scans passed." }],
+    })) as { actionId: ActionId };
+    const original = engine.store.actions.getAction(actionId)!;
+    const edit = (fields: Record<string, unknown>) =>
+      engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ...fields });
+    await expect(edit({ ask: "  " })).rejects.toThrow(/ask/);
+    await expect(edit({ ask: original.summary })).rejects.toThrow(/summary/i);
+    await expect(edit({ ask: changed.options[0]!.hint })).rejects.toThrow(/hint/i);
+    const ask = "Review four entries?";
+    const summary = "Two more entries arrived before the final check.";
+    await edit({ ask, summary });
+    const current = engine.store.actions.getAction(actionId)!;
+    expect(current).toMatchObject({
+      ask,
+      summary,
+      reviewRevision: 1,
+      evidence: original.evidence,
+      createdAt: original.createdAt,
+      dedupeKey: original.dedupeKey,
+    });
+    expect(engine.store.actions.listActions().filter((a) => a.id === actionId)).toEqual([current]);
+    await edit({ ask, summary });
+    expect(engine.store.actions.getAction(actionId)?.reviewRevision).toBe(1);
+    const resolve = (mutationId: string, fields: Record<string, unknown>) =>
+      engine.handleRpc(
+        {
+          sessionId: "test",
+          subject: "user",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        },
+        ECHO_RPC_METHODS.actionsResolve,
+        { mutationId, actionId, resolution: { optionId: "pause" }, ...fields },
+      );
+    await expect(
+      resolve("old", { expectedDecision: reportDecisionContext(original) }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(resolve("stale", {})).rejects.toMatchObject({ code: "conflict" });
+    await edit({ summary: "Four entries are ready after a final source check." });
+    await expect(resolve("previous", { expectedReviewRevision: 1 })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect(engine.store.actions.getAction(actionId)?.status).toBe("open");
+    await resolve("current", { expectedReviewRevision: 2 });
+    expect(engine.store.actions.getAction(actionId)?.status).toBe("resolved");
+    await expect(edit({ ask: "Review five entries?" })).rejects.toThrow(/resolved/);
+  });
+
   it("keeps engine-owned review, pause and retry controls fixed while accepting context", async () => {
     const { engine } = createMcpHarness();
     await engine.start();
@@ -83,6 +195,10 @@ describe("echo_update_action", () => {
       summary: "Original context explaining what is waiting.",
     })) as { actionId: ActionId };
     await engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ...changed });
+    expect(engine.store.actions.getAction(actionId)?.reviewRevision).toBe(1);
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ask: "New question?" }),
+    ).rejects.toThrow(/open Orchestrator review/);
     expect(engine.store.actions.getAction(actionId)).toMatchObject(changed);
   });
 

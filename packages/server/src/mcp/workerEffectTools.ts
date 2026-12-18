@@ -5,14 +5,17 @@ import {
   type McpEffectResult,
   type SpaceId,
   type EnvironmentId,
-  type GoalCheckId,
   type ProjectId,
   type ThreadId,
 } from "@echo/contracts";
-import { archiveWorkerTitle, shortWorkerName, workerActionTitles } from "../engine/actionTitles.ts";
-import { readWorkerOverride } from "../fleet/workerModel.ts";
+import { archiveWorkerTitle, workerActionTitles } from "../engine/actionTitles.ts";
+import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
+import type { EffectRequestResult } from "../engine/EffectExecutor.ts";
+import { redactCredentials } from "../redaction.ts";
+import { launchWorker } from "./launchProject.ts";
+import { machineProblem, targetGuidance } from "./launchTargets.ts";
+import { truncateChars } from "./mcpResponseBudget.ts";
 import {
-  assertCheckInSpace,
   assertMemberInSpace,
   assertThreadInSpace,
   requireSpaceScope,
@@ -40,24 +43,40 @@ function formatEffectResult(res: {
   };
 }
 
-export function createWorkerEffectTools({
-  store,
-  mirror,
-  executor,
-  ensureHelperProject,
-}: Pick<ToolServices, "store" | "mirror" | "executor" | "ensureHelperProject">) {
-  /** Grouping is presentation only. Derive a native group from an already-authorized
-   * worker, never accept a group ID as evidence of ownership or change the source. */
-  function groupForLaunch(spaceId: SpaceId, environmentId: EnvironmentId, threadId: ThreadId) {
-    const managed = store.getManagedThread(environmentId, threadId);
-    if (!managed?.managed || managed.spaceId !== spaceId) {
-      throw new Error("Choose a managed thread in this Space and environment to group with.");
-    }
-    const group = mirror?.getThreadShell(environmentId, threadId)?.group;
-    if (!group) throw new Error("The selected thread has no available native Thread group.");
-    return group;
+export function createWorkerEffectTools(services: ToolServices) {
+  const { store, mirror, executor } = services;
+  function writeResult(spaceId: SpaceId, result: EffectRequestResult): McpEffectResult {
+    const reason = truncateChars(redactCredentials(result.reason), 1000);
+    const receipt = { ...formatEffectResult(result), reason };
+    if (
+      result.outcome !== "refused" ||
+      result.action ||
+      store.getSpace(spaceId)?.status !== "active"
+    )
+      return receipt;
+    // Machine permissions can change while the gateway is checking the target.
+    // A generic failure (including a timeout or stale PR) says nothing about
+    // remote write access. Only attach guidance for a known blocker.
+    const problem =
+      result.failure === "limit"
+        ? "limit"
+        : (machineProblem(store, result.effect.payload.environmentId, true) ?? result.failure);
+    if (!problem) return receipt;
+    const guidance = targetGuidance(store, spaceId, problem, result.effect.id);
+    return {
+      ...guidance,
+      effectId: result.effect.id,
+      reason: reason + " " + guidance.reason,
+    };
   }
-
+  function checkWrite(
+    spaceId: SpaceId,
+    environmentId: EnvironmentId,
+    operationId: string | undefined,
+  ) {
+    const problem = machineProblem(store, environmentId, true);
+    return problem && operationId ? targetGuidance(store, spaceId, problem, operationId) : null;
+  }
   return {
     async echo_archive_thread({ binding, args, actor, operationId, activeWake }) {
       const scopeId = requireSpaceScope(binding);
@@ -77,6 +96,7 @@ export function createWorkerEffectTools({
       ) {
         throw new Error("Wait for a completed worker with no pending work before archiving.");
       }
+      const locale = resolveServerActionLocale(store, { spaceId: scopeId });
       return formatEffectResult(
         await executor.proposeAutomatedEffect({
           operationId,
@@ -89,99 +109,16 @@ export function createWorkerEffectTools({
             threadId,
             expectedLatestRunId: shell.latestRunId,
           },
-          askTitle: archiveWorkerTitle(workerThreadTitle(shell.title, threadId)),
+          askTitle: archiveWorkerTitle(workerThreadTitle(shell.title, threadId), locale),
           summary:
-            "Move this completed worker to Settled in T3. The conversation remains available. Native settlement may cancel queued automatic runs.",
+            locale === "fr"
+              ? "Déplacer ce worker terminé vers Settled dans T3. La conversation restera accessible. T3 peut annuler les exécutions automatiques en attente."
+              : "Move this completed worker to Settled in T3. The conversation remains available. Native settlement may cancel queued automatic runs.",
         }),
       );
     },
 
-    async echo_launch_thread({ binding, args, actor, operationId, activeWake }) {
-      const scopeId = requireSpaceScope(binding);
-      const prompt = requireNonEmptyString(args, "prompt");
-      const purpose = requireEnum(args, "purpose", ["work", "review", "helper"] as const);
-      if (args.projectId !== undefined && args.environmentId !== undefined)
-        assertMemberInSpace(
-          store,
-          scopeId,
-          requireNonEmptyString(args, "environmentId") as EnvironmentId,
-          requireNonEmptyString(args, "projectId") as ProjectId,
-        );
-      const members = store.listSpaceProjects(scopeId).map((m) => m.project);
-      const isolated =
-        purpose === "helper" &&
-        !members.length &&
-        args.environmentId === undefined &&
-        args.projectId === undefined;
-      const machines = store.getPolicy(scopeId)?.machines ?? [];
-      const rank = (id: EnvironmentId) => {
-        const index = machines.indexOf(id);
-        return index === -1 ? machines.length : index;
-      };
-      const choices = members
-        .filter(
-          (m) =>
-            (args.projectId === undefined || m.projectId === args.projectId) &&
-            (args.environmentId === undefined
-              ? store.fleet.getEnvironment(m.environmentId)?.status === "connected"
-              : m.environmentId === args.environmentId),
-        )
-        .sort(
-          (a, b) =>
-            rank(a.environmentId) - rank(b.environmentId) ||
-            a.environmentId.localeCompare(b.environmentId),
-        );
-      if (!isolated && !args.projectId && new Set(choices.map((m) => m.projectId)).size > 1)
-        throw new Error("Choose a member projectId for this launch.");
-      const target = isolated ? await ensureHelperProject?.(scopeId) : choices[0];
-      if (!target)
-        throw new Error(
-          "Choose an available Project that is a member of this Space or use an isolated helper in an empty Space.",
-        );
-      const { environmentId, projectId } = target;
-      if (!isolated) assertMemberInSpace(store, scopeId, environmentId, projectId);
-      const group =
-        args.groupWithThreadId === undefined
-          ? null
-          : groupForLaunch(
-              scopeId,
-              environmentId,
-              requireNonEmptyString(args, "groupWithThreadId") as ThreadId,
-            );
-      if (args.checkId !== undefined) {
-        assertCheckInSpace(store, scopeId, requireNonEmptyString(args, "checkId") as GoalCheckId);
-      }
-      const override = readWorkerOverride(args.provider, args.model);
-      const policy = store.getPolicy(scopeId);
-      const title = workerThreadTitle(typeof args.title === "string" ? args.title : null, null);
-      const res = await executor.proposeAutomatedEffect({
-        operationId,
-        actor,
-        spaceId: scopeId,
-        wakeId: activeWake?.id ?? null,
-        payload: {
-          kind: "launch_thread",
-          environmentId,
-          projectId,
-          prompt,
-          ...(override ? { provider: override.instanceId, model: override.model } : {}),
-          ...(group ? { group } : {}),
-          ...(title ? { title } : {}),
-          purpose,
-          ...(args.checkId ? { checkId: args.checkId as GoalCheckId } : {}),
-          ...(isolated
-            ? { runtimeMode: "approval-required" as const }
-            : policy
-              ? { runtimeMode: policy.threadRuntimeMode }
-              : {}),
-          ...(typeof args.baseBranch === "string" ? { baseBranch: args.baseBranch } : {}),
-          ...(typeof args.useWorktree === "boolean" ? { useWorktree: args.useWorktree } : {}),
-        },
-        askTitle: title ? `Start “${shortWorkerName(title)}”?` : "Start a new worker?",
-        summary: prompt.slice(0, 300),
-      });
-      return formatEffectResult(res);
-    },
+    echo_launch_thread: (call) => launchWorker(services, call),
 
     async echo_send_message({ binding, args, actor, operationId, activeWake }) {
       const scopeId = requireSpaceScope(binding);
@@ -190,6 +127,11 @@ export function createWorkerEffectTools({
       const message = requireNonEmptyString(args, "message");
       assertThreadInSpace(store, scopeId, environmentId, threadId);
       const shell = mirror?.getThreadShell(environmentId, threadId);
+      const locale = resolveServerActionLocale(store, {
+        spaceId: scopeId,
+        primaryTexts: [message],
+        preferLiveConversation: true,
+      });
       const res = await executor.proposeAutomatedEffect({
         operationId,
         actor,
@@ -201,7 +143,7 @@ export function createWorkerEffectTools({
           threadId,
           message,
         },
-        ...workerActionTitles("send_message", workerThreadTitle(shell?.title, threadId)),
+        ...workerActionTitles("send_message", workerThreadTitle(shell?.title, threadId), locale),
         summary: message.slice(0, 300),
       });
       return formatEffectResult(res);
@@ -267,6 +209,8 @@ export function createWorkerEffectTools({
       }
       assertMemberInSpace(store, scopeId, environmentId, projectId);
       assertThreadInSpace(store, scopeId, environmentId, threadId);
+      const guidance = checkWrite(scopeId, environmentId, operationId);
+      if (guidance) return guidance;
       const res = await executor.proposeAutomatedEffect({
         operationId,
         actor,
@@ -283,7 +227,7 @@ export function createWorkerEffectTools({
         askTitle: `Push branch "${branch}"${args.force ? " (force)" : ""}?`,
         summary: `Publish branch ${branch} on project ${projectId}.`,
       });
-      return formatEffectResult(res);
+      return writeResult(scopeId, res);
     },
 
     async echo_open_pr({ binding, args, actor, operationId, activeWake }) {
@@ -297,6 +241,8 @@ export function createWorkerEffectTools({
       const body = requireString(args, "body");
       assertMemberInSpace(store, scopeId, environmentId, projectId);
       assertThreadInSpace(store, scopeId, environmentId, threadId);
+      const guidance = checkWrite(scopeId, environmentId, operationId);
+      if (guidance) return guidance;
       const res = await executor.proposeAutomatedEffect({
         operationId,
         actor,
@@ -316,7 +262,7 @@ export function createWorkerEffectTools({
         askTitle: `Open pull request "${title}"?`,
         summary: `Open PR from ${branch} into ${baseBranch}.`,
       });
-      return formatEffectResult(res);
+      return writeResult(scopeId, res);
     },
 
     async echo_merge_pr({ binding, args, actor, operationId, activeWake }) {
@@ -335,6 +281,8 @@ export function createWorkerEffectTools({
       if (threadId !== undefined) {
         assertThreadInSpace(store, scopeId, environmentId, threadId);
       }
+      const guidance = checkWrite(scopeId, environmentId, operationId);
+      if (guidance) return guidance;
       const res = await executor.proposeAutomatedEffect({
         operationId,
         actor,
@@ -354,7 +302,7 @@ export function createWorkerEffectTools({
         handledTitle: `Merged PR #${pullRequestNumber} into ${targetBranch}`,
         summary: `Merge PR #${pullRequestNumber} (head ${expectedHeadSha.slice(0, 7)}) into ${targetBranch}.`,
       });
-      return formatEffectResult(res);
+      return writeResult(scopeId, res);
     },
   } satisfies Partial<ToolHandlers>;
 }

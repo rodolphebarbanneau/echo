@@ -10,6 +10,7 @@ import {
   type OrchestratorWork,
   type ScopedThreadRef,
   type SpaceId,
+  type ThreadAssignment,
   type WorkerResult,
 } from "@echo/contracts";
 
@@ -34,7 +35,8 @@ export interface WorkerRow {
 type WorkState = Pick<
   EchoClientState,
   "actions" | "goals" | "checks" | "links" | "recentActivity" | "threadAssignments" | "effects"
->;
+> &
+  Partial<Pick<EchoClientState, "spaces" | "environments" | "hydrated">>;
 type Item = WorkerResult["items"][number];
 
 export function currentOwner(state: WorkState, row: Worker | WorkerResult) {
@@ -125,38 +127,128 @@ export function reportProgress(result: WorkerResult) {
   return result.handledAt ? "Review recorded" : "Awaiting review";
 }
 
-export function itemAction(state: WorkState, report: WorkerResult, item: Item) {
+export function actionPredatesThreadMove(
+  action: Pick<Action, "createdRevision">,
+  owner: Pick<ThreadAssignment, "source" | "revision">,
+): boolean {
+  return (
+    owner.source === "move" &&
+    (action.createdRevision === undefined || action.createdRevision < owner.revision)
+  );
+}
+
+export function actionThreadCurrentInSpace(
+  state: Pick<EchoClientState, "threadAssignments"> &
+    Partial<Pick<EchoClientState, "environments">>,
+  spaceId: SpaceId,
+  action: Pick<Action, "environmentId" | "threadId" | "createdRevision">,
+): boolean {
+  if (action.environmentId && state.environments?.get(action.environmentId)?.status === "removed")
+    return false;
+  if (!action.threadId) return true;
+  if (!action.environmentId) return false;
+  const owner = state.threadAssignments.get(
+    workerKey({ environmentId: action.environmentId, threadId: action.threadId }),
+  );
+  return owner?.spaceId === spaceId && !actionPredatesThreadMove(action, owner);
+}
+
+export function actionThreadInSpace(
+  state: Pick<EchoClientState, "threadAssignments"> &
+    Partial<Pick<EchoClientState, "environments">>,
+  report: Pick<WorkerResult, "spaceId" | "environmentId" | "threadId">,
+  action: Pick<Action, "environmentId" | "threadId" | "createdRevision">,
+) {
+  return actionThreadCurrentInSpace(state, report.spaceId, action);
+}
+
+export function itemAction(
+  state: WorkState,
+  report: WorkerResult,
+  item: Item,
+  scopeSpaceId?: SpaceId | null,
+) {
   const ref = item.disposition?.reference;
   if (
     !ref ||
+    (scopeSpaceId && report.spaceId !== scopeSpaceId) ||
     !currentOwner(state, report) ||
     !["action", "blocked"].includes(item.disposition?.kind ?? "")
   )
     return null;
+  const space = state.spaces?.get(report.spaceId);
+  if (space ? space.status !== "active" : state.hydrated === true) return null;
   const action = state.actions.get(ref as ActionId);
   if (
     !action ||
     action.spaceId !== report.spaceId ||
     action.status === "expired" ||
+    (action.environmentId && state.environments?.get(action.environmentId)?.status === "removed")
+  )
+    return null;
+  // The coordinator may link work to a Space-level decision or another thread
+  // currently assigned to the same Space. Visibility never grants stop rights.
+  if (item.disposition?.kind === "blocked") {
+    if (
+      actionThreadInSpace(state, report, action) &&
+      !action.dedupeKey?.startsWith("worker-recovery:") &&
+      (action.status === "open" ||
+        action.status === "snoozed" ||
+        (item.canStop && isReportDecision(action)))
+    )
+      return action;
+    return null;
+  }
+  if (
     (action.environmentId && action.environmentId !== report.environmentId) ||
     (action.threadId && action.threadId !== report.threadId)
   )
     return null;
-  // The coordinator may link work to a Space-level approval that has no
-  // worker thread. Its visibility does not grant permission to stop the item.
-  if (
-    item.disposition?.kind === "blocked" &&
-    (action.status === "open" ||
-      action.status === "snoozed" ||
-      (item.canStop && isReportDecision(action)))
-  )
-    return action;
+  if (action.environmentId && action.threadId) {
+    const owner = state.threadAssignments.get(
+      workerKey({ environmentId: action.environmentId, threadId: action.threadId }),
+    );
+    if (owner && (owner.spaceId !== report.spaceId || actionPredatesThreadMove(action, owner)))
+      return null;
+  }
   if (
     action.sourceRef === report.id ||
     (action.environmentId === report.environmentId && action.threadId === report.threadId)
   )
     return action;
   return null;
+}
+
+export function reportHistoryAction(state: WorkState, report: WorkerResult, id: ActionId) {
+  const action = state.actions.get(id);
+  if (
+    !action ||
+    action.status === "expired" ||
+    action.spaceId !== report.spaceId ||
+    state.spaces?.get(report.spaceId)?.status !== "active" ||
+    !currentOwner(state, report) ||
+    !actionThreadInSpace(state, report, action) ||
+    (action.environmentId && state.environments?.get(action.environmentId)?.status === "removed")
+  )
+    return null;
+  return action;
+}
+
+/** Review navigation only. An operation is never an item's answer or proof. */
+export function extractionOperationAction(state: WorkState, report: WorkerResult, item: Item) {
+  const ref = item.extractionReview?.operationActionId;
+  const action = ref && state.actions.get(ref);
+  if (
+    !action ||
+    !currentOwner(state, report) ||
+    state.spaces?.get(report.spaceId)?.status !== "active" ||
+    action.spaceId !== report.spaceId ||
+    (action.status !== "open" && action.status !== "snoozed") ||
+    (action.environmentId && state.environments?.get(action.environmentId)?.status === "removed") ||
+    !actionThreadInSpace(state, report, action)
+  )
+    return null;
+  return action;
 }
 
 export function itemProgress(item: Item, action: Action | null) {
@@ -193,6 +285,8 @@ export function itemProgress(item: Item, action: Action | null) {
       return "Assigned to worker";
     case "deferred":
       return "Deferred";
+    case "extraction_error":
+      return "Dismissed as extraction error";
     case "stopped":
       return "Stopped";
     case "handled":

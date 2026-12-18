@@ -1,5 +1,13 @@
-import type { Action, ActionId, ActionKind, EffectPayload, IsoDateTime } from "@echo/contracts";
+import type {
+  Action,
+  ActionId,
+  ActionKind,
+  ActionLocale,
+  EffectPayload,
+  IsoDateTime,
+} from "@echo/contracts";
 import {
+  DEFAULT_ACTION_LOCALE,
   actionSummaryContext,
   acceptsRecoveryChoice,
   isRecoveryChoice,
@@ -7,11 +15,24 @@ import {
   assistanceExpiresAt,
   deriveProviderInputAsk,
   formatPublicResolvedStepAnswers,
+  formatStepAnswerValueForLocale,
   isManualSetupAction,
+  isProjectPicker,
+  isOperationApproval,
+  isTargetGuidance,
   isTerminalRecovery,
+  localizeSystemOptionLabel,
+  pinnedResolutionLocale,
   publicActionResolution,
   scopedThreadIdentityKey,
 } from "@echo/contracts";
+import {
+  actionEffectCopy,
+  actionHistoryLabels,
+  actionQuestionsCopy,
+  actionToastCopy,
+  missingContextCopy,
+} from "./actionLocale";
 
 /** Use the live subject for provider requests, falling back to the saved
  * identity when a worker has been archived or disconnected. */
@@ -55,8 +76,29 @@ export function canSnoozeAction(action: Action | null): boolean {
 
 /** Only Echo can attach a settings destination. Neither thread text nor
  * provider-supplied labels can select a route or change the active scope. */
-export function actionSettingsLink(action: Action) {
+export function actionSettingsLink(
+  action: Action,
+  grants?: { settings: boolean; projects: boolean; machines: boolean },
+) {
   if (action.source !== "engine") return null;
+  if (isTargetGuidance(action)) {
+    switch (action.sourceRef) {
+      case "no_member":
+      case "not_member":
+      case "repository":
+      case "unverified":
+        return grants?.projects ? { hash: "space-projects", label: "Open Space Projects" } : null;
+      case "access":
+      case "source_control":
+      case "offline":
+        return grants?.machines ? { hash: "connections", label: "Open Environments" } : null;
+      case "limit":
+        return grants?.settings ? { hash: "space-budgets", label: "Open automation limits" } : null;
+      default:
+        return null;
+    }
+  }
+  if (grants && !grants.settings) return null;
   if (action.sourceRef?.startsWith(`budget_daily:${action.spaceId ?? "root"}:`)) {
     return {
       hash: action.spaceId ? "space-budgets" : "root-budgets",
@@ -272,33 +314,11 @@ export function formatSnoozedUntilLabel(
 /** These decisions always require a deliberate choice. A T3-only step is never answered by Echo. */
 /** Derive consent copy from the typed operation. Never expose a prompt,
  * request body, provider answer, or message as part of this summary. */
-export function describeActionEffect(effect: EffectPayload): string {
-  switch (effect.kind) {
-    case "launch_thread":
-      return (
-        [
-          effect.supervisedAssistance ? "Start a supervised worker" : "Start a worker",
-          effect.useWorktree ? "in a new worktree" : "",
-          effect.baseBranch ? "from " + effect.baseBranch : "",
-        ]
-          .filter(Boolean)
-          .join(" ") + "."
-      );
-    case "send_message":
-      return "Send a message to the worker.";
-    case "settle_thread":
-      return "Move the worker thread to Settled.";
-    case "answer_request":
-      if (effect.decision === "approve") return "Approve the worker request.";
-      if (effect.decision === "reject") return "Reject the worker request.";
-      return "Send the response to the worker.";
-    case "publish_branch":
-      return (effect.force ? "Force-push " : "Publish ") + effect.branch + ".";
-    case "open_pr":
-      return `Open a ${effect.draft ? "draft " : ""}pull request from ${effect.branch} into ${effect.baseBranch}.`;
-    case "merge_pr":
-      return `Merge #${effect.pullRequestNumber} into ${effect.targetBranch} using ${effect.method} at ${effect.expectedHeadSha.slice(0, 12)}.`;
-  }
+export function describeActionEffect(
+  effect: EffectPayload,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): string {
+  return actionEffectCopy(effect, locale);
 }
 
 function isPermissionOption(id: string | undefined) {
@@ -313,6 +333,8 @@ function isPermissionOption(id: string | undefined) {
 
 export function actionDecision(action: Action | null) {
   if (!action) return null;
+  if (isProjectPicker(action)) return "project";
+  if (isTargetGuidance(action)) return "guidance";
   if (isRecoveryChoice(action)) return "recovery";
   if (isManualSetupAction(action)) return "manual";
   if (
@@ -343,7 +365,13 @@ export function isThreadDecision(decision: ReturnType<typeof actionDecision>) {
 }
 
 export function canAskAboutDecision(decision: ReturnType<typeof actionDecision>) {
-  return decision !== "manual" && decision !== "delivery" && !isThreadDecision(decision);
+  return (
+    decision !== "manual" &&
+    decision !== "delivery" &&
+    decision !== "project" &&
+    decision !== "guidance" &&
+    !isThreadDecision(decision)
+  );
 }
 
 export function canAskAboutAction(action: Action | null): boolean {
@@ -376,27 +404,29 @@ export function canSaveActionRule(action: Action): boolean {
   );
 }
 
-export function actionQuestions(action: Action | null): string[] {
+export function actionQuestions(
+  action: Action | null,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): string[] {
   if (!action || !canAskAboutAction(action)) return [];
-  if (isRecoveryChoice(action))
-    return ["What still needs review?", "What happens if I close this request?"];
+  const copy = actionQuestionsCopy(locale);
+  if (isRecoveryChoice(action)) return [copy.recoveryRemaining, copy.recoveryClose];
   const questions = [];
   if (action.recommendation || action.options.some((option) => option.recommended))
-    questions.push("Why do you recommend this?");
-  if (action.kind === "approval" || action.kind === "review")
-    questions.push("What happens if I decline?");
+    questions.push(copy.whyRecommended);
+  if (action.kind === "approval" || action.kind === "review") questions.push(copy.whatIfDecline);
   if (
     action.kind === "approval" &&
     (action.effect || action.options.some((option) => option.effect))
   )
-    questions.push("What would change if I approve?");
-  if (questions.length === 0 && action.kind === "input")
-    questions.push("What information do you need from me, and why?");
+    questions.push(copy.whatIfApprove);
+  if (questions.length === 0 && action.kind === "input") questions.push(copy.whatNeeded);
   return questions;
 }
 
 export function canReopenAction(action: Action): boolean {
   if (action.status !== "resolved" && action.status !== "dismissed") return false;
+  if (isOperationApproval(action)) return false;
   if (action.deliveryId || action.resolution?.stopItems?.length || isTerminalRecovery(action))
     return false;
   if (
@@ -455,6 +485,7 @@ export function canBeginAction(
     current?.id === scheduled.id &&
     current.status === scheduled.status &&
     current.payloadDigest === scheduled.payloadDigest &&
+    current.reviewRevision === scheduled.reviewRevision &&
     current.spaceId === scheduled.spaceId &&
     current.ask === scheduled.ask &&
     current.summary === scheduled.summary &&
@@ -477,12 +508,21 @@ export function acceptsActionReply(
   },
 ): boolean {
   const decision = actionDecision(action);
-  if (!decision) return true;
+  if (!decision) {
+    if (!isOperationApproval(action)) return true;
+    return (
+      (reply.optionId === "approve" || reply.optionId === "dismiss") &&
+      action.options.some((option) => option.id === reply.optionId) &&
+      reply.answers === undefined
+    );
+  }
   if (decision === "recovery") return acceptsRecoveryChoice(action, reply);
   if (isThreadDecision(decision) || reply.note !== undefined || reply.answers !== undefined)
     return false;
   const id = reply.optionId;
   if (!action.options.some((option) => option.id === id)) return false;
+  if (decision === "project") return true;
+  if (decision === "guidance") return id === "dismiss";
   if (decision === "delivery") return id === "inspect_delivery" || id === "dismiss";
   if (decision === "manual")
     return (
@@ -548,6 +588,7 @@ export function optionDescription(action: Action, option: Action["options"][numb
 export function missingActionContextNote(
   action: Action | null,
   context: { readonly canOpenThread: boolean; readonly canAsk: boolean },
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ): string | null {
   if (!action) return null;
   if (
@@ -563,21 +604,14 @@ export function missingActionContextNote(
   ) {
     return null;
   }
+  const copy = missingContextCopy(locale);
   if (action.status === "open" || action.status === "snoozed") {
-    if (context.canOpenThread && context.canAsk) {
-      return "No extra context was included with this question. Open the linked thread or use Ask first before answering.";
-    }
-    if (context.canOpenThread) {
-      return "No extra context was included with this question. Open the linked thread before answering.";
-    }
-    if (context.canAsk) {
-      return "No extra context was included with this question. Use Ask first to clarify what changed and what each answer affects.";
-    }
-    return "No extra context was included with this question.";
+    if (context.canOpenThread && context.canAsk) return copy.openBoth;
+    if (context.canOpenThread) return copy.openThread;
+    if (context.canAsk) return copy.openAsk;
+    return copy.openNone;
   }
-  return context.canOpenThread
-    ? "No extra context was recorded with this decision. Open the linked thread for details."
-    : "No extra context was recorded with this decision.";
+  return context.canOpenThread ? copy.closedThread : copy.closedNone;
 }
 
 /** Report only what is confirmed after saving: never imply delivery or publication before confirmed. */
@@ -589,15 +623,21 @@ export function actionSavedToast(
     readonly description?: string;
     readonly type: "success";
   } | null,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ) {
   if (reportNotice) return reportNotice;
+  const copy = actionToastCopy(pinnedResolutionLocale(saved) ?? locale);
+  if (isProjectPicker(saved))
+    return saved.resolution?.optionId === "cancel"
+      ? { title: copy.launchCancelledTitle, description: copy.launchCancelledDescription }
+      : { title: copy.projectSelectedTitle, description: copy.projectSelectedDescription };
   if (saved.deliveryId) {
-    return { title: "Answer saved", description: "Echo is tracking delivery to the worker." };
+    return { title: copy.answerSavedTitle, description: copy.trackingDeliveryDescription };
   }
   if (saved.kind === "input" || saved.kind === "review") {
-    return { title: "Answer saved", description: ask, type: "success" as const };
+    return { title: copy.answerSavedTitle, description: ask, type: "success" as const };
   }
-  return { title: "Decision recorded", description: ask, type: "success" as const };
+  return { title: copy.decisionRecordedTitle, description: ask, type: "success" as const };
 }
 
 /** Never turn a bare Enter into approval or an arbitrary first answer. */
@@ -622,6 +662,7 @@ export function optionOnHold(
   option: Action["options"][number],
   automation: ActionAutomation,
 ): boolean {
+  if (isProjectPicker(action)) return automation !== "running" && option.id !== "cancel";
   if (automation === "running" || !option.effect) return false;
   return !(
     automation === "paused" &&
@@ -688,10 +729,25 @@ export function resolveAttachedExchangeId(
 
 /**
  * Formats multi-step `resolution.answers` in step order using each step's heading
- * and friendly confirm labels ("Confirmed" / "Declined").
+ * and friendly confirm labels ("Confirmed" / "Declined", or localized equivalent).
  */
-export function formatResolvedAnswers(action: Action): ReadonlyArray<FormattedResolvedAnswer> {
-  return isManualSetupAction(action) ? [] : formatPublicResolvedStepAnswers(action);
+export function formatResolvedAnswers(
+  action: Action,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): ReadonlyArray<FormattedResolvedAnswer> {
+  if (isManualSetupAction(action)) return [];
+  const effectiveLocale = pinnedResolutionLocale(action) ?? locale;
+  const formatted = formatPublicResolvedStepAnswers(action);
+  if (effectiveLocale === "en") return formatted;
+  const rawAnswers = publicActionResolution(action)?.answers;
+  if (!rawAnswers) return formatted;
+  const stepsById = new Map(action.steps.map((step) => [step.id, step]));
+  return formatted.map((entry) => {
+    const step = stepsById.get(entry.id);
+    const raw = rawAnswers[entry.id];
+    if (!step || typeof raw !== "string") return entry;
+    return { ...entry, answer: formatStepAnswerValueForLocale(step, raw, effectiveLocale) };
+  });
 }
 
 /** Follow-up summaries can be shortened for the queue. Show the complete
@@ -730,9 +786,20 @@ export function deliverySource(
     : null;
 }
 
-export function resolvedOptionLabel(action: Action): string | undefined {
+export function resolvedOptionLabel(action: Action, locale?: ActionLocale): string | undefined {
   const optionId = action.resolution?.optionId;
-  return optionId ? action.options.find((option) => option.id === optionId)?.label : undefined;
+  if (!optionId) return undefined;
+  const option = action.options.find((item) => item.id === optionId);
+  if (!option) return undefined;
+  const effectiveLocale = pinnedResolutionLocale(action) ?? locale;
+  const label = effectiveLocale
+    ? localizeSystemOptionLabel(action, option, effectiveLocale)
+    : option.label;
+  if (isProjectPicker(action) && option.hint) return label + " · " + option.hint;
+  const launch = action.effect;
+  if (launch?.kind === "launch_thread" && launch.checkoutDigest && launch.checkoutLabel)
+    return label + " · " + launch.checkoutLabel;
+  return label;
 }
 
 export function decisionHistoryLabel(action: Action): string {
@@ -743,38 +810,48 @@ export function decisionHistoryLabel(action: Action): string {
   return "Resolved";
 }
 
-function automaticOutcome(action: Action): string {
+function automaticOutcome(action: Action, locale: ActionLocale): string {
+  const labels = actionHistoryLabels(locale);
   switch (action.effect?.kind) {
     case "send_message":
-      return "Follow-up sent";
+      return labels.followUpSent;
     case "answer_request":
-      return "Reply sent";
+      return labels.replySent;
     case "merge_pr":
-      return "Pull request merged";
+      return labels.prMerged;
     default:
-      return "Handled for you";
+      return labels.handledForYou;
   }
 }
 
 /** Details already display the summary above the decision. Some automatic
  * decisions also store that text as the note for use in history lists. */
-export function formatActionResolution(action: Action | null) {
+export function formatActionResolution(
+  action: Action | null,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+) {
   if (action?.status !== "resolved") return { headline: null, rationale: null, answers: [] };
+  const effectiveLocale = pinnedResolutionLocale(action) ?? locale;
+  const labels = actionHistoryLabels(effectiveLocale);
   if (isManualSetupAction(action))
-    return { headline: resolvedOptionLabel(action) ?? "Resolved", rationale: null, answers: [] };
-  const answers = formatResolvedAnswers(action);
+    return {
+      headline: resolvedOptionLabel(action, effectiveLocale) ?? labels.resolvedFallback,
+      rationale: null,
+      answers: [],
+    };
+  const answers = formatResolvedAnswers(action, effectiveLocale);
   const automatic = action.resolvedBy === "echo";
   const summary = action.summary.trim();
   const resolution = publicActionResolution(action);
   const note = resolution?.note?.trim();
   const headline =
-    resolvedOptionLabel(action) ||
+    resolvedOptionLabel(action, effectiveLocale) ||
     (note && (!automatic || note !== summary) ? note : null) ||
     (answers.length > 0
-      ? `Answered ${answers.length} ${answers.length === 1 ? "step" : "steps"}`
+      ? labels.answeredSteps(answers.length)
       : automatic
-        ? automaticOutcome(action)
-        : "Answered");
+        ? automaticOutcome(action, effectiveLocale)
+        : labels.answeredFallback);
   const rationale = resolution?.rationale?.trim();
   return {
     headline,

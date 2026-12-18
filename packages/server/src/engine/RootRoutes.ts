@@ -1,6 +1,7 @@
 import {
   EchoRpcError,
   isRouteRecovery,
+  routeRecoveryCopy,
   type Action,
   type ActionId,
   type SpaceId,
@@ -12,6 +13,7 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { epochMillis, isoAt, nowIso } from "../time.ts";
 import { redactCredentials } from "../redaction.ts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 import { decisionState } from "./WorkerDependencies.ts";
 
@@ -490,6 +492,13 @@ export class RootRoutes {
         this.acknowledge(action, "User dismissed the request for further coordination.");
       return;
     }
+    const spaceName = this.store.getSpace(route.space_id)?.name ?? null;
+    const locale = resolveServerActionLocale(this.store, {
+      spaceId: null,
+      primaryTexts: [route.message, route.outcome],
+      secondaryTexts: [spaceName],
+    });
+    const copy = routeRecoveryCopy(spaceName, route.outcome ?? "", locale);
     this.store.actions.upsertAction("system:worker_report", {
       spaceId: null,
       checkId: null,
@@ -500,14 +509,9 @@ export class RootRoutes {
       dedupeKey: key,
       kind: "failed",
       rank: 14,
-      ask: "Review the response from " + (this.store.getSpace(route.space_id)?.name ?? "a Space"),
-      summary:
-        "The Root Orchestrator has not acknowledged this response. Retrying only asks it to review the saved response.\n\n" +
-        route.outcome,
-      options: [
-        { id: "retry", label: "Request a review" },
-        { id: "dismiss", label: "Leave it here" },
-      ],
+      ask: copy.ask,
+      summary: copy.summary,
+      options: copy.options,
       steps: [],
       recommendation: null,
       evidence: [],

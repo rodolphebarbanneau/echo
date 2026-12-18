@@ -1,5 +1,12 @@
-import { acceptsStepAnswer, type ActionId, type ActionStep, type SpaceId } from "@echo/contracts";
+import {
+  acceptsStepAnswer,
+  isOperationApproval,
+  type ActionId,
+  type ActionStep,
+  type SpaceId,
+} from "@echo/contracts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { isActionThreadCurrentInSpace } from "./ReportDecision.ts";
 import { itemKey } from "./WorkerReport.ts";
 
 // Prose omits choice labels, which are part of the structured step ID. The
@@ -20,9 +27,7 @@ export function decisionState(
   if (
     !action ||
     action.spaceId !== spaceId ||
-    (action.threadId &&
-      (!action.environmentId ||
-        store.resolveThreadSpace(action.environmentId, action.threadId) !== spaceId))
+    !isActionThreadCurrentInSpace(store, action, spaceId)
   )
     return "review";
   if (action.status === "open" || action.status === "snoozed") return "waiting";
@@ -33,6 +38,10 @@ export function decisionState(
   if (action.status === "dismissed") return coordinatorQuestion ? "review" : "stopped";
   if (action.status !== "resolved") return "review";
   const option = action.resolution?.optionId;
+  // Only the explicit choice authorizes an operation. Older written-only
+  // responses cannot release work, and notes cannot veto an approved command.
+  const operation = isOperationApproval(action);
+  if (operation && option !== "approve") return "stopped";
   const label = action.options.find((item) => item.id === option)?.label;
   const answers = action.resolution?.answers;
   const answerId =
@@ -67,6 +76,7 @@ export function decisionState(
   // explicit item selection can stop a task linked to one of these reviews.
   if (
     !coordinatorQuestion &&
+    !operation &&
     [
       option,
       label,
@@ -84,6 +94,7 @@ export function decisionState(
   const delivery = store.database.db
     .prepare("SELECT id,state FROM action_delivery WHERE action_id=? ORDER BY rowid DESC LIMIT 1")
     .get(action.id);
+  if (operation && !delivery) return "review";
   if (delivery?.state === "stopped") return "stopped";
   if (delivery?.state === "retired") return "review";
   if (delivery?.state === "needs_attention") {

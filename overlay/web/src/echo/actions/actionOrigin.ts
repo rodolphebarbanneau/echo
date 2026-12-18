@@ -2,6 +2,7 @@ import { selectOpenActions } from "@echo/client/state/actions";
 import type { EchoClientState } from "@echo/client/sync";
 import type { Action, ActionId, GoalId, SpaceId } from "@echo/contracts";
 import { resolveEchoRouteTarget } from "../routes/echoRoutes";
+import { actionThreadCurrentInSpace } from "../orchestrator/work";
 import { extractThreadRouteRef } from "../sidebar/scope";
 import type { ActionsSurfaceFilter } from "../stores/orchestratorPanelStore";
 
@@ -17,6 +18,8 @@ interface ReturnEntry {
   readonly href: string;
   readonly key: string;
   readonly index: number;
+  /** The conversation scope can differ from the decision's owning Space. */
+  readonly conversationSpaceId?: SpaceId | null;
   readonly panel?: {
     readonly actionId: ActionId;
     readonly filter: ActionsSurfaceFilter;
@@ -81,6 +84,7 @@ export function validActionOrigin(origin: ActionOrigin | undefined): origin is A
   )
     return false;
   const entry = origin.returnTo;
+  if (entry?.conversationSpaceId != null && !id(entry.conversationSpaceId)) return false;
   if (
     entry?.panel !== undefined &&
     (!id(entry.panel?.actionId) ||
@@ -114,6 +118,33 @@ export function actionOriginForLink(
     spaceId: owner && state.spaces.get(owner)?.status === "active" ? owner : null,
     collection: { kind: action?.status === "open" ? "workspace" : "history" },
   };
+}
+
+type ConversationLinkState = Pick<EchoClientState, "actions" | "spaces" | "threadAssignments"> &
+  Partial<Pick<EchoClientState, "environments">>;
+
+/** Resolve a canonical Action link within the current conversation scope.
+ * Root may open an accessible decision in its active owning Space; Space
+ * conversations stay strictly scoped to their own active Space. */
+export function resolveConversationActionTarget(
+  state: ConversationLinkState,
+  spaceId: SpaceId | null,
+  actionId: ActionId,
+): { readonly action: Action; readonly spaceId: SpaceId | null } | null {
+  const action = state.actions.get(actionId);
+  if (!action || action.status === "expired") return null;
+  if (action.threadId && !action.environmentId) return null;
+  if (action.environmentId && state.environments?.get(action.environmentId)?.status === "removed") {
+    return null;
+  }
+  const owner = action.spaceId;
+  if (owner !== null && !actionThreadCurrentInSpace(state, owner, action)) return null;
+  if (spaceId === null) {
+    if (owner !== null && state.spaces.get(owner)?.status !== "active") return null;
+    return { action, spaceId: owner };
+  }
+  if (owner !== spaceId || state.spaces.get(spaceId)?.status !== "active") return null;
+  return { action, spaceId };
 }
 
 export function selectActionQueue(
@@ -278,6 +309,18 @@ export function sourceEntry(location: Entry): ReturnEntry | null {
   return key && isActionReturnTarget(location.href)
     ? { href: location.href, index: location.state.__TSR_index, key }
     : null;
+}
+
+export function conversationReturn(origin: ActionOrigin, unavailable: boolean) {
+  const entry = origin.returnTo;
+  if (!entry || !unavailable) return entry;
+  const path = entry.href.split(/[?#]/, 1)[0]!;
+  if (
+    entry.conversationSpaceId == null &&
+    (path === "/echo/orchestrator" || path === "/echo/orbit")
+  )
+    return entry;
+  return entry.conversationSpaceId === null && extractThreadRouteRef(path) ? entry : null;
 }
 
 export function stepsToOrigin(location: Entry, entry: ReturnEntry): number {

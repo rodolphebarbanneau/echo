@@ -6,6 +6,9 @@ import {
   actionSummaryContext,
   isRepeatedDecisionText,
   isReportDecision,
+  isProjectPicker,
+  isTargetGuidance,
+  isManualSetupAction,
   VerifierConfig,
   type Action,
   type ActionId,
@@ -32,6 +35,7 @@ import {
   isSupervisedAssistanceThread,
 } from "../engine/assistanceDiagnostics.ts";
 import { enforceEvidenceByteCap } from "../evidence/EvidenceResolver.ts";
+import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
 import { newId, canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import {
   assertCheckInSpace,
@@ -301,6 +305,16 @@ export function createProposalTools({
     }
     if (
       action.proposal ||
+      isProjectPicker(action) ||
+      isTargetGuidance(action) ||
+      isManualSetupAction(action) ||
+      (action.source === "orchestrator" &&
+        (action.kind === "approval" ||
+          action.effect ||
+          action.deliveryId ||
+          action.options.some((option) => option.effect) ||
+          action.sourceRef?.startsWith("goal_proposal:") ||
+          action.sourceRef?.startsWith("verifier:"))) ||
       action.effect?.kind === "launch_thread" ||
       action.effect?.kind === "settle_thread" ||
       ((action.source === "t3_request" || action.source === "t3_workflow") &&
@@ -478,31 +492,54 @@ export function createProposalTools({
           : "");
       const dedupeKey = origin ? `${scopeId}:${origin}` : `orch:${scopeId}:${newId("key")}`;
       return commit(() => {
-        const action = store.actions.upsertAction(actor, {
-          spaceId: scopeId,
-          ...target,
-          source: "orchestrator",
-          sourceRef: activeWake?.id ?? null,
-          dedupeKey,
-          kind,
-          rank: actionFactory.computeRank({
+        // Retrying creation cannot change what an existing decision covers.
+        // An intentional change must use the validated update path.
+        const existing = origin && store.actions.findActionByDedupeKey(dedupeKey);
+        if (
+          existing &&
+          (existing.spaceId !== scopeId ||
+            existing.source !== "orchestrator" ||
+            existing.kind !== kind ||
+            existing.ask !== ask ||
+            existing.summary !== summary ||
+            canonicalJson(existing.options) !== canonicalJson(options) ||
+            canonicalJson(existing.steps) !== canonicalJson(steps) ||
+            canonicalJson(existing.recommendation) !== canonicalJson(recommendation) ||
+            existing.checkId !== target.checkId ||
+            existing.environmentId !== target.environmentId ||
+            existing.threadId !== target.threadId)
+        ) {
+          throw new Error(
+            "This key already identifies another request. Read the original Action and use echo_update_action to edit it.",
+          );
+        }
+        const action =
+          existing ||
+          store.actions.upsertAction(actor, {
+            spaceId: scopeId,
+            ...target,
+            source: "orchestrator",
+            sourceRef: activeWake?.id ?? null,
+            dedupeKey,
             kind,
-            blocked: kind === "approval" || kind === "failed",
-          }),
-          ask,
-          summary,
-          options,
-          steps,
-          recommendation,
-          evidence: [...evidenceBlocks],
-          effect: null,
-          status: "open",
-          snoozedUntil: null,
-          resolvedBy: null,
-          resolution: null,
-          undo: null,
-          resolvedAt: null,
-        });
+            rank: actionFactory.computeRank({
+              kind,
+              blocked: kind === "approval" || kind === "failed",
+            }),
+            ask,
+            summary,
+            options,
+            steps,
+            recommendation,
+            evidence: [...evidenceBlocks],
+            effect: null,
+            status: "open",
+            snoozedUntil: null,
+            resolvedBy: null,
+            resolution: null,
+            undo: null,
+            resolvedAt: null,
+          });
         // Publish the review and the proposed dependencies together, so the
         // user can inspect the complete selection before answering.
         const blocked = args.blockedItems;
@@ -569,14 +606,29 @@ export function createProposalTools({
           !existing.options.some((option) => option.effect !== undefined) &&
           !existing.sourceRef?.startsWith("goal_proposal:") &&
           !existing.sourceRef?.startsWith("verifier:");
+        const review =
+          editableOptions &&
+          existing.kind === "review" &&
+          existing.status === "open" &&
+          !existing.deliveryId &&
+          !existing.dedupeKey.startsWith("goal_proposal:");
+        if (args.ask !== undefined && !review) {
+          throw new Error(
+            "Only an open Orchestrator review without an operation can change its question.",
+          );
+        }
+        const ask = args.ask === undefined ? existing.ask : requireNonEmptyString(args, "ask");
+        if (ask !== existing.ask && args.options === undefined) {
+          readOrchestratorOptions(existing.options, ask);
+        }
         const options =
           editableOptions && args.options !== undefined
-            ? readOrchestratorOptions(args.options, existing.ask)
+            ? readOrchestratorOptions(args.options, ask)
             : existing.options;
         const steps = authored
           ? readActionSteps(
               args.steps === undefined ? existing.steps : args.steps,
-              existing.ask,
+              ask,
               rawSummary ?? existing.summary,
             )
           : existing.steps;
@@ -588,7 +640,7 @@ export function createProposalTools({
         const summary =
           authored || rawSummary !== undefined
             ? validateActionSummary(rawSummary ?? existing.summary, {
-                ask: existing.ask,
+                ask,
                 options,
                 steps,
                 evidence: mergedEvidence,
@@ -599,11 +651,12 @@ export function createProposalTools({
             ? readActionRecommendation(
                 args.recommendation === undefined ? existing.recommendation : args.recommendation,
                 options,
-                existing.ask,
+                ask,
               )
             : existing.recommendation;
         const updated = {
           ...existing,
+          ask,
           summary,
           options,
           steps,
@@ -611,22 +664,54 @@ export function createProposalTools({
           evidence: mergedEvidence,
         };
         if (authored) assertNoViewerDiagnostics(scopeId, updated, { actionId: existing.id });
+        if (
+          isReportDecision(existing) &&
+          !isReportDecision(updated) &&
+          store.database.db
+            .prepare(`SELECT 1 FROM worker_result r, json_each(r.items_json) item
+            WHERE r.space_id=? AND json_extract(item.value,'$.disposition.kind')='blocked'
+              AND json_extract(item.value,'$.disposition.reference')=? LIMIT 1`)
+            .get(scopeId, existing.id)
+        ) {
+          throw new Error("Keep the choices on a review that is blocking worker tasks.");
+        }
+        if (editableOptions && canonicalJson(updated) !== canonicalJson(existing)) {
+          return { ...updated, reviewRevision: (existing.reviewRevision ?? 0) + 1 };
+        }
         return updated;
       };
 
       let extraEvidence: ReadonlyArray<EvidenceBlock> | undefined;
+      const original = requireEditableAction(scopeId, actionId);
+      if (
+        args.expectedReviewRevision !== undefined &&
+        args.expectedReviewRevision !== (original.reviewRevision ?? 0)
+      ) {
+        throw new Error("The review changed. Read the latest Action before editing.");
+      }
       if (args.evidenceRefs !== undefined) {
         // Reject malformed edits before requesting remote evidence. Nothing
         // read here can authorize a write after an asynchronous boundary.
-        mergeUpdate(requireEditableAction(scopeId, actionId));
+        mergeUpdate(original);
         const { refs, assertCurrent } = readEvidenceRefs(scopeId, args.evidenceRefs, binding.token);
         extraEvidence = await boundedWorkerRead(evidence.resolve(refs, assertCurrent));
         assertCurrent();
       }
       return commit(() => {
-        const merged = mergeUpdate(requireEditableAction(scopeId, actionId), extraEvidence);
+        const current = requireEditableAction(scopeId, actionId);
+        const merged = mergeUpdate(current, extraEvidence);
+        // Native and legacy decisions may change without a review revision.
+        if (canonicalJson(current) !== canonicalJson(original)) {
+          throw new Error(
+            "The review changed while loading evidence. Read it again before editing.",
+          );
+        }
         const updated = store.actions.updateAction(actor, merged);
-        return { actionId: updated.id, status: updated.status };
+        return {
+          actionId: updated.id,
+          status: updated.status,
+          ...(updated.reviewRevision && { reviewRevision: updated.reviewRevision }),
+        };
       });
     },
 
@@ -757,6 +842,19 @@ export function createProposalTools({
             goal.id,
             JSON.stringify(createdChecks.map((c) => [c.id, sha256Hex(canonicalJson(c))])),
           );
+        const french =
+          resolveServerActionLocale(store, {
+            spaceId: scopeId,
+            primaryTexts: [title, ...createdChecks.map((c) => c.text)],
+            preferLiveConversation: true,
+          }) === "fr";
+        const activation = french
+          ? "Active l’objectif et les vérifications proposées."
+          : "Activates the goal and its proposed checks.";
+        const count = createdChecks.length;
+        const checksDescription = french
+          ? `${count} vérification${count > 1 ? "s" : ""} proposée${count > 1 ? "s" : ""}`
+          : `Proposed goal with ${count} check${count === 1 ? "" : "s"}`;
         const proposalAction = store.actions.upsertAction(actor, {
           spaceId: scopeId,
           checkId: createdChecks[0]?.id ?? null,
@@ -767,28 +865,32 @@ export function createProposalTools({
           dedupeKey: `goal_proposal:${goal.id}`,
           kind: "input",
           rank: actionFactory.computeRank({ kind: "input", blocked: false }),
-          ask: `Accept proposed goal "${title}"?`,
+          ask: french ? `Accepter l’objectif « ${title} » ?` : `Accept proposed goal "${title}"?`,
           summary:
             createdChecks.length > 0
-              ? `Proposed goal with ${createdChecks.length} check(s):\n${createdChecks.map((c) => `- ${c.text}`).join("\n")}`
-              : `Proposed goal "${title}" awaits your approval before becoming active.`,
+              ? `${checksDescription}\n${createdChecks.map((c) => `- ${c.text}`).join("\n")}`
+              : french
+                ? `L’objectif « ${title} » sera activé si vous l’acceptez.`
+                : `Proposed goal "${title}" awaits your approval before becoming active.`,
           options: [
             {
               id: "accept_goal",
-              label: "Accept goal and checks",
-              hint: "Activates the goal and its proposed checks.",
+              label: french ? "Accepter l’objectif et les vérifications" : "Accept goal and checks",
+              hint: activation,
               recommended: true,
             },
             {
               id: "dismiss_goal",
-              label: "Dismiss proposal",
-              hint: "Deletes the paused goal proposal without activating its checks.",
+              label: french ? "Refuser la proposition" : "Dismiss proposal",
+              hint: french
+                ? "Supprime la proposition sans activer ses vérifications."
+                : "Deletes the paused goal proposal without activating its checks.",
             },
           ],
           steps: [],
           recommendation: {
             optionId: "accept_goal",
-            rationale: "Activates the goal and its proposed checks.",
+            rationale: activation,
           },
           evidence: [],
           effect: null,

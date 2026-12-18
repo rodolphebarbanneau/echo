@@ -104,9 +104,26 @@ function Drafts({ action, host = "one" }: { action: Action; host?: string }) {
       {!action.steps.length && (
         <input value={drafts.answer} onChange={(event) => drafts.setAnswer(event.target.value)} />
       )}
+      {drafts.previousAnswer && (
+        <button onClick={() => drafts.setAnswer(drafts.previousAnswer)}>
+          Restore earlier draft
+        </button>
+      )}
     </>
   );
 }
+
+it("keeps writing recoverable but never submits it automatically against a changed review", async () => {
+  const action = { ...request("review-change"), steps: [], ask: "Check two items?" };
+  await using screen = await render(<Drafts action={action} />);
+  await screen.getByRole("textbox").fill("Both are ready.");
+  await screen.rerender(
+    <Drafts action={{ ...action, ask: "Check four items?", reviewRevision: 1 }} />,
+  );
+  await expect.element(screen.getByRole("textbox")).toHaveValue("");
+  await screen.getByRole("button", { name: "Restore earlier draft" }).click();
+  await expect.element(screen.getByRole("textbox")).toHaveValue("Both are ready.");
+});
 
 it("keeps an unsent reply recoverable after an option is saved and clears it after sending it", async () => {
   const action = {

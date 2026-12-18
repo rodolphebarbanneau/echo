@@ -229,9 +229,17 @@ async function start(
     assert.equal(state.actions[0]?.status, "open");
     const records = receipts(engine.database.db, server.version);
     if (!previous) {
+      // Alpha 9 already recorded creation revisions, but its snapshot omitted them.
+      // Compare the upgraded projection with the original database values.
+      const creation = engine.database.db.prepare("SELECT created_revision FROM action WHERE id=?");
+      const actions = state.actions.map((action) => {
+        const createdRevision = creation.get(action.id)?.created_revision;
+        assert.ok(typeof createdRevision === "number" && createdRevision > 0);
+        return { ...action, createdRevision };
+      });
       const backup = engine.database.createBackup("upgrade");
       assert.ok(backup);
-      return { backup, saved, records, spaceId: space.id };
+      return { backup, saved: { ...saved, actions }, records, spaceId: space.id };
     }
     // Schema 21 inherits the existing choices until a role is pinned.
     assert.equal(state.rootModels?.actionModelSelection, null);
@@ -289,7 +297,7 @@ async function run({ checkout, home, previous }: Invocation) {
     assert.notEqual(digest, alpha9Writer, "The target still contains the Alpha 9 writer");
   }
   const server = await loadRelease(serverDir);
-  assert.equal(server.version, previous ? 22 : 17);
+  assert.equal(server.version, previous ? 23 : 17);
   if (!previous) return start(server, home);
   const { migrateSpaces } = await import("../../scripts/workspace/migrate-spaces.ts");
   const bytes = () =>

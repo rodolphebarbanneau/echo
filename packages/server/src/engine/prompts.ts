@@ -2,6 +2,8 @@ import {
   ROOT_ORCHESTRATOR_TITLE,
   assistanceExpiresAt,
   isManualSetupAction,
+  isProjectPicker,
+  isTargetGuidance,
   orchestratorTitle,
   type Action,
 } from "@echo/contracts";
@@ -11,6 +13,8 @@ import { SHARED_BROWSER_GUIDANCE } from "./assistanceThread.ts";
 export function clarificationContext(action: Action): string | null {
   if (
     isManualSetupAction(action) ||
+    isProjectPicker(action) ||
+    isTargetGuidance(action) ||
     action.steps.some((step) => step.kind === "secret") ||
     (action.status === "expired" && assistanceExpiresAt(action) !== null)
   )
@@ -22,6 +26,7 @@ export function clarificationContext(action: Action): string | null {
     action.recommendation?.rationale,
     ...action.steps.flatMap((step) => [
       step.question,
+      step.kind === "native" ? undefined : step.help,
       ...(step.choices ?? []).map((choice) =>
         [choice.label, choice.hint].filter(Boolean).join(" · "),
       ),

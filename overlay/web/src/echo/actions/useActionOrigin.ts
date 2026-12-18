@@ -13,7 +13,9 @@ import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
 import { canBeginAction, getNextActionAfterRemoval, type SnoozePreset } from "./ActionView.logic";
 import {
   actionOriginForLink,
+  conversationReturn,
   readActionEntry,
+  resolveConversationActionTarget,
   selectActionQueue,
   sourceEntry,
   stepsToOrigin,
@@ -21,6 +23,8 @@ import {
   type ActionEntry,
   type ActionOrigin,
 } from "./actionOrigin";
+
+export { resolveConversationActionTarget };
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -93,6 +97,7 @@ export function useOpenAction() {
       readonly spaceId: SpaceId | null;
       readonly collection?: ActionCollection;
       readonly fromPanel?: boolean;
+      readonly conversationSpaceId?: SpaceId | null;
       readonly presentation?: ActionOrigin["presentation"];
     },
   ) => {
@@ -119,7 +124,9 @@ export function useOpenAction() {
       returnTo:
         target && panel
           ? { ...target, panel: { actionId: id, filter: panel.actionsFilter } }
-          : target,
+          : target && options.conversationSpaceId !== undefined
+            ? { ...target, conversationSpaceId: options.conversationSpaceId }
+            : target,
     });
   };
 }
@@ -127,25 +134,38 @@ export function useOpenAction() {
 // ChatMarkdown treats a relative link as a new browser window. Resolve
 // canonical Action links inside Echo, including hash-based desktop routes.
 export function useConversationActionLink(spaceId: SpaceId | null) {
-  const { state } = useEcho();
+  const { state, getState } = useEcho();
+  const router = useRouter();
   const openAction = useOpenAction();
   return (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
     const link = event.target.closest("a[href]");
     if (!link || !event.currentTarget.contains(link)) return;
-    const match = /^\/echo\/(?:orbit\/)?actions\/([\w-]+)$/u.exec(link.getAttribute("href") ?? "");
+    const match = /^\/echo\/(?:orbit\/)?actions\/([^/?#]+)$/u.exec(link.getAttribute("href") ?? "");
     if (!match) return;
     event.preventDefault();
     event.stopPropagation();
-    const action = state.actions.get(match[1] as ActionId);
-    if (!action || action.spaceId !== spaceId) {
+    let actionId: ActionId | null = null;
+    try {
+      const decoded = decodeURIComponent(match[1]!);
+      if (decoded) actionId = decoded as ActionId;
+    } catch {
+      actionId = null;
+    }
+    const route = resolveEchoRouteTarget(router.state.location.pathname);
+    const routeSpaceId = route && "spaceId" in route ? (route.spaceId ?? null) : null;
+    const effectiveScope = spaceId ?? routeSpaceId;
+    const target = actionId
+      ? resolveConversationActionTarget(getState?.() ?? state, effectiveScope, actionId)
+      : null;
+    if (!target) {
       toastManager.add({
         type: "error",
         title: "This decision is unavailable in this conversation.",
       });
       return;
     }
-    openAction(action.id, { spaceId });
+    openAction(target.action.id, { spaceId: target.spaceId, conversationSpaceId: effectiveScope });
   };
 }
 
@@ -153,7 +173,7 @@ export function useLeaveAction() {
   const router = useRouter();
   const navigate = useNavigate();
   return (origin: ActionOrigin, unavailable = false) => {
-    const target = unavailable ? null : origin.returnTo;
+    const target = conversationReturn(origin, unavailable);
     if (target) {
       const path = target.href.split(/[?#]/, 1)[0]!;
       const route = resolveEchoRouteTarget(path);
@@ -171,9 +191,13 @@ export function useLeaveAction() {
       else if (extractThreadRouteRef(path)) {
         void navigate({
           href: target.href,
-          state: threadRouteState(origin.spaceId),
+          state: threadRouteState(
+            target.conversationSpaceId === undefined ? origin.spaceId : target.conversationSpaceId,
+          ),
           replace: true,
         });
+      } else if (route?.kind === "orbit" && target.conversationSpaceId !== undefined) {
+        void navigate({ href: target.href, state: { echoOrbitConversation: true }, replace: true });
       } else void navigate({ href: target.href, replace: true });
       return;
     }

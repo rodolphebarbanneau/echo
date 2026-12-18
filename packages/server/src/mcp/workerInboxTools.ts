@@ -1,4 +1,4 @@
-import { boundedWorkerRead } from "./WorkerOperations.ts";
+import { boundedWorkerRead, readWorkerOperation } from "./WorkerOperations.ts";
 import type { EnvironmentId, RunId, ThreadId } from "@echo/contracts";
 import {
   isAssistanceViewDiagnostic,
@@ -72,11 +72,11 @@ export function createWorkerInboxTools({
         const operations = new Map(
           store.database.db
             .prepare(
-              `SELECT item_id,id,state FROM worker_operation
+              `SELECT item_id,id FROM worker_operation
           WHERE result_id=? AND space_id=? AND item_id IS NOT NULL ORDER BY rowid`,
             )
             .all(id, scope)
-            .map((op) => [op.item_id, { operationId: op.id, state: op.state }]),
+            .map((op) => [op.item_id, readWorkerOperation(store, scope, String(op.id))?.summary]),
         );
         for (const item of items) {
           const section = {
@@ -246,14 +246,13 @@ export function createWorkerInboxTools({
     },
 
     echo_read_operation({ binding, args }) {
-      const row = store.database.db
-        .prepare("SELECT state,response_json FROM worker_operation WHERE id=? AND space_id=?")
-        .get(requireNonEmptyString(args, "operationId"), requireSpaceScope(binding));
+      const row = readWorkerOperation(
+        store,
+        requireSpaceScope(binding),
+        requireNonEmptyString(args, "operationId"),
+      );
       if (!row) throw new Error("Unknown worker operation.");
-      return {
-        state: row.state,
-        result: row.response_json ? JSON.parse(String(row.response_json)) : null,
-      };
+      return { state: row.state, result: row.result };
     },
 
     async echo_read_thread({ binding, args }) {

@@ -3,7 +3,6 @@ import {
   ECHO_RPC_METHODS,
   PENDING_REPORT_PAGE_SIZE,
   isReportDecision,
-  scopedThreadIdentityKey,
   type Action,
   type OrchestratorWork,
   type PendingReportCursor,
@@ -18,6 +17,7 @@ import { useEcho } from "../EchoProvider";
 import { useDecisionReports, type ReportClient } from "./useDecisionReports";
 import { useCanOperateAutomation } from "../orchestrator/AutomationControls";
 import { itemProgress } from "../orchestrator/work";
+import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import {
   Button,
   Checkbox,
@@ -36,10 +36,13 @@ import {
   buildPendingDecisionPreview,
   canRestartItem,
   canStopItem,
+  canLookupReportDecision,
   decisionReports,
   formatReportItemDecisionLabel,
   isOrdinaryReviewDecision,
+  itemPrerequisiteState,
   labelDecisionReports,
+  prerequisiteStatusLabel,
   reportItemKey,
   reportsForChoice,
   selectedItems,
@@ -119,20 +122,23 @@ export function useHostReportDecision(
   const pending = eligible?.status === "open" && canOperate ? eligible : null;
   const connected = client.status === "connected" && !!client.activeHostEnvironmentId;
   const access = useReportAccess(client.state, connected ? pending : null);
-  const key = JSON.stringify([
+  // Keep the readable history open across permission changes. The dialog owns
+  // the selection and remounts on a scope change to discard pending mutations.
+  const historyKey = JSON.stringify([
     client.activeHostEnvironmentId,
-    canOperate,
     eligible?.id,
     eligible?.spaceId,
     eligible?.createdAt,
     eligible?.status,
     eligible?.payloadDigest,
+    eligible?.reviewRevision,
     eligible?.resolution?.optionId,
     eligible?.ask,
     eligible?.summary,
     eligible?.recommendation?.suggestedRule,
     eligible?.options,
   ]);
+  const key = JSON.stringify([historyKey, canOperate]);
   const [choice, setChoice] = useState<OptionChoice>();
   if (choice && (choice.key !== key || (disabled && choice.phase === "checking"))) {
     setChoice(undefined);
@@ -254,7 +260,7 @@ export function useHostReportDecision(
   const history =
     eligible?.status === "resolved" ? (
       <ReportHistory
-        key={key}
+        key={historyKey}
         client={client}
         action={eligible}
         canOperate={canOperate}
@@ -348,26 +354,24 @@ export function ReportHistory({
   readonly canOperate: boolean;
   readonly onChanged?: () => void;
 }) {
-  const owner =
-    action.threadId && action.environmentId
-      ? client.state.threadAssignments.get(
-          scopedThreadIdentityKey(action.environmentId, action.threadId),
-        )
-      : undefined;
-  const moved = owner !== undefined && owner.spaceId !== action.spaceId;
+  const moved = !canLookupReportDecision(client.state, action);
   const [open, setOpen] = useState(false);
   // Null is linked history. For other work, keep only the boundaries, never
   // cached report content. Going back rechecks ownership and current revisions.
   const [pages, setPages] = useState<readonly PendingReportCursor[] | null>(null);
-  const other = pages !== null;
+  const other = canOperate && pages !== null;
   const [selectedPendingId, setSelectedPendingId] = useState<string>();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [submitted, setSubmitted] = useState(0);
+  if (!canOperate && pages !== null) {
+    setPages(null);
+    setSelectedPendingId(undefined);
+  }
   const reports = useDecisionReports(client, open && !moved ? action : null, {
     includePending: other,
-    pendingCursor: pages?.at(-1),
-    selectedPendingId,
+    pendingCursor: other ? pages.at(-1) : undefined,
+    selectedPendingId: other ? selectedPendingId : undefined,
   });
   const next = reports.next;
   const optionId = action.resolution?.optionId;
@@ -476,7 +480,7 @@ export function ReportHistory({
       </Button>
       {open && (
         <ReportItemsDialog
-          key={submitted}
+          key={JSON.stringify([submitted, canOperate])}
           action={action}
           optionLabel={option.label}
           reports={displaced ? [displaced, ...visible] : visible}
@@ -554,6 +558,7 @@ export function ReportItemsDialog({
   readonly onRestart?: (selection: readonly ReportItemSelection[]) => void;
 }) {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
+  const fr = useActionDecisionLocale(action).locale === "fr";
   const [operation, setOperation] = useState<"stop" | "restart">("stop");
   const selection = selectedItems(action, reports, checked, operation);
   const history = action.status === "resolved";
@@ -603,15 +608,25 @@ export function ReportItemsDialog({
         <DialogHeader>
           <DialogTitle>
             {other
-              ? "Other pending items in this Space"
+              ? fr
+                ? "Autres éléments en attente dans cet espace"
+                : "Other pending items in this Space"
               : history
-                ? "Linked report items"
-                : "Review linked work"}
+                ? fr
+                  ? "Éléments liés à la décision"
+                  : "Linked report items"
+                : fr
+                  ? "Examiner les tâches liées"
+                  : "Review linked work"}
           </DialogTitle>
           <DialogDescription>
-            {history
-              ? "Select items to stop or return to the queue. Your saved answer stays the same."
-              : "Continue without stopping saves only your answer. To stop work, select items and choose Review stops."}
+            {fr
+              ? history
+                ? "Choisissez les éléments à arrêter ou à remettre dans la file. Votre réponse enregistrée restera inchangée."
+                : "« Continuer sans arrêter de tâche » enregistre uniquement votre réponse. Pour arrêter des tâches, sélectionnez-les, puis choisissez « Vérifier les arrêts »."
+              : history
+                ? "Select items to stop or return to the queue. Your saved answer stays the same."
+                : "Continue without stopping saves only your answer. To stop work, select items and choose Review stops."}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel className="[@media(max-height:420px)]:shrink-0">
@@ -747,14 +762,30 @@ export function ReportItemsDialog({
                             {text}
                           </span>
                         </label>
-                        {history && !canStop && !canRestart && (
+                        {history && !canStop && !canRestart ? (
                           <p className="text-xs text-muted-foreground">
                             {item.disposition?.kind === "blocked" &&
                             item.disposition.reference !== action.id
                               ? "Waiting on another Action"
-                              : itemProgress(item, null)}
+                              : ((!item.disposition
+                                  ? prerequisiteStatusLabel(itemPrerequisiteState(report, item))
+                                  : null) ?? itemProgress(item, null))}
                           </p>
-                        )}
+                        ) : history &&
+                          canStop &&
+                          !canRestart &&
+                          (!item.disposition || item.disposition.kind === "deferred") &&
+                          prerequisiteStatusLabel(itemPrerequisiteState(report, item)) ? (
+                          <p
+                            className={
+                              itemPrerequisiteState(report, item).status === "stopped"
+                                ? "text-xs text-warning-foreground"
+                                : "text-xs text-muted-foreground"
+                            }
+                          >
+                            {prerequisiteStatusLabel(itemPrerequisiteState(report, item))}
+                          </p>
+                        ) : null}
                         {item.userDecisions?.map((decision, decisionIndex, allDecisions) => {
                           const hasPriorStop = allDecisions
                             .slice(0, decisionIndex)
@@ -839,12 +870,13 @@ export function ReportItemsDialog({
           <DialogClose
             render={
               <Button variant="outline" disabled={saving}>
-                {history ? "Close" : "Cancel"}
+                {history ? (fr ? "Fermer" : "Close") : fr ? "Annuler" : "Cancel"}
               </Button>
             }
           />
           {!locked && selection?.length && checked.size ? (
             <ConfirmReportChange
+              action={action}
               key={JSON.stringify([operation, selection, optionLabel])}
               history={history}
               restart={restart}
@@ -856,7 +888,7 @@ export function ReportItemsDialog({
           ) : null}
           {!history && (
             <Button disabled={!!locked && !allowUnchecked} onClick={() => onSubmit([])}>
-              Continue without stopping
+              {fr ? "Continuer sans arrêter de tâche" : "Continue without stopping"}
             </Button>
           )}
         </DialogFooter>

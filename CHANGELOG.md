@@ -2,7 +2,21 @@
 
 All notable changes to Echo are documented in this file.
 
-## Unreleased
+## [0.1.0-alpha.20] - 2026-12-18
+
+Back up your workspace before updating. Alpha 20 upgrades the database to schema 23. Update the host and clients together, then reload open browser tabs. [Upgrade guide](docs/upgrade.mdx#upgrading-to-alpha-20)
+
+### Decisions and approvals
+
+- Each task gets its own approval, even when two workers need identical instructions. Echo checks the delivery receipt before recording a delegation. [#59](https://github.com/rodolphebarbanneau/echo/issues/59) [#61](https://github.com/rodolphebarbanneau/echo/issues/61)
+- English and French decision prompts follow the conversation. Worker questions keep the context that explains each choice. If an Orchestrator updates an open review, you can inspect the new scope before reusing a draft. [#62](https://github.com/rodolphebarbanneau/echo/issues/62) [#63](https://github.com/rodolphebarbanneau/echo/issues/63) [#64](https://github.com/rodolphebarbanneau/echo/issues/64)
+- When several Projects match a launch, choose the checkout by machine and folder. If none are available, Echo explains which connection, permission or setting needs attention. [#67](https://github.com/rodolphebarbanneau/echo/issues/67) [#68](https://github.com/rodolphebarbanneau/echo/issues/68)
+
+### Worker reports and recovery
+
+- Echo recognizes shared access requirements and incidents that are still blocking work. It filters simulation results, test examples and navigation instructions. [#55](https://github.com/rodolphebarbanneau/echo/issues/55) [#56](https://github.com/rodolphebarbanneau/echo/issues/56) [#57](https://github.com/rodolphebarbanneau/echo/issues/57) [#60](https://github.com/rodolphebarbanneau/echo/issues/60)
+- In **Work**, dismiss a mistaken extraction with a reason while preserving the original report. [#58](https://github.com/rodolphebarbanneau/echo/issues/58)
+- A blocked task links to its existing decision, including one in a different thread in the same Space. Root can open a saved Space decision and return to the conversation. Restart confirmations and saved decisions explain which prerequisites still block work. [#65](https://github.com/rodolphebarbanneau/echo/issues/65) [#66](https://github.com/rodolphebarbanneau/echo/issues/66) [#69](https://github.com/rodolphebarbanneau/echo/issues/69) [#70](https://github.com/rodolphebarbanneau/echo/issues/70)
 
 ## [0.1.0-alpha.19] - 2026-12-17
 

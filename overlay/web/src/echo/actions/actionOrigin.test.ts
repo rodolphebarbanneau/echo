@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
 import { selectActionsForThread, selectAllScopedActions } from "@echo/client/state/actions";
+import { scopedThreadIdentityKey } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -16,9 +17,11 @@ import type {
 } from "@echo/contracts";
 import {
   actionOriginForLink,
+  conversationReturn,
   isActionReturnTarget,
   readActionEntry,
   rememberActionNavigation,
+  resolveConversationActionTarget,
   selectActionQueue,
   sourceEntry,
   stepsToOrigin,
@@ -248,5 +251,113 @@ describe("Per-entry Action history", () => {
     ).toBe(false);
     expect(isActionReturnTarget("/echo/boards/custom")).toBe(true);
     expect(isActionReturnTarget("/machine/worker%3A42")).toBe(true);
+  });
+
+  it("keeps the Root conversation available when a decision's Space closes (#69)", () => {
+    for (const href of ["/echo/orchestrator", "/echo/orbit", "/machine/worker%3A42"]) {
+      const returnTo = { href, conversationSpaceId: null, index: 1, key: "conversation" };
+      const origin = { ...root, spaceId, returnTo };
+      expect(validActionOrigin(origin)).toBe(true);
+      expect(conversationReturn(origin, true)).toEqual(returnTo);
+      expect(
+        conversationReturn(
+          { ...origin, returnTo: { ...returnTo, conversationSpaceId: spaceId } },
+          true,
+        ),
+      ).toBeNull();
+    }
+    const away = {
+      ...root,
+      spaceId,
+      returnTo: { href: "/echo/orbit/spaces/one", index: 1, key: "s" },
+    };
+    expect(conversationReturn(away, true)).toBeNull();
+    expect(conversationReturn(away, false)).toEqual(away.returnTo);
+    expect(
+      validActionOrigin({
+        ...away,
+        returnTo: { ...away.returnTo, conversationSpaceId: "" as SpaceId },
+      }),
+    ).toBe(false);
+  });
+
+  it("resolves visible active Space decisions from Root while preserving Space isolation (#69)", () => {
+    const saved = action("saved_recovery", { status: "resolved", resolvedBy: "user" });
+    const inactiveSpaceId = "archived_space" as SpaceId;
+    const archivedSpaceAction = action("in_archived", {
+      spaceId: inactiveSpaceId,
+      status: "resolved",
+      resolvedBy: "user",
+    });
+    const missingSpaceAction = action("in_missing", {
+      spaceId: "missing_space" as SpaceId,
+      status: "resolved",
+      resolvedBy: "user",
+    });
+    const linkState: EchoClientState = {
+      ...state,
+      threadAssignments: new Map([
+        [
+          scopedThreadIdentityKey(environmentId, threadId),
+          { environmentId, threadId, spaceId, source: "bind", revision: 1 },
+        ],
+      ]),
+      spaces: new Map([
+        ...state.spaces,
+        [inactiveSpaceId, { ...spaces[0]!, id: inactiveSpaceId, status: "archived" }],
+      ]),
+      actions: new Map([
+        ...state.actions,
+        [saved.id, saved],
+        [archivedSpaceAction.id, archivedSpaceAction],
+        [missingSpaceAction.id, missingSpaceAction],
+      ]),
+    };
+
+    // Root opens an accessible decision in its active owning Space, and Root-owned decisions in Root.
+    expect(resolveConversationActionTarget(linkState, null, saved.id)).toEqual({
+      action: saved,
+      spaceId,
+    });
+    expect(resolveConversationActionTarget(linkState, null, loose.id)).toEqual({
+      action: loose,
+      spaceId: null,
+    });
+
+    // Owning Space opens its own decision; different Space is denied (including for Root decisions).
+    expect(resolveConversationActionTarget(linkState, spaceId, saved.id)).toEqual({
+      action: saved,
+      spaceId,
+    });
+    expect(resolveConversationActionTarget(linkState, other, saved.id)).toBeNull();
+    expect(resolveConversationActionTarget(linkState, spaceId, loose.id)).toBeNull();
+
+    // Missing, inactive Space, missing Space, and expired targets are denied from Root too.
+    expect(resolveConversationActionTarget(linkState, null, "unknown" as ActionId)).toBeNull();
+    expect(resolveConversationActionTarget(linkState, null, archivedSpaceAction.id)).toBeNull();
+    expect(resolveConversationActionTarget(linkState, null, missingSpaceAction.id)).toBeNull();
+    expect(resolveConversationActionTarget(linkState, null, archived.id)).toBeNull();
+    expect(
+      resolveConversationActionTarget(
+        { ...linkState, threadAssignments: new Map() },
+        null,
+        saved.id,
+      ),
+    ).toBeNull();
+    expect(
+      resolveConversationActionTarget(
+        {
+          ...linkState,
+          threadAssignments: new Map([
+            [
+              scopedThreadIdentityKey(environmentId, threadId),
+              { environmentId, threadId, spaceId, source: "move", revision: 3 },
+            ],
+          ]),
+        },
+        null,
+        saved.id,
+      ),
+    ).toBeNull();
   });
 });

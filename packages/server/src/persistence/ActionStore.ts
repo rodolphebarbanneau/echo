@@ -5,6 +5,7 @@ import {
   assistanceWindowClosed,
   formatProviderInputTitle,
   isPublicActionStep,
+  isProjectPicker,
   needsDerivedProviderInputAsk,
 } from "@echo/contracts";
 import type {
@@ -20,6 +21,7 @@ import type {
   WakeId,
 } from "@echo/contracts";
 import { newId, canonicalJson, sha256Hex } from "../recordIdentity.ts";
+import { syncUnsentApproval } from "../engine/WorkerApproval.ts";
 import { mapAction, mapEffect } from "./rows.ts";
 import type { StoreTransactions } from "./StoreTransactions.ts";
 
@@ -79,6 +81,20 @@ export class ActionStore {
       resolvedAt: nowIso(),
     };
     this.saveActionRow(expired);
+    if (isProjectPicker(expired)) {
+      this.db
+        .prepare(`UPDATE worker_operation SET state='refused', project_request_json=NULL,
+        response_json=json_object('outcome','refused','operationId',id,'reason',?), finished_at=?
+        WHERE id=? AND space_id=? AND state='needs_project' AND json_extract(response_json,'$.actionId')=?`)
+        .run(
+          "The original task or linked Projects changed. Nothing was launched. Review the current Space before making a new request.",
+          expired.resolvedAt,
+          expired.sourceRef,
+          expired.spaceId,
+          expired.id,
+        );
+    }
+    syncUnsentApproval(this.transactions, expired);
     emit({ kind: "action", value: expired });
   }
 
@@ -199,6 +215,9 @@ export class ActionStore {
         ...(enrich ? { status: existing.status, snoozedUntil: existing.snoozedUntil } : {}),
         id: existing.id,
         createdAt: existing.createdAt,
+        ...(existing.createdRevision !== undefined
+          ? { createdRevision: existing.createdRevision }
+          : {}),
         payloadDigest,
         sideChatThreadId: input.sideChatThreadId ?? existing.sideChatThreadId ?? null,
         askHistory: input.askHistory ?? existing.askHistory ?? [],
@@ -217,7 +236,7 @@ export class ActionStore {
       );
     }
 
-    const action: Action = {
+    const baseAction: Action = {
       ...input,
       id: input.id ?? (newId("act") as ActionId),
       payloadDigest,
@@ -229,9 +248,13 @@ export class ActionStore {
       actor,
       "action.created",
       "action",
-      action.id,
-      { kind: action.kind, source: action.source },
+      baseAction.id,
+      { kind: baseAction.kind, source: baseAction.source },
       (emit) => {
+        const action: Action = {
+          ...baseAction,
+          createdRevision: this.transactions.database.getRevision() + 1,
+        };
         this.saveActionRow(action);
         emit({ kind: "action", value: action });
         return action;
@@ -246,8 +269,8 @@ export class ActionStore {
           id, space_id, check_id, environment_id, thread_id, source, source_ref, dedupe_key,
           kind, rank, ask, summary, options_json, steps_json, recommendation_json, evidence_json,
           proposal_json, effect_json, payload_digest, status, snoozed_until, resolved_by, resolution_json,
-          undo_json, side_chat_thread_id, ask_history_json, created_at, resolved_at, created_revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          undo_json, side_chat_thread_id, ask_history_json, created_at, resolved_at, created_revision, review_revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           space_id = excluded.space_id,
           check_id = excluded.check_id,
@@ -273,6 +296,7 @@ export class ActionStore {
           undo_json = excluded.undo_json,
           side_chat_thread_id = excluded.side_chat_thread_id,
           ask_history_json = excluded.ask_history_json,
+          review_revision = excluded.review_revision,
           resolved_at = excluded.resolved_at`,
       )
       .run(
@@ -304,7 +328,8 @@ export class ActionStore {
         JSON.stringify(a.askHistory ?? []),
         a.createdAt,
         a.resolvedAt,
-        this.transactions.database.getRevision() + 1,
+        a.createdRevision ?? this.transactions.database.getRevision() + 1,
+        a.reviewRevision ?? 0,
       );
   }
 
@@ -489,9 +514,19 @@ export class ActionStore {
       action.id,
       { status: action.status },
       (emit) => {
-        this.saveActionRow(action);
-        emit({ kind: "action", value: action });
-        return action;
+        const stored =
+          action.createdRevision === undefined
+            ? (this.db
+                .prepare("SELECT created_revision FROM action WHERE id = ?")
+                .get(action.id) as { created_revision?: unknown } | undefined)
+            : undefined;
+        const saved: Action =
+          stored?.created_revision !== undefined && stored.created_revision !== null
+            ? { ...action, createdRevision: Number(stored.created_revision) }
+            : action;
+        this.saveActionRow(saved);
+        emit({ kind: "action", value: saved });
+        return saved;
       },
     );
   }

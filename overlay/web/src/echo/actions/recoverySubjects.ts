@@ -1,8 +1,13 @@
 import type { EchoClientState } from "@echo/client/sync";
 import {
   ECHO_RPC_METHODS,
+  extractWorkerRecoveryCount,
   isWorkerRecovery,
+  storedSystemActionLocale,
+  workerRecoveryFallbackCopy,
+  workerRecoverySubjectTitle,
   type Action,
+  type ActionLocale,
   type EnvironmentId,
   type RecoveryPage,
 } from "@echo/contracts";
@@ -10,6 +15,7 @@ import { useEffect, useState } from "react";
 import type { EchoContextValue } from "../EchoProvider";
 import { resolveNotificationLocale } from "../notifications/actionNotificationPresentation";
 import { useClientSettings } from "../t3";
+import { detectRecoveryPageLocale, resolveClientActionLocale } from "./actionLocale";
 
 export function useRecoveryLanguage() {
   return resolveNotificationLocale(useClientSettings((settings) => settings.language));
@@ -61,8 +67,8 @@ export function useRecoveryAccess(state: EchoClientState, enabled: boolean) {
   return previous.epoch;
 }
 
-// Restarts and later progress change the report, not the saved answer. Use
-// the most recent report activity in this Space to invalidate live details.
+// Restarts, prerequisite updates and later progress change the report, not the
+// saved answer. Use report activity and same-Space decisions/checks to refresh live details.
 export function useReportAccess(state: EchoClientState, action: Action | null) {
   const grant = useRecoveryAccess(state, !!action);
   const event = action?.spaceId
@@ -70,48 +76,56 @@ export function useReportAccess(state: EchoClientState, action: Action | null) {
         (entry) => entry.subjectType === "worker_result" && entry.detail.spaceId === action.spaceId,
       )?.id
     : undefined;
-  // Closing a recovery notice can release or retire an entire batch without
-  // a separate activity entry for each affected report.
-  const recoveries: string[] = [];
+  // Closing a recovery notice or changing another decision or check in the same
+  // Space can change item or prerequisite readiness without rewriting this Action.
+  const decisions: Array<readonly [string, string, string | null, string | undefined, number]> = [];
+  const checks: Array<readonly [string, string, boolean, string | null]> = [];
   if (action?.spaceId) {
     for (const candidate of state.actions.values()) {
-      if (candidate.spaceId === action.spaceId && isPending(candidate))
-        recoveries.push(candidate.id);
+      if (candidate.spaceId === action.spaceId) {
+        decisions.push([
+          candidate.id,
+          candidate.status,
+          candidate.resolvedAt,
+          candidate.deliveryId,
+          candidate.resolution?.stopItems?.length ?? 0,
+        ]);
+      }
+    }
+    for (const check of state.checks.values()) {
+      if (state.goals.get(check.goalId)?.spaceId === action.spaceId) {
+        checks.push([check.id, check.status, check.met, check.proofAt]);
+      }
     }
   }
-  return JSON.stringify([grant, event, recoveries]);
+  return JSON.stringify([grant, event, decisions, checks]);
 }
 
-function subject(page: RecoveryPage, fr: boolean) {
+function subject(page: RecoveryPage, locale: ActionLocale) {
   const names = [...new Set(page.reports.map((report) => report.title.trim()).filter(Boolean))];
   if (!names.length) return null;
-  const labels = names.slice(0, 2).map((name) => {
-    const chars = Array.from(name);
-    const text = chars.slice(0, 44).join("") + (chars.length > 44 ? "…" : "");
-    return fr ? `« ${text} »` : `“${text}”`;
-  });
   const more = names.length > 2 || page.next !== null || page.unavailable > 0;
-  if (fr)
-    return (
-      "Réexaminer les tâches de " +
-      labels.join(more ? ", " : " et ") +
-      (more ? " et d’autres rapports ?" : " ?")
-    );
-  return "Review unfinished work from " + labels.join(" and ") + (more ? " and more?" : "?");
+  return workerRecoverySubjectTitle(names, more, locale);
 }
 
 // Keep a stable display identity before names arrive, offline and in history.
 // Only the access-scoped cache below can hold hydrated report titles.
-const frenchFallbacks = new WeakMap<Action, Action>();
-function frenchFallback(action: Action) {
-  const found = frenchFallbacks.get(action);
-  if (found) return found;
-  const display = {
+const fallbackCache = new WeakMap<Action, { en?: Action; fr?: Action }>();
+function recoveryFallback(action: Action, locale: ActionLocale): Action {
+  const stored = storedSystemActionLocale(action);
+  if (stored === locale) return action;
+  let entry = fallbackCache.get(action);
+  const existing = entry?.[locale];
+  if (existing) return existing;
+  const copy = workerRecoveryFallbackCopy(locale, extractWorkerRecoveryCount(action.ask));
+  const display: Action = {
     ...action,
-    ask: "Réexaminer les tâches en attente ?",
-    summary: "Après deux examens, l’orchestrateur n’a toujours pas attribué certaines tâches.",
+    ask: copy.ask,
+    summary: copy.summary,
   };
-  frenchFallbacks.set(action, display);
+  entry ??= {};
+  entry[locale] = display;
+  fallbackCache.set(action, entry);
   return display;
 }
 
@@ -133,14 +147,14 @@ export function useRecoverySubjects(
   const [cache, setCache] = useState<{
     host: EnvironmentId | null;
     access: number;
-    names: ReadonlyMap<Action, { en: Action; fr: Action }>;
+    names: ReadonlyMap<Action, { en: Action; fr: Action; pageLocale: ActionLocale | null }>;
   }>();
   useEffect(() => {
     if (!pending) return;
     let stale = false;
     async function read() {
       const current = cache?.host === host && cache.access === access ? cache.names : undefined;
-      const names = new Map<Action, { en: Action; fr: Action }>();
+      const names = new Map<Action, { en: Action; fr: Action; pageLocale: ActionLocale | null }>();
       let changed = false;
       for (const action of actions.values()) {
         if (!isPending(action)) continue;
@@ -154,12 +168,14 @@ export function useRecoverySubjects(
         }).catch(() => null);
         if (stale) return;
         const valid = page?.status === action.status ? page : null;
-        const en = valid && subject(valid, false);
-        const fr = valid && subject(valid, true);
-        const fallback = frenchFallback(action);
+        const en = valid && subject(valid, "en");
+        const fr = valid && subject(valid, "fr");
+        const enBase = recoveryFallback(action, "en");
+        const frBase = recoveryFallback(action, "fr");
         names.set(action, {
-          en: en ? { ...action, ask: en } : action,
-          fr: fr ? { ...fallback, ask: fr } : fallback,
+          en: en ? { ...enBase, ask: en } : enBase,
+          fr: fr ? { ...frBase, ask: fr } : frBase,
+          pageLocale: detectRecoveryPageLocale(valid),
         });
         changed = true;
       }
@@ -171,12 +187,16 @@ export function useRecoverySubjects(
     };
   }, [host, access, cache, pending, actions, rpc]);
   const names = pending && cache?.host === host && cache.access === access ? cache.names : null;
-  if (!names && language === "en") return state;
   let projected: Map<Action["id"], Action> | undefined;
   for (const action of actions.values()) {
     if (!isWorkerRecovery(action)) continue;
-    const named =
-      names?.get(action)?.[language] ?? (language === "fr" ? frenchFallback(action) : action);
+    const entry = names?.get(action);
+    const { locale } = resolveClientActionLocale(action, {
+      state,
+      observedRecoveryLocale: entry?.pageLocale ?? null,
+      appLanguage: language,
+    });
+    const named = entry?.[locale] ?? recoveryFallback(action, locale);
     if (named === action) continue;
     projected ??= new Map(actions);
     projected.set(action.id, named);

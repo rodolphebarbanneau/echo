@@ -1,9 +1,16 @@
 // oxlint-disable effecttsgo/global-timers -- The cron loop owns an unref'ed interval coupled to start and stop.
 import * as DateTime from "effect/DateTime";
-import type { SpaceId, Goal, GoalId, WakeRecord } from "@echo/contracts";
+import {
+  stalledGoalCopy,
+  type SpaceId,
+  type Goal,
+  type GoalId,
+  type WakeRecord,
+} from "@echo/contracts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 
 const CRON_BOUNDS = [
@@ -330,6 +337,12 @@ export class GoalLoop {
         continue;
       }
       const dedupeKey = `stalled_goal:${goal.id}`;
+      const locale = resolveServerActionLocale(this.store, {
+        spaceId,
+        primaryTexts: [goal.title],
+        secondaryTexts: this.store.goals.listChecksForGoal(goal.id).map((c) => c.text),
+      });
+      const copy = stalledGoalCopy(goal.title, failed, locale);
       this.store.actions.upsertAction("system:goal_loop", {
         spaceId,
         checkId: null,
@@ -340,14 +353,9 @@ export class GoalLoop {
         dedupeKey,
         kind: "failed",
         rank: 15,
-        ask: `Retry “${goal.title}” or pause it?`,
-        summary: failed
-          ? "The orchestrator run failed before a worker could take over."
-          : "Echo could not start a worker or identify the next step. You can add context to your answer.",
-        options: [
-          { id: "retry", label: "Plan and start the next step" },
-          { id: "pause", label: "Pause Goal" },
-        ],
+        ask: copy.ask,
+        summary: copy.summary,
+        options: copy.options,
         steps: [],
         recommendation: null,
         evidence: [],

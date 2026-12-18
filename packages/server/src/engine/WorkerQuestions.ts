@@ -1,5 +1,8 @@
 // Shared audience, document-context and decision-question rules used by both
 // deterministic prose parsing and delayed local analysis.
+import { contrastiveClause, isNegatedAccess } from "@echo/contracts";
+
+export { accessDependency, contrastiveClause } from "@echo/contracts";
 
 export function stripInlineQuotes(text: string): string {
   return text
@@ -38,8 +41,33 @@ const recipient =
 const draft =
   /^(?:(?:here (?:is|are)|below (?:is|are)|following (?:is|are)|voici|ci-dessous)\s+(?:(?:the|a|an|some|our|le|la|les|un|une|des|nos)\s+)?)?(?:draft(?:ed)?|sample(?:\s+(?:questions?|instructions?|copy|text|email|message|reply|response|guide|survey|questionnaire|script|prompts?))?|examples?|interview(?:\s+(?:questions?|guide|script|prompts?|notes?))?|questionnaire|survey|poll|(?:feedback|intake|registration|contact|survey|sample|draft)\s+form|(?:email|message|reply|outreach|newsletter|onboarding|support|marketing)\s+(?:template|draft|copy|script|text)|template|outreach|script|(?:reader|user|customer|client|onboarding|participant|candidate|interviewee)\s+(?:instructions?|guide|copy|questions?|prompts?|checklist|faq)|(?:document|guide|article|page|email|message|landing page|ui)\s+(?:text|excerpt|copy|draft|body)|excerpt|(?:proposed|suggested)\s+(?:copy|text|wording|message|email|reply|questions?)|brouillon|exemples?|trame|mod[èe]le|message à envoyer|mail à envoyer|courriel à envoyer|réponse à envoyer|questions?\s+(?:à poser|d['’]entretien|d['’]enquête|de sondage|pour\s+(?:le|la|les|un|une|des)(?![\p{L}\p{N}]))|(?:guide|grille|trame|script)\s+d['’]entretien|sondage|enquête|(?:consignes?|instructions?)\s+(?:(?:pour\s+(?:le|la|les|un|une)\s+)?(?:lecteurs?|lectrices?|clients?|utilisateurs?|participants?|candidats?|destinataires?)|de lecture)|(?:extrait|texte|copie|contenu)\s+(?:du (?:document|guide|message|courriel|mail|site)|de la page|d['’]accueil|proposé|suggéré|pour\s+(?:le|la|les)\s+(?:lecteurs?|clients?|utilisateurs?))|extrait(?:\s*:|$)|(?:courriel|mail|message)\s+type|borrador|ejemplo|plantilla|encuesta|cuestionario|entwurf|beispiel|vorlage|umfrage|fragebogen|interviewfragen)(?![\p{L}\p{N}])/iu;
 
+const navigationGuide =
+  /^(?:(?:here (?:is|are)|below (?:is|are)|following (?:is|are)|voici|ci-dessous)\s+(?:(?:the|a|an|some|our|le|la|les|un|une|des|nos)\s+)?)?(?:navigation\s+(?:guide|path|steps?|flow|walkthrough|instructions?|controls?)|(?:ui|interface|screen|menu)\s+(?:guide|walkthrough|navigation|instructions?|controls?|labels?|steps?)|(?:button|control|menu)\s+labels?|(?:user\s+|guided\s+)?walkthrough|click\s+path|how\s+to\s+navigate|where\s+to\s+click|parcours\s+(?:de\s+navigation|utilisateur|dans\s+l['’]interface|guidé)|guide\s+(?:de\s+navigation|d['’]utilisation|utilisateur|de\s+l['’]interface)|(?:étapes?|instructions?|consignes?|chemin)\s+(?:de\s+navigation|de\s+l['’]interface|d['’]interface|ui)|(?:libellés?|boutons?|contrôles?)\s+(?:des?\s+boutons?|de\s+l['’]interface))(?:\s+(?:(?:for|to|in|on|pour|de|du|des|dans|sur)\s+|d['’])[^.?!:]{1,60})?(?:\s*\([^)]*\))?\s*:?$/iu;
+
+const uiControlLabel =
+  /^(?:(?:select|deselect|unselect|check|uncheck|clear|toggle|expand|collapse|show|hide)\s+(?:all|none)(?:\s+[^.?!:]{1,40})?|(?:s[ée]lectionner|d[ée]s[ée]lectionner|choisir|cocher|d[ée]cocher|effacer)\s+(?:tous|toutes|tout|aucun)(?:\s+[^.?!:]{1,40})?|tout\s+(?:s[ée]lectionner|d[ée]s[ée]lectionner|choisir|cocher|d[ée]cocher|effacer)|(?:review|restart|resume|retry|stop|pause|open|view|show|hide|filter|dismiss|clear|select|examiner|red[ée]marrer|reprendre|relancer|arr[êe]ter|ouvrir|afficher|masquer|filtrer|ignorer)\s+[^.?!:()]{1,48}\(\d+\))$/iu;
+
 const authoredDraftIntroducer =
   /^(?:(?:i|we)\s+(?:have\s+)?(?:drafted|wrote|prepared|created|outlined|added|included)|(?:j['’]ai|nous avons)\s+(?:rédigé|préparé|écrit|créé|ajouté))\s+(?:(?:the|a|an|some|our|le|la|les|un|une|des|nos)\s+)?(?:draft|sample|example|interview|questionnaire|survey|email|message|reply|outreach|template|reader|customer|client|onboarding|document|guide|page|copy|text|brouillon|exemple|trame|mod[èe]le|questions?|consignes?|instructions?|sondage|enquête|courriel|extrait)(?![\p{L}\p{N}]).*:\s*$/iu;
+
+function isOperationalOrOwnerHeading(heading: string): boolean {
+  return (
+    directOwnerAsk.test(heading) ||
+    operationalStart.test(heading) ||
+    isOwnerReturnHeading(heading) ||
+    !!matchOwnerReturnPrefix(heading)
+  );
+}
+
+export function isUiControlLabel(text: string): boolean {
+  const cleaned = text.replace(/\*\*/gu, "").trim();
+  return cleaned.length <= 80 && !/[.?!:]$/u.test(cleaned) && uiControlLabel.test(cleaned);
+}
+
+export function isNavigationContext(text: string): boolean {
+  const heading = text.replace(/\*\*/gu, "").trim();
+  return !isOperationalOrOwnerHeading(heading) && navigationGuide.test(heading);
+}
 
 export function isDraftContext(text: string) {
   const heading = text.replace(/\*\*/gu, "").trim();
@@ -51,15 +79,10 @@ export function isDraftContext(text: string) {
   )
     return false;
   // Asking whether to send a draft is a real choice, distinct from its body.
-  if (
-    directOwnerAsk.test(heading) ||
-    operationalStart.test(heading) ||
-    isOwnerReturnHeading(heading) ||
-    matchOwnerReturnPrefix(heading)
-  )
-    return false;
+  if (isOperationalOrOwnerHeading(heading)) return false;
   return (
     draft.test(heading) ||
+    navigationGuide.test(heading) ||
     authoredDraftIntroducer.test(heading) ||
     (recipient.test(heading) &&
       /(?:(?<![\p{L}\p{N}])(?:ask|asked|asking|questions?|interview|message|email|mail|pitch|reply|instructions?|guidance|survey|questionnaire|demande[rz]?|poser|adresser|visait|destinée?s?|consignes?|entretien|courriel|envoyer|à envoyer)(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:guide|copy|text)\s+(?:for|to|pour)(?![\p{L}\p{N}])|:\s*$)/iu.test(
@@ -69,7 +92,7 @@ export function isDraftContext(text: string) {
 }
 
 const explicitFictionalArtifact =
-  /(?<![\p{L}\p{N}])(?:maquettes?|mock-?ups?|wireframes?|grilles?\s+d['’]évaluation|tableaux?\s+d['’]évaluation|bar[èe]mes?|(?:scoring|evaluation)\s+(?:grid|table|rubric|matrix)|rubrics?|(?:simulated|fictional|hypothetical|synthetic|mock|demo|example|sample|test)\s+(?:scenarios?|cases?|situations?)|(?:scénarios?|cas|situations?)\s+(?:simul[ée]e?s?|ficti(?:f|ve)s?|hypoth[ée]tiques?|synth[ée]tiques?|d['’]exemple|de\s+test))(?![\p{L}\p{N}])/iu;
+  /(?<![\p{L}\p{N}])(?:maquettes?|mock-?ups?|wireframes?|grilles?\s+d['’]évaluation|tableaux?\s+d['’]évaluation|bar[èe]mes?|(?:scoring|evaluation)\s+(?:grid|table|rubric|matrix)|rubrics?|(?:simulated|fictional|hypothetical|synthetic|mock|demo|example|sample|test)\s+(?:scenarios?|cases?|situations?)|(?:scénarios?|cas|situations?)\s+(?:simul[ée]e?s?|ficti(?:f|ve)s?|hypoth[ée]tiques?|synth[ée]tiques?|d['’]exemple|de\s+test)|(?:simulation|simulated|synthetic|mock|dry[- ]?run)\s+(?:results?|outputs?|outcomes?|summary|summaries|notes?|findings?|steps?|examples?|run|log)|(?:résultats?|sorties?|bilans?|résumés?|exemples?|étapes?)\s+(?:de\s+(?:la\s+)?|d['’]une\s+)?simulation|expected\s+(?:test\s+)?(?:results?|outputs?|outcomes?|behavio(?:u)?rs?|responses?|answers?|classifications?)|expected\s+test\s+(?:steps?|checks?|actions?|items?|flow|cases?)|test\s+expectations?|(?:résultats?|comportements?|sorties?|réponses?|classifications?)\s+attendue?s?(?:\s+(?:du|des|de)\s+(?:tests?|la\s+simulation|l['’]exercice|l['’]essai))?|étapes?\s+attendue?s?\s+(?:du|des|de)\s+(?:tests?|la\s+simulation)|attendus?\s+(?:du|des)\s+tests?)(?![\p{L}\p{N}])/iu;
 
 const fictionalQualifier =
   /(?<![\p{L}\p{N}])(?:fictional|ficti(?:f|ve)s?|simulated|simul[ée]e?s?|hypothetical|hypoth[ée]tiques?|synthetic|synth[ée]tiques?|factices?|mock|dummy)(?![\p{L}\p{N}])/iu;
@@ -77,13 +100,19 @@ const fictionalQualifier =
 const artifactSubject =
   /(?<![\p{L}\p{N}])(?:evaluation|évaluation|prototype|scenarios?|scénarios?|situations?|cases?|cas|booking|réservation|table|tableau|grid|grille|matrix|matrice|score|scoring|notation|simulation|examples?|exemples?|sample|demo|démo|exercise|exercice|walkthrough|parcours|rubric|bar[èe]me)(?![\p{L}\p{N}])/iu;
 
-export function isSimulatedOrRubricContext(text: string, isHeading: boolean): boolean {
+export function isSimulatedOrRubricContext(
+  text: string,
+  isHeading: boolean,
+  fullLine = text,
+): boolean {
   if (!isHeading) return false;
   const heading = text.replace(/\*\*/gu, "").trim();
+  const full = fullLine === text ? heading : fullLine.replace(/\*\*/gu, "").trim();
   if (
-    directOwnerAsk.test(heading) ||
-    isOwnerReturnHeading(heading) ||
-    matchOwnerReturnPrefix(heading)
+    isOperationalOrOwnerHeading(heading) ||
+    /(?<![\p{L}\p{N}])(?:failed|failing|is blocked|are blocked|est bloqu[ée]e?|sont bloqu[ée]e?s?|a échoué|ont échoué)(?![\p{L}\p{N}])/iu.test(
+      full,
+    )
   )
     return false;
   return (
@@ -190,14 +219,19 @@ export function isPostCompletionOffer(sentence: string): boolean {
 const addressedToRecipient =
   /(?<![\p{L}\p{N}])(?:send|share|mail|email|forward|deliver)\s+(?:it\s+|this\s+|that\s+)?(?:to\s+)?you(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:share|review)\s+[^?]*(?<![\p{L}\p{N}])with\s+you(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:vous|te|t['’])\s*(?:l['’])?(?:envoyer|transmettre|partager)(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:envoyer|transmettre|partager)\s+[^?]*(?<![\p{L}\p{N}])(?:à\s+vous|à\s+toi)(?![\p{L}\p{N}])/iu;
 
-export function isOwnerReturnQuestion(sentence: string): boolean {
+const workerChoiceQuestion =
+  /^(?:(?:which|what)\b[^?]*\bshould (?:we|i) (?:use|choose|deploy|publish|send|release|export|keep|pick|run)\b|quel(?:le)?s?\b[^?]*\b(?:dois-je|devons-nous|faut-il)\s+(?:utiliser|choisir|retenir|déployer|publier|envoyer|appliquer|exporter|garder)\b)/iu;
+
+const preferenceChoiceQuestion =
+  /^(?:(?:which|what)\b[^?]*(?:\b(?:format|export|region|account|environment|version|method|target|channel|model)\b[^?]*\bdo you prefer\b|\bdo you prefer\b[^?]*\bor\b)|quel(?:le)?s?\b[^?]*(?:\b(?:préférez-vous|préfères-tu|souhaitez-vous|voulez-vous|veux-tu)\b[^?]*\bou\b|\b(?:format|export|région|compte|environnement|version|méthode|stratégie|canal|modèle|cible|hébergeur|licence|domaine|devise|langue)\b[^?]*\b(?:préférez-vous|préfères-tu|souhaitez-vous|voulez-vous|veux-tu|utiliser|choisir|retenir)\b))/iu;
+
+export function isOwnerReturnQuestion(sentence: string, allowPreference = true): boolean {
   const unquoted = stripInlineQuotes(sentence).trim();
   if (!unquoted.endsWith("?") || isOptionalOffer(sentence)) return false;
   if (addressedToRecipient.test(unquoted)) return false;
   if (
-    /^(?:which|what)\b[^?]*\bshould (?:we|i) (?:use|choose|deploy|publish|send|release)\b/iu.test(
-      unquoted,
-    )
+    workerChoiceQuestion.test(unquoted) ||
+    (allowPreference && preferenceChoiceQuestion.test(unquoted))
   )
     return true;
   const workerAsk =
@@ -219,8 +253,12 @@ export function isOwnerReturnQuestion(sentence: string): boolean {
 const reportedCopy =
   /^(?:the |this |that |our |a )?(?:docs?|documentation|guide|manual|handbook|readme|article|page|screen|modal|dialog|banner|tooltip|notice|message|email|draft|copy|text|template|form|survey|questionnaire|instructions?|checklist|policy|section|paragraph|example|sample)\s+(?:states?|says?|reads?|explains?|describes?|notes?|mentions?|tells?|asks?|prompts?|shows?|displays?|warns?|indicates?)(?![\p{L}\p{N}])|^(?:le |la |les |l['’]|ce |cette |un |une )?(?:guide|manuel|document|page|écran|fenêtre|bandeau|message|courriel|mail|brouillon|texte|modèle|formulaire|sondage|questionnaire|consignes?|instructions?|section|paragraphe|exemple)\s+(?:(?:indique|précise|explique|mentionne|affiche|demande|rappelle|signale|stipule)(?:nt)?|décrit|décrivent|dit|disent)(?![\p{L}\p{N}])/iu;
 
+const reportedTestOutput =
+  /^(?:the |this |that |these |those |our |a )?(?:tests?|simulations?|benchmarks?|classifiers?|parsers?|fixtures?|suites?)\s+(?:have\s+)?(?:classified|marked|flagged|labeled|labelled|tagged|counted|simulated|extracted)(?![\p{L}\p{N}])|^(?:(?:(?:le |ce |notre |un )?(?:test|classifieur|analyseur|scénario)|(?:la |cette |notre |une )?simulation)\s+a|(?:les |ces |nos |des )?(?:tests|simulations|classifieurs|analyseurs|scénarios)\s+ont)\s+(?:classé|marqué|étiqueté|compté|simulé|extrait)(?![\p{L}\p{N}])/iu;
+
 export function isReportedCopy(sentence: string): boolean {
-  return reportedCopy.test(sentence.trim());
+  const trimmed = sentence.trim();
+  return reportedCopy.test(trimmed) || reportedTestOutput.test(trimmed);
 }
 
 const negatedBlocker =
@@ -231,78 +269,12 @@ const negatedBlocker =
 export const taskVerb =
   /^(?:add|deploy|test|implement|fix|investigate|run|verify|update|remove|check|review|migrate|archive|back up|restore|publish|ajouter|vérifier|corriger|déployer|examiner|archiver|sauvegarder|restaurer|publier|añadir|corregir|verificar|actualizar|implementar|überprüfen|aktualisieren|beheben|ergänzen)\b/iu;
 
-export const contrastiveClause =
-  /(?<![\p{L}\p{N}])(?:but|however|except|though|(?<!not )yet(?=\s+\p{L})|mais|cependant|toutefois|sauf|par contre|néanmoins|pourtant)(?![\p{L}\p{N}])/iu;
-
-// A requirement belongs to its own clause. In "aucun nouvel accès, aucune
-// suite nécessaire", the adjective describes "suite". Keep the complete
-// sentence for evidence, but do not infer a dependency between the two.
-const accessClauseBoundary =
-  /[,;|]|:(?!\s*(?:missing|pending|required|needed|denied|unavailable|manquant|refusé|nécessaire|requis))|\s+(?:and|et|[\u2013\u2014-])\s+/iu;
-const accessSubject =
-  /(?<![\p{L}\p{N}])(?:access|credentials?|permissions?|sign[ -]?in|tokens?|connexion|accès|autorisations?|authorizations?)(?![\p{L}\p{N}])/iu;
-const negativeDeterminer =
-  /(?:^|[\s'’])(?:(?:no|aucune?|pas de)\s+|pas d['’])(?:(?<change>new|additional|extra|further|other|nouvel(?:les?)?|nouveaux?|autres?)\s+)?(?:(?:[\p{L}\p{N}-]+\s+){0,2}|droits? d['’])$/iu;
-const negatedRequirement =
-  /\b(?:(?:not|no longer|isn['’]t|aren['’]t|pas|plus|non)\s+(?:required|needed|necessary|missing|pending|requis(?:es?)?|nécessaires?|manquante?s?)|ne manque(?:nt)? (?:pas|plus))\b/iu;
-const requirement =
-  /(?<![\p{L}\p{N}])(?:required|needed|necessary|nécessaires?|requis(?:es?)?)(?![\p{L}\p{N}])/iu;
-const accessObstacle =
-  /(?<![\p{L}\p{N}])(?:missing|pending|denied|unavailable|not (?:yet )?(?:available|granted)|manqu(?:e|ent|ante?s?)|refusée?s?|indisponibles?|(?:pas|plus|non) (?:encore )?(?:disponibles?|accordée?s?|autorisée?s?))(?![\p{L}\p{N}])/iu;
-const unavailableAccess =
-  /^(?:(?:(?:is|are) )?available|(?:n['’](?:est|sont) )?disponibles?|to|for|in|on|aux?|à|pour|en|sur)(?![\p{L}\p{N}])/iu;
-
-function accessClauses(text: string) {
-  return text
-    .split(contrastiveClause)
-    .flatMap((part) => part.split(accessClauseBoundary))
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-export function accessDependency(unquoted: string): "blocked" | "clear" | undefined {
-  if (!accessSubject.test(unquoted)) return;
-  let clear = false;
-  for (const clause of accessClauses(unquoted)) {
-    const subject = accessSubject.exec(clause);
-    if (!subject) continue;
-    const before = clause.slice(0, subject.index);
-    const after = clause.slice(subject.index + subject[0].length).trim();
-    const negative = negativeDeterminer.exec(before);
-    if (negative && /^to (?:the |a )?(?:required|necessary) \p{L}/iu.test(after)) return "blocked";
-    if (
-      negatedRequirement.test(after) ||
-      (negative &&
-        (requirement.test(after) ||
-          /\b(?:missing|manquante?s?)\b/iu.test(after) ||
-          (negative.groups?.change && /^[.!]*$/u.test(after))))
-    ) {
-      clear = true;
-      continue;
-    }
-    // Lack of access can itself be the obstacle. "No access to the
-    // registry" is materially different from "No access required".
-    if (
-      requirement.test(after) ||
-      accessObstacle.test(after) ||
-      (negative && unavailableAccess.test(after)) ||
-      /\b(?:waiting (?:for|on)\b|en attente d['’e])/iu.test(before) ||
-      /\b(?:missing access|without credentials|requires sign-in)\b/iu.test(clause)
-    )
-      return "blocked";
-  }
-  return clear ? "clear" : undefined;
-}
-
 export function isNegatedBlocker(sentence: string): boolean {
   const unquoted = stripInlineQuotes(sentence).trim();
   if (contrastiveClause.test(unquoted)) return false;
   // This guard also applies to an explicit Blocker cell. Never mask a
   // positive status or another dependency elsewhere in the row.
-  if (negatedBlocker.test(unquoted)) return true;
-  if (accessDependency(unquoted) !== "clear") return false;
-  const clauses = accessClauses(unquoted);
-  return clauses.length === 1 || clauses.every((part) => /^(?:no|aucune?|pas)\s/iu.test(part));
+  return negatedBlocker.test(unquoted) || isNegatedAccess(unquoted);
 }
 
 const completionStatement =
@@ -375,7 +347,7 @@ export function explicitDecisionRequest(sentence: string) {
     return true;
 
   return (
-    /^(?:choose|decide|select|decision (?:needed|required)|please confirm|waiting for (?:your|a user.s) (?:final |explicit )?(?:choice|decision|approval|confirmation|preference|input|go-ahead|sign-off))\b/iu.test(
+    /^(?:choose|decide|select(?!\s+(?:all|none)\b)|decision (?:needed|required)|please confirm|waiting for (?:your|a user.s) (?:final |explicit )?(?:choice|decision|approval|confirmation|preference|input|go-ahead|sign-off))\b/iu.test(
       probe,
     ) ||
     /\b(?:we|i) (?:still )?(?:need|require|await) (?:your|a) (?:final |explicit )?(?:decision|choice|confirmation|preference|approval)\b/iu.test(

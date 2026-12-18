@@ -1367,7 +1367,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const assistanceId = effect.supervisedAssistance
             ? supervisedBrowserThreadId(t3CommandId)
             : undefined;
-          ensureRunning?.();
+          ensureRunning?.(projectOpt.value);
           const launched = await runPromise(
             threadLauncher.launch({
               commandId,

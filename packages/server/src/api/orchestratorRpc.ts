@@ -1,6 +1,7 @@
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
+  DismissExtraction,
   ECHO_RPC_METHODS,
   EchoRpcError,
   ReportItemSelection,
@@ -29,6 +30,8 @@ import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { sha256Hex } from "../recordIdentity.ts";
+import { recordConversationText } from "../engine/conversationLocale.ts";
+import { isActionThreadCurrentInSpace } from "../engine/ReportDecision.ts";
 import { workerPermissions } from "./workerPermissions.ts";
 import {
   requireActiveSpace,
@@ -43,6 +46,7 @@ const decodeOrchestratorProfile = Schema.decodeUnknownSync(OrchestratorProfile);
 const decodeRootModel = Schema.decodeUnknownSync(RootModelOverride);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 const isReportItemSelection = Schema.is(ReportItemSelection);
+const isDismissExtraction = Schema.is(DismissExtraction);
 const isReportRestartSelections = Schema.is(ReportRestartSelections);
 const isPendingCursor = Schema.is(PendingReportCursor);
 
@@ -257,6 +261,18 @@ export function createOrchestratorHandlers({
       return result;
     },
 
+    [ECHO_RPC_METHODS.orchestratorDismissExtraction]({ actor, commit, payload }) {
+      if (!isDismissExtraction(payload))
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Confirm one extraction error with a reason of 12 to 500 characters.",
+        });
+      return commit(() => {
+        requireActiveSpace(store, payload.spaceId);
+        return wakeDispatcher.inbox.dismissExtraction(actor, payload);
+      });
+    },
+
     [ECHO_RPC_METHODS.orchestratorRestartReportItems]({ actor, commit, payload }) {
       const { selections } = payload;
       if (
@@ -303,14 +319,14 @@ export function createOrchestratorHandlers({
       if (
         action === null ||
         (action &&
-          (action.spaceId !== spaceId || !isReportDecision(action) || resultId !== undefined)) ||
+          (spaceId === null ||
+            action.spaceId !== spaceId ||
+            !isReportDecision(action) ||
+            !isActionThreadCurrentInSpace(store, action, spaceId) ||
+            resultId !== undefined)) ||
         (payload.includePending !== undefined && typeof payload.includePending !== "boolean") ||
         (selectedPendingId !== undefined && payload.includePending !== true) ||
-        (payload.includePending === true &&
-          (action?.status !== "resolved" ||
-            (action.threadId &&
-              (!action.environmentId ||
-                store.resolveThreadSpace(action.environmentId, action.threadId) !== spaceId)))) ||
+        (payload.includePending === true && action?.status !== "resolved") ||
         (pendingCursor !== undefined &&
           (payload.includePending !== true ||
             !isPendingCursor(pendingCursor) ||
@@ -328,6 +344,7 @@ export function createOrchestratorHandlers({
         payload.includePending === true,
         pendingCursor,
         selectedPendingId,
+        user.scopes.includes(AuthOrchestrationOperateScope),
       );
       const canChangeMode = permissions.forWork(user, spaceId);
       const workers = store.activeWorkers(spaceId).flatMap((t) => {
@@ -429,6 +446,7 @@ export function createOrchestratorHandlers({
     async [ECHO_RPC_METHODS.orchestratorSend]({ actor, payload }) {
       const spaceId = requireScope(payload);
       const message = requireRpcString(payload, "message");
+      recordConversationText(store, spaceId, message);
       const contextNote =
         typeof payload.contextNote === "string" && payload.contextNote.trim().length > 0
           ? payload.contextNote.trim()

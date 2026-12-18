@@ -2,6 +2,9 @@ import { nowIso, epochMillis, isoAt } from "../time.ts";
 import { isRuntimeModeAbove } from "@t3tools/contracts";
 import {
   MAX_ACTION_EVIDENCE_BYTES,
+  humanReviewCopy,
+  reviewAttentionCopy,
+  reviewOutcomeSummaryCopy,
   scopedThreadIdentityKey,
   type EffectId,
   type EffectRecord,
@@ -21,6 +24,7 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
 import type { EffectExecutor } from "./EffectExecutor.ts";
 import { reviewWorkerTitle, shortWorkerName } from "./actionTitles.ts";
+import { resolveServerActionLocale } from "./conversationLocale.ts";
 import { isAutomationPausedError } from "../AutomationDispatches.ts";
 import { WorkerJobPausedError } from "./WorkerJobs.ts";
 
@@ -314,8 +318,11 @@ export class ReviewLoop {
       );
     const existing = this.store.actions.findActionByDedupeKey(dedupeKey);
     if (existing) return existing;
-    const delayed = cause === "timeout";
-    const step = cause === "launch" ? "the reviewer started" : "the worker received the findings";
+    const locale = resolveServerActionLocale(this.store, {
+      spaceId: meta.spaceId,
+      primaryTexts: [meta.workTitle],
+    });
+    const copy = reviewAttentionCopy(cause, meta.round, locale);
     return this.store.actions.upsertAction("system:review_loop", {
       spaceId: meta.spaceId,
       environmentId: meta.workEnvironmentId,
@@ -323,14 +330,12 @@ export class ReviewLoop {
       source: "engine",
       sourceRef: null,
       dedupeKey,
-      ask: delayed ? "Inspect the delayed worker review" : "Check the worker review",
-      summary: delayed
-        ? "No review verdict arrived within an hour. Check the original changes before continuing."
-        : `Echo couldn't confirm whether ${step} in round ${meta.round}. Check the worker and its changes before retrying. Echo won't repeat the command automatically.`,
+      ask: copy.ask,
+      summary: copy.summary,
       kind: "review",
       rank: 14,
       checkId: null,
-      options: [{ id: "approve_review", label: "I reviewed the changes" }],
+      options: copy.options,
       steps: [],
       recommendation: null,
       evidence: [],
@@ -610,11 +615,16 @@ export class ReviewLoop {
     if (!live?.reviewEnabled) return skipped(round);
     const effectiveLimit = minRoundLimit(limit, live.reviewMaxRounds);
     if (effectiveLimit !== null && round >= effectiveLimit) {
+      const locale = resolveServerActionLocale(this.store, {
+        spaceId,
+        primaryTexts: [workTitle],
+      });
       const action = this.openHumanReviewAction(
         { ...meta, round },
         diff,
-        "Reached maximum automated review rounds.",
+        reviewOutcomeSummaryCopy("max_rounds", round, locale),
         false,
+        locale,
       );
       return { state: "ready_for_human", action, round };
     }
@@ -765,15 +775,19 @@ export class ReviewLoop {
       return this.reconcile(operationId, reviewed, followUp.effect);
     }
 
+    const locale = resolveServerActionLocale(this.store, {
+      spaceId: meta.spaceId,
+      primaryTexts: [meta.workTitle],
+    });
     const summary = changed
-      ? "The worker changes differ from the original review. Check the updated diff before continuing."
+      ? reviewOutcomeSummaryCopy("changed", meta.round, locale)
       : clean
-        ? `Passed automated review after ${meta.round} round${meta.round === 1 ? "" : "s"}. Ready for your review.`
+        ? reviewOutcomeSummaryCopy("clean", meta.round, locale)
         : invalid
-          ? `Automated review round ${meta.round} did not produce a clean verdict. Please review the changes directly.`
-          : `Completed ${meta.round} automated review rounds with remaining notes:\n\n${reply.slice(0, 1200)}`;
+          ? reviewOutcomeSummaryCopy("invalid", meta.round, locale)
+          : reviewOutcomeSummaryCopy("notes", meta.round, locale, reply.slice(0, 1200));
     return this.store.atomic(() => {
-      const action = this.openHumanReviewAction(meta, diff, summary, clean);
+      const action = this.openHumanReviewAction(meta, diff, summary, clean, locale);
       this.finish(
         reviewed,
         changed ? "changed" : clean ? "clean" : invalid ? "incomplete" : "needs_review",
@@ -787,6 +801,10 @@ export class ReviewLoop {
     diff: GatewayDiffSnapshot,
     summary: string,
     clean: boolean,
+    locale = resolveServerActionLocale(this.store, {
+      spaceId: meta.spaceId,
+      primaryTexts: [meta.workTitle],
+    }),
   ): Action {
     const {
       spaceId,
@@ -827,6 +845,13 @@ export class ReviewLoop {
 
     const branchLabel = workerThreadTitle(diff.fromBranch, threadId);
     const links = this.store.goals.listOwnedWorkLinks(environmentId, threadId);
+    const copy = humanReviewCopy(
+      branchLabel,
+      reviewWorkerTitle(workTitle, locale),
+      summary,
+      clean,
+      locale,
+    );
     return this.store.actions.upsertAction("system:review_loop", {
       spaceId,
       checkId: links.length === 1 ? links[0]!.checkId : null,
@@ -837,16 +862,9 @@ export class ReviewLoop {
       dedupeKey,
       kind: "review",
       rank: 20,
-      ask: branchLabel ? `Review changes from ${branchLabel}` : reviewWorkerTitle(workTitle),
-      summary,
-      options: [
-        { id: "approve_review", label: "Looks good, mark reviewed", recommended: clean },
-        {
-          id: "request_changes",
-          label: "Send follow-up changes",
-          replyTemplate: "Please update the implementation based on my notes.",
-        },
-      ],
+      ask: copy.ask,
+      summary: copy.summary,
+      options: copy.options,
       steps: [],
       recommendation: clean
         ? {
