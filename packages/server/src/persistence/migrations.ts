@@ -662,6 +662,31 @@ export const ECHO_MIGRATIONS: ReadonlyArray<EchoMigration> = [
       ALTER TABLE action ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 24,
+    name: "024_delivery_plans",
+    sql: `
+      ALTER TABLE action ADD COLUMN conversation_locale TEXT;
+      CREATE TABLE conversation_language(scope TEXT PRIMARY KEY, locale TEXT NOT NULL);
+      CREATE TABLE worker_dispatch_attempt (
+        effect_id TEXT PRIMARY KEY, target_revision TEXT, thread_id TEXT, attempted_at TEXT NOT NULL
+      );
+      CREATE TABLE plan_step (
+        space_id TEXT NOT NULL, request_id TEXT NOT NULL, step_id TEXT NOT NULL,
+        spec_json TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL,
+        route TEXT, reference TEXT, detail TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY(space_id, request_id, step_id)
+      );
+      CREATE TABLE plan_attempt (
+        id INTEGER PRIMARY KEY, space_id TEXT NOT NULL, request_id TEXT NOT NULL, step_id TEXT NOT NULL,
+        digest TEXT NOT NULL, route TEXT NOT NULL, actor TEXT NOT NULL, status TEXT NOT NULL,
+        reference TEXT, started_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX delivery_attempts_by_step ON plan_attempt(space_id, request_id, step_id, id);
+      CREATE UNIQUE INDEX verified_delivery_reference ON plan_step(space_id,reference)
+        WHERE reference IS NOT NULL AND status = 'verified';
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = ECHO_MIGRATIONS[ECHO_MIGRATIONS.length - 1]!.version;

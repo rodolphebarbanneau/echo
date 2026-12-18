@@ -22,6 +22,12 @@ If automatic updates are unavailable, [download and verify the installer](/docs/
 
 For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
 
+## Upgrading to Alpha 22
+
+Alpha 22 updates the workspace database from schema 23 to 24. It stores the conversation language, tracks delivery attempts and keeps verified results across restarts. To return to Alpha 21, restore the backup you made before the update.
+
+Older requests may lack evidence of whether a worker received a command. Check the original thread before retrying. Opening a legacy launch notice or checking a Project never sends the request again. For public GitHub drafts that you already posted, use the account and duplicate check to verify matching issues and clear the corresponding reviews.
+
 ## Upgrading to Alpha 21
 
 Alpha 21 keeps the database at schema 23. Back up your workspace and update the host and clients together. Reload open browser tabs so the controls for project checks and decisions match the host.

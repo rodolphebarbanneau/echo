@@ -10,12 +10,19 @@ import {
   parsePublicGitHubIssueUrl,
   parsePublicGitHubRepository,
   readIssueDraft,
+  readIssueDrafts,
+  issueDeliveryLinks,
+  recordedIssueLinks,
   sanitizePublicIssueText,
   type Action,
   type IssueDraftDuplicate,
   type PublicGitHubRepository,
 } from "@echo/contracts";
-import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
+import { prepareIssuePlan, issueProgress } from "../engine/IssueDelivery.ts";
+import {
+  confirmedConversationLocale,
+  recordConversationLocale,
+} from "../engine/conversationLocale.ts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import { nowIso } from "../time.ts";
 import {
@@ -88,11 +95,41 @@ function parsePossibleDuplicates(
 function existingDraftOutcome(action: Action, repository: PublicGitHubRepository) {
   const draft = readIssueDraft(action);
   const receipt = draft?.publication;
+  const deliveries = issueDeliveryLinks(action);
+  const records = recordedIssueLinks(action);
+  const manual = records.filter((r) => !deliveries.some((d) => d.index === r.index));
+  if (records.length) {
+    const total = readIssueDrafts(action).length;
+    return {
+      actionId: action.id,
+      actionPath: "/echo/actions/" + action.id,
+      status: action.status,
+      repository: repository.canonical,
+      outcome:
+        deliveries.length === total
+          ? "already_published"
+          : manual.length > 0 && records.length === total
+            ? "already_recorded"
+            : action.status === "resolved" || action.status === "dismissed"
+              ? "already_closed"
+              : deliveries.length
+                ? "partially_published"
+                : "partially_recorded",
+      posted: deliveries.length === total ? true : null,
+      verified: deliveries,
+      manual,
+      remaining: total - records.length,
+      reason:
+        "See verified deliveries and user-provided links separately. Do not publish a recorded item again.",
+      total,
+    };
+  }
   const actionPath = `/echo/actions/${encodeURIComponent(action.id)}`;
   if (receipt?.status === "confirmed") {
     return {
-      outcome: "already_published" as const,
-      posted: true,
+      outcome: "already_recorded" as const,
+      posted: null,
+      evidence: "user_confirmation",
       actionId: action.id,
       actionPath,
       status: action.status,
@@ -104,7 +141,7 @@ function existingDraftOutcome(action: Action, repository: PublicGitHubRepository
       ...(receipt.reason ? { verificationReason: receipt.reason } : {}),
       reason:
         receipt.verification === "verified"
-          ? "This issue draft was already confirmed and verified as published. Do not create a duplicate issue."
+          ? "The user confirmed this link. GitHub verified the issue exists, not its author or content. Do not create a duplicate issue."
           : "This issue draft was already confirmed as published by the user (anonymous verification unavailable). Do not create a duplicate issue without checking.",
     };
   }
@@ -126,7 +163,7 @@ function existingDraftOutcome(action: Action, repository: PublicGitHubRepository
   }
   return {
     outcome: "already_closed" as const,
-    posted: false,
+    posted: null,
     actionId: action.id,
     actionPath,
     status: action.status,
@@ -141,27 +178,43 @@ function matchesDraftContent(
   repository: PublicGitHubRepository,
   title: string,
   body: string,
+  more: readonly { title: string; body: string }[],
 ): boolean {
   const existing = readIssueDraft(action);
   return (
     existing !== null &&
     existing.repository.canonical.toLowerCase() === repository.canonical.toLowerCase() &&
     existing.title === title &&
-    existing.body === body
+    existing.body === body &&
+    canonicalJson(
+      readIssueDrafts(action)
+        .slice(1)
+        .map(({ title, body }) => ({ title, body })),
+    ) === canonicalJson(more)
   );
 }
 
-export function issueDraftReplayOutcome(action: Action) {
+export function issueDraftReplayOutcome(action: Action, store: ToolServices["store"]) {
   const repository = action.sourceRef ? parsePublicGitHubRepository(action.sourceRef) : null;
   if (!repository) {
     throw new Error("This issue draft is no longer available.");
   }
-  return existingDraftOutcome(action, repository);
+  const progress = issueProgress(store, action);
+  return {
+    ...existingDraftOutcome(action, repository),
+    ...(progress.uncertain.length
+      ? {
+          posted: null,
+          reason: "Delivery is uncertain. Check the original GitHub result before any retry.",
+        }
+      : {}),
+    issueProgress: progress,
+  };
 }
 
-export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
+export function createIssueDraftTools({ store, threads }: Pick<ToolServices, "store" | "threads">) {
   return {
-    echo_prepare_issue({ binding, args, commit }) {
+    async echo_prepare_issue({ binding, args, commit, activeRunId, activeWake }) {
       const scopeId = requireSpaceScope(binding);
       if (store.getSpace(scopeId)?.status !== "active") {
         throw new Error(`Scope violation: Space "${scopeId}" is not active.`);
@@ -205,7 +258,35 @@ export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
         args.possibleDuplicates,
         repository,
       );
-      const redacted = safeTitle.redacted || safeBody.redacted || duplicateRedacted;
+      let redacted = safeTitle.redacted || safeBody.redacted || duplicateRedacted;
+      const more: { title: string; body: string }[] = [];
+      const seen = new Set([canonicalJson([safeTitle.text, safeBody.text])]);
+      if (args.additionalDrafts !== undefined) {
+        if (!Array.isArray(args.additionalDrafts) || args.additionalDrafts.length > 19)
+          throw new Error("Provide up to 19 additional drafts.");
+        for (const raw of args.additionalDrafts) {
+          if (
+            !raw ||
+            typeof raw !== "object" ||
+            Object.keys(raw).some((k) => k !== "title" && k !== "body")
+          )
+            throw new Error("Each draft needs its title and body for the same repository.");
+          const title = sanitizePublicIssueText(requireNonEmptyString(raw, "title"), {
+            singleLine: true,
+            maxChars: ISSUE_DRAFT_TITLE_MAX_CHARS,
+          });
+          const body = sanitizePublicIssueText(requireNonEmptyString(raw, "body"), {
+            singleLine: false,
+            maxChars: ISSUE_DRAFT_BODY_MAX_CHARS,
+          });
+          if (!title.ok || !body.ok) throw new Error("Check the draft lengths.");
+          const key = canonicalJson([title.text, body.text]);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          more.push({ title: title.text, body: body.text });
+          redacted ||= title.redacted || body.redacted;
+        }
+      }
 
       let idempotencyKey = "";
       if (args.idempotencyKey !== undefined) {
@@ -217,13 +298,20 @@ export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
           repository: repository.canonical.toLowerCase(),
           title: safeTitle.text,
           body: safeBody.text,
+          ...(more.length ? { more } : {}),
         }),
       );
       const dedupeKey = idempotencyKey
         ? `${ISSUE_DRAFT_DEDUPE_PREFIX}${scopeId}:key:${sha256Hex(idempotencyKey)}`
         : `${ISSUE_DRAFT_DEDUPE_PREFIX}${scopeId}:content:${contentDigest}`;
 
+      const nativeLocale =
+        activeRunId && !activeWake && binding.session?.readUserLocale
+          ? await binding.session.readUserLocale(activeRunId).catch(() => null)
+          : null;
       return commit(() => {
+        if (binding.session && threads.resolveMcpToken(binding.token) !== binding)
+          throw new Error("This Echo provider session is inactive. Start a new turn.");
         if (store.getSpace(scopeId)?.status !== "active") {
           throw new Error(`Scope violation: Space "${scopeId}" is not active.`);
         }
@@ -232,39 +320,45 @@ export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
         if (existingByKey) {
           if (
             existingByKey.spaceId !== scopeId ||
-            !matchesDraftContent(existingByKey, repository, safeTitle.text, safeBody.text)
+            !matchesDraftContent(existingByKey, repository, safeTitle.text, safeBody.text, more)
           ) {
             throw new Error(
               `Idempotency key already belongs to a saved issue draft (Action "${existingByKey.id}"). Saved drafts cannot be overwritten; use a new idempotencyKey for a distinct draft.`,
             );
           }
-          return existingDraftOutcome(existingByKey, repository);
+          return issueDraftReplayOutcome(existingByKey, store);
         }
 
         const existingMatching = store.actions
           .listActions({ spaceId: scopeId })
           .find((candidate) => {
             if (!isIssueDraftAction(candidate)) return false;
-            if (!matchesDraftContent(candidate, repository, safeTitle.text, safeBody.text)) {
+            if (candidate.sourceRef?.toLowerCase() !== repository.canonical.toLowerCase())
               return false;
-            }
-            const receipt = readIssueDraft(candidate)?.publication;
-            return (
-              candidate.status === "open" ||
-              candidate.status === "snoozed" ||
-              receipt?.status === "confirmed"
+            const drafts = readIssueDrafts(candidate);
+            const recorded = recordedIssueLinks(candidate);
+            const pending = candidate.status === "open" || candidate.status === "snoozed";
+            const requested = [{ title: safeTitle.text, body: safeBody.text }, ...more];
+            return requested.every((r) =>
+              drafts.some(
+                (d) =>
+                  d.title === r.title &&
+                  d.body === r.body &&
+                  (pending ||
+                    recorded.some((link) => link.index === d.index) ||
+                    (drafts.length === 1 && d.publication?.status === "confirmed")),
+              ),
             );
           });
         if (existingMatching) {
-          return existingDraftOutcome(existingMatching, repository);
+          return issueDraftReplayOutcome(existingMatching, store);
         }
 
-        const locale = resolveServerActionLocale(store, {
-          spaceId: scopeId,
-          primaryTexts: [safeTitle.text, safeBody.text],
-          preferLiveConversation: true,
-        });
-        const copy = issueDraftActionCopy(repository, locale);
+        const conversationLocale = nativeLocale
+          ? recordConversationLocale(store, scopeId, nativeLocale)
+          : confirmedConversationLocale(store, scopeId);
+        const locale = conversationLocale ?? "en";
+        const copy = issueDraftActionCopy(repository, locale, 1 + more.length);
         const evidence = issueDraftEvidenceBlocks({
           repository,
           title: safeTitle.text,
@@ -285,12 +379,21 @@ export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
           dedupeKey,
           kind: "review",
           rank: 18,
+          ...(conversationLocale ? { conversationLocale } : {}),
           ask: copy.ask,
           summary: copy.summary,
           options: [...copy.options],
           steps: [],
           recommendation: null,
-          evidence: [...evidence],
+          evidence: [
+            ...evidence,
+            ...more.map(({ title, body }) => ({
+              kind: "excerpt" as const,
+              title,
+              markdown: body,
+              provenance: { source: "orchestrator" as const, readAt: nowIso() },
+            })),
+          ],
           effect: null,
           status: "open",
           snoozedUntil: null,
@@ -300,6 +403,7 @@ export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
           resolvedAt: null,
         });
 
+        prepareIssuePlan(store, action);
         return {
           outcome: "needs_user_publication" as const,
           posted: false,
@@ -312,7 +416,7 @@ export function createIssueDraftTools({ store }: Pick<ToolServices, "store">) {
           redacted,
           possibleDuplicates: duplicates,
           reason:
-            "Prepared redacted public GitHub issue draft for explicit human review and publication. Echo never posts automatically. Wait for the user to post on GitHub and confirm the published public issue URL or cancel.",
+            "Prepared redacted public GitHub issue draft for explicit human review and publication. Echo never posts automatically. Review the selection in Echo, record existing publications, or publish manually.",
         };
       });
     },

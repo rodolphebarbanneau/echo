@@ -91,7 +91,8 @@
     "overlay/patches/16-execution-roles.patch",
     "overlay/patches/17-supervised-browser.patch",
     "overlay/patches/18-machine-settings.patch",
-    "overlay/patches/20-device-renewal.patch"
+    "overlay/patches/20-device-renewal.patch",
+    "overlay/patches/21-passive-git.patch"
   ],
   "packageDependencies": {
     "apps/desktop/package.json": {},

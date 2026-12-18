@@ -226,6 +226,8 @@ export const Action = Schema.Struct({
   dedupeKey: TrimmedNonEmptyString,
   kind: ActionKind,
   rank: Schema.Int,
+  // Supplied only for confirmed conversation language, never for a generated fallback.
+  conversationLocale: Schema.optionalKey(Schema.Literals(["en", "fr"])),
   ask: TrimmedNonEmptyString,
   summary: Schema.String,
   options: Schema.Array(ActionOption),
@@ -345,6 +347,25 @@ export function isTerminalRecovery(action: Action): boolean {
   return isResolvedRecovery(action) || (action.status === "dismissed" && isRouteRecovery(action));
 }
 
+/** Live report details only. Do not copy these into Actions or notification text. */
+export const RecoveryItemPreview = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  kind: Schema.Literals(["task", "blocker", "decision", "review"]),
+  context: Schema.Literals(["reported", "possible_example", "inferred", "observation"]),
+  correction: Schema.optionalKey(
+    Schema.Struct({
+      excerpt: Schema.String,
+      proposedReason: Schema.optionalKey(Schema.String),
+      blockedBy: Schema.optionalKey(
+        Schema.Literals(["operation", "decision", "run", "dependency", "ambiguous"]),
+      ),
+      prerequisites: Schema.Array(Schema.String),
+      dependents: Schema.Array(Schema.String),
+    }),
+  ),
+});
+export type RecoveryItemPreview = typeof RecoveryItemPreview.Type;
+
 /** Full recovery details are permission-checked at read time, outside the Action feed. */
 export const RecoveryPage = Schema.Struct({
   version: TrimmedNonEmptyString,
@@ -363,6 +384,14 @@ export const RecoveryPage = Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
       items: Schema.Array(Schema.String),
       summary: Schema.String,
+      previews: Schema.optionalKey(Schema.Array(RecoveryItemPreview)),
+      correctionSource: Schema.optionalKey(
+        Schema.Struct({
+          resultId: TrimmedNonEmptyString,
+          revision: NonNegativeInt,
+          assignmentRevision: NonNegativeInt,
+        }),
+      ),
     }),
   ),
   next: Schema.NullOr(NonNegativeInt),

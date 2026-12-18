@@ -1,7 +1,11 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The native Git bridge and socket transport use Node paths, processes and hashes.
 // oxlint-disable effecttsgo/global-timers -- The native WebSocket promise cancels its deadline when the socket settles.
 // oxlint-disable effecttsgo/global-fetch -- The pairing and session token transport uses the host fetch API and AbortSignal.
-import { AutomationPausedError, isNativeDenial } from "../AutomationDispatches.ts";
+import {
+  AutomationPausedError,
+  isAutomationPausedError,
+  isNativeDenial,
+} from "../AutomationDispatches.ts";
 import { requireAssistanceTarget } from "../engine/ActionProposals.ts";
 import {
   SUPERVISED_BROWSER_UNAVAILABLE,
@@ -76,7 +80,12 @@ import {
   WorkerModelConfigurationError,
 } from "./workerModel.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
-import { MachineRequestError, WakeNotDeliveredError } from "./T3Gateway.ts";
+import {
+  MachineRequestError,
+  WakeNotDeliveredError,
+  WorkerNotDeliveredError,
+  type WorkerCommand,
+} from "./T3Gateway.ts";
 import type {
   CheckoutGuard,
   GatewayDeletionProbe,
@@ -442,6 +451,7 @@ export class T3GatewayLive implements T3Gateway {
     permission: typeof AuthOrchestrationOperateScope | typeof AuthOrchestrationReadScope,
     spaceId?: SpaceId | null,
     optionalScope?: MachineOptionalScope,
+    allowUnassignedDiscovery = false,
   ) {
     const { environmentId, threadId } = target;
     const session = this.store.fleet.getEnvironment(environmentId);
@@ -452,6 +462,11 @@ export class T3GatewayLive implements T3Gateway {
       const current = this.store.fleet.getEnvironment(environmentId);
       const assignment = threadId && this.store.getThreadAssignment(environmentId, threadId);
       const managed = threadId && this.store.getManagedThread(environmentId, threadId);
+      const provisional =
+        allowUnassignedDiscovery &&
+        permission === AuthOrchestrationReadScope &&
+        assignment?.source === "discovery" &&
+        assignment.spaceId === null;
       if (
         !session ||
         session.status !== "connected" ||
@@ -460,7 +475,7 @@ export class T3GatewayLive implements T3Gateway {
         current.endpointUrl !== session.endpointUrl ||
         current.sessionSecretRef !== session.sessionSecretRef ||
         assignment?.revision !== owner?.revision ||
-        (assignment && assignment.spaceId !== scope) ||
+        (assignment && assignment.spaceId !== scope && !provisional) ||
         managed?.managed !== worker?.managed ||
         managed?.purpose !== worker?.purpose ||
         (scope && this.store.getSpace(scope)?.status !== "active") ||
@@ -2209,6 +2224,87 @@ export class T3GatewayLive implements T3Gateway {
     });
   }
 
+  async readWorkerCommand(
+    spaceId: SpaceId,
+    effect: WorkerCommand,
+    commandId: string,
+    threadId: ThreadId,
+  ) {
+    if (effect.kind === "send_message" && effect.threadId !== threadId) return null;
+    const { environmentId } = effect;
+    const helperProject = ("echo_helper_" + spaceId) as ProjectId;
+    const managed =
+      effect.kind === "send_message" && this.store.getManagedThread(environmentId, threadId);
+    // Isolated helpers intentionally have no Project link. Bind their reads to
+    // the same supervised Master workspace as the original dispatch.
+    const isolated =
+      environmentId === this.host.masterEnvironmentId &&
+      (effect.kind === "launch_thread"
+        ? effect.projectId === helperProject &&
+          effect.purpose === "helper" &&
+          effect.runtimeMode === "approval-required" &&
+          !effect.useWorktree &&
+          !effect.baseBranch
+        : managed &&
+          managed.managed &&
+          managed.launchedByEcho &&
+          managed.purpose === "helper" &&
+          managed.spaceId === spaceId &&
+          this.store.getThreadAssignment(environmentId, threadId)?.spaceId === spaceId &&
+          !this.store.listSpaceProjects(spaceId).length);
+    const projectId = isolated
+      ? helperProject
+      : effect.kind === "launch_thread"
+        ? effect.projectId
+        : undefined;
+    const guard = this.guardTarget(
+      { environmentId, threadId, ...(!isolated && projectId && { projectId }) },
+      AuthOrchestrationReadScope,
+      spaceId,
+      undefined,
+      effect.kind === "launch_thread",
+    );
+    const ensureCurrent = (project?: ProjectId | null) => {
+      if (isolated) requireAssistanceTarget(this.store, spaceId, environmentId, helperProject);
+      guard(isolated ? null : project);
+    };
+    ensureCurrent();
+    const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
+    const messageId = "msg_" + commandId;
+    const text = effect.kind === "send_message" ? effect.message : effect.prompt;
+    // Never use the latest run or text alone as evidence. Positive matches
+    // require the original native message ID on this exact thread.
+    for (const full of [false, true]) {
+      ensureCurrent();
+      const { projection, thread, hasMoreHistory } = await this.remoteProjection(
+        endpointUrl,
+        token,
+        threadId,
+        full,
+        projectId,
+      );
+      const identity = nativeIdentity(environmentId, thread);
+      if (!identity || thread.archivedAt != null) return null;
+      if (isolated && (thread.runtimeMode !== "approval-required" || thread.worktreePath !== null))
+        return null;
+      ensureCurrent(identity.projectId);
+      const messages = Array.isArray(projection.messages)
+        ? projection.messages.filter((m) => m?.id === messageId)
+        : [];
+      const runs = Array.isArray(projection.runs)
+        ? projection.runs.filter((run) => run?.userMessageId === messageId)
+        : [];
+      if (messages.length > 1 || runs.length > 1) return null;
+      if (messages.length === 1 && (messages[0].role !== "user" || messages[0].text !== text))
+        return null;
+      const { runId } = launchedWorkerRun({ runs }, messageId);
+      if (runId && messages[0]?.runId && messages[0].runId !== runId) return null;
+      if (runId || messages.length === 1) return { threadId, ...(runId && { runId }) };
+      if (!hasMoreHistory) break;
+    }
+    return null;
+  }
+
   async executeEffect(
     effect: EffectPayload,
     t3CommandId: string,
@@ -2216,6 +2312,45 @@ export class T3GatewayLive implements T3Gateway {
     spaceId?: SpaceId | null,
     denialPauseId?: string | null,
     ensureCheckout?: CheckoutGuard,
+    targetThreadId?: ThreadId,
+  ) {
+    let submitted = false;
+    try {
+      return await this.executeNativeEffect(
+        effect,
+        t3CommandId,
+        workerModel,
+        spaceId,
+        denialPauseId,
+        ensureCheckout,
+        targetThreadId,
+        () => {
+          submitted = true;
+        },
+      );
+    } catch (error) {
+      if (
+        !targetThreadId ||
+        submitted ||
+        isAutomationPausedError(error) ||
+        is(WorkerModelConfigurationError)(error)
+      )
+        throw error;
+      throw new WorkerNotDeliveredError({
+        message: error instanceof Error ? error.message : "The worker command could not be sent.",
+      });
+    }
+  }
+
+  private async executeNativeEffect(
+    effect: EffectPayload,
+    t3CommandId: string,
+    workerModel: ModelSelection | null | undefined,
+    spaceId: SpaceId | null | undefined,
+    denialPauseId: string | null | undefined,
+    ensureCheckout: CheckoutGuard | undefined,
+    targetThreadId: ThreadId | undefined,
+    submitted: () => void,
   ): Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }> {
     const ensureRunning: CheckoutGuard = (project) => {
       ensureCheckout?.(project);
@@ -2263,10 +2398,20 @@ export class T3GatewayLive implements T3Gateway {
         }
       }
       const model = reviewSpaceId ? await this.inheritedReviewModel(reviewSpaceId) : workerModel;
-      return this.host.executeMasterEffect(effect, t3CommandId, model, (project) => {
-        ensureRunning(project);
-        guard?.();
-      });
+      // Older hosts have no explicit pre-send hook. Conservatively treat a
+      // failure after entering such a host as possible acceptance.
+      if (!this.host.checksBeforeWorkerDispatch) submitted();
+      return this.host.executeMasterEffect(
+        effect,
+        t3CommandId,
+        model,
+        (project) => {
+          ensureRunning(project);
+          guard?.();
+          submitted();
+        },
+        targetThreadId,
+      );
     }
 
     const writesSourceControl = effectClassOf(effect.kind) !== "steer";
@@ -2453,7 +2598,12 @@ export class T3GatewayLive implements T3Gateway {
             attachments: [],
             ...workerDelivery(effect, hasActiveRun, supported),
           },
-          { beforeSend: () => ensureCurrent(projection.projectId) },
+          {
+            beforeSend: () => {
+              ensureCurrent(projection.projectId);
+              submitted();
+            },
+          },
         );
         if (receipt?.runId) return { threadId: effect.threadId, runId: receipt.runId };
         // Stock T3 only returns a sequence number. A read miss after acceptance is not a
@@ -2485,6 +2635,7 @@ export class T3GatewayLive implements T3Gateway {
           : undefined;
         if (assistanceId && !supportsRemoteLaunch(config, "echoSupervisedBrowserV1"))
           throw new Error(SUPERVISED_BROWSER_UNAVAILABLE);
+        const requestedThread = assistanceId ?? targetThreadId;
         const modelSelection = resolveWorkerModel({
           launch: effect,
           workerModel: reviewSpaceId ? await this.inheritedReviewModel(reviewSpaceId) : workerModel,
@@ -2511,7 +2662,7 @@ export class T3GatewayLive implements T3Gateway {
           ORCHESTRATION_V2_WS_METHODS.launchThread,
           {
             commandId: t3CommandId,
-            ...(assistanceId ? { threadId: assistanceId } : {}),
+            ...(requestedThread ? { threadId: requestedThread } : {}),
             creationSource: "server",
             projectId: effect.projectId,
             ...(effect.group ? { group: effect.group } : {}),
@@ -2531,13 +2682,14 @@ export class T3GatewayLive implements T3Gateway {
             beforeSend: () => {
               ensureRunning(project);
               guard();
+              submitted();
             },
           },
         );
         if (
           typeof launched?.threadId !== "string" ||
           !launched.threadId.trim() ||
-          (assistanceId && launched.threadId !== assistanceId) ||
+          (requestedThread && launched.threadId !== requestedThread) ||
           launched.projection?.thread?.id !== launched.threadId ||
           launched.projection.thread.projectId !== effect.projectId
         )

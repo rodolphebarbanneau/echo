@@ -1,5 +1,6 @@
 import "../../index.css";
 import { emptyEchoState } from "@echo/client/sync";
+import { ECHO_RPC_METHODS } from "@echo/contracts";
 import type {
   Action,
   ActionId,
@@ -114,8 +115,139 @@ function fixture() {
       </>
     );
   }
-  return { Detail, rpc, submit, refreshSnapshot };
+  return { Detail, rpc, mutate: client.mutate, submit, refreshSnapshot };
 }
+
+function correctionPage(): RecoveryPage {
+  const page = batch("pending", ["Training examples", "Navigation"]);
+  return {
+    ...page,
+    itemCount: 4,
+    reports: page.reports.map((report, index) => {
+      const text = index ? "Review restart (7)" : "Simulated API outage.";
+      return {
+        ...report,
+        correctionSource: { resultId: "result" + index, revision: 3, assignmentRevision: 7 },
+        items: [text, "Check the actual deployment."],
+        previews: [
+          {
+            itemId: "test",
+            kind: "task",
+            context: "possible_example",
+            correction: {
+              excerpt: text,
+              proposedReason: "This is a fictional example.",
+              prerequisites: [],
+              dependents: [],
+            },
+          },
+          {
+            itemId: "live",
+            kind: "blocker",
+            context: "inferred",
+            correction: {
+              excerpt: "Check the actual deployment.",
+              blockedBy: "dependency",
+              prerequisites: [],
+              dependents: ["Notify the team."],
+            },
+          },
+        ],
+      };
+    }),
+  };
+}
+
+it("reviews multiple reports together, protects live dependencies and submits only the checked corrections", async () => {
+  const { Detail, rpc, mutate, submit } = fixture();
+  rpc.mockResolvedValueOnce(correctionPage()).mockResolvedValue(batch("after", ["Remaining work"]));
+  mutate.mockResolvedValue({ corrected: 2 });
+  await using screen = await render(<Detail />);
+  await expect.element(screen.getByText("Simulated API outage.")).toBeVisible();
+  await expect.element(screen.getByText("Needed by · Notify the team.").first()).toBeVisible();
+  expect(mutate).not.toHaveBeenCalled();
+  await screen.getByRole("checkbox", { name: /Simulated API/ }).click();
+  await expect.element(screen.getByRole("button", { name: "Return for review" })).toBeDisabled();
+  await screen.getByRole("checkbox", { name: /Review restart/ }).click();
+  await screen.getByRole("button", { name: "Confirm 2 corrections" }).click();
+  await expect.element(screen.getByText("Check Remaining work")).toBeVisible();
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(mutate).toHaveBeenCalledWith(ECHO_RPC_METHODS.orchestratorDismissExtractions, {
+    spaceId: action.spaceId,
+    actionId: action.id,
+    confirmed: true,
+    recoveryVersion: "pending",
+    items: [0, 1].map((index) => ({
+      resultId: "result" + index,
+      revision: 3,
+      assignmentRevision: 7,
+      itemId: "test",
+      reason: "This is a fictional example.",
+    })),
+  });
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("drops a stale correction selection and reveals changed items after a conflict", async () => {
+  const { Detail, rpc, mutate, submit } = fixture();
+  rpc.mockResolvedValueOnce(correctionPage()).mockResolvedValue(batch("next", ["Actual change"]));
+  mutate.mockRejectedValue(new Error("conflict"));
+  await using screen = await render(<Detail />);
+  await screen.getByRole("checkbox", { name: /Review restart/ }).click();
+  await screen.getByRole("button", { name: "Confirm 1 correction" }).click();
+  await expect.element(screen.getByText("Check Actual change")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Confirm 1 correction" }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("alert"))
+    .toHaveTextContent(
+      "2 reports removed. 1 report added (“Actual change”). Review the list and choose again.",
+    );
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("shows French correction controls and a clear cancellation without posting a decision", async () => {
+  const { Detail, rpc, mutate, submit } = fixture();
+  const page = correctionPage();
+  rpc.mockResolvedValue({
+    ...page,
+    reports: page.reports.map((report) => ({
+      ...report,
+      title: "Les exemples de la démonstration",
+      summary: "Vérifiez les libellés de navigation dans ce rapport.",
+      items: ["Relancer les éléments arrêtés", "Vérifier la publication du guide."],
+      previews: report.previews?.map((preview) => ({
+        ...preview,
+        correction: {
+          ...preview.correction!,
+          excerpt: "Vérifier ce libellé de démonstration.",
+          proposedReason: "Il s’agit d’un exemple fictif.",
+        },
+      })),
+    })),
+  });
+  const previous = getClientSettings().language;
+  try {
+    await updateClientSettings({ language: "fr" });
+    await using screen = await render(<Detail />);
+    await screen
+      .getByRole("checkbox", { name: /Erreur d’extraction/ })
+      .first()
+      .click();
+    await expect
+      .element(screen.getByRole("button", { name: "Confirmer 1 correction" }))
+      .toBeVisible();
+    await screen.getByRole("button", { name: "Annuler la sélection" }).click();
+    await expect
+      .element(screen.getByRole("button", { name: "Demander un nouvel examen" }))
+      .toBeEnabled();
+    expect(mutate).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  } finally {
+    await updateClientSettings({ language: previous });
+  }
+});
 
 it("hides report text immediately when another device pauses the only linked Goal", async () => {
   const { Detail, rpc } = fixture();

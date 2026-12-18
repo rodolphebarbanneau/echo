@@ -54,7 +54,11 @@ export {
   narrowDeviceScopes,
 } from "./fleet/FleetEnrolment.ts";
 export { FleetMirror, type FleetMirrorListener } from "./fleet/FleetMirror.ts";
-export { WakeNotDeliveredError, isWakeNotDelivered } from "./fleet/T3Gateway.ts";
+export {
+  WakeNotDeliveredError,
+  WorkerNotDeliveredError,
+  isWakeNotDelivered,
+} from "./fleet/T3Gateway.ts";
 export type {
   GatewayDiffSnapshot,
   GatewayPendingRequest,

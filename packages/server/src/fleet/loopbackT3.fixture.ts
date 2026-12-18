@@ -44,6 +44,7 @@ afterEach(async () => {
 export async function startMockT3Server(
   handler: (req: RecordedRequest, res: NodeHttp.ServerResponse) => void,
   onWsRpc?: (tag: string, payload: Record<string, unknown>, reqUrl: string) => unknown,
+  dropBeforeOpen?: () => boolean,
 ): Promise<{ readonly baseUrl: string; readonly requests: Array<RecordedRequest> }> {
   const requests: Array<RecordedRequest> = [];
   const server = NodeHttp.createServer((req, res) => {
@@ -67,7 +68,7 @@ export async function startMockT3Server(
   if (onWsRpc) {
     server.on("upgrade", (req, socket: NodeNet.Socket) => {
       const key = req.headers["sec-websocket-key"];
-      if (!key) {
+      if (!key || dropBeforeOpen?.()) {
         socket.destroy();
         return;
       }

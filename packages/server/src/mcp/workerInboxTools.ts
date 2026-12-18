@@ -1,4 +1,8 @@
-import { boundedWorkerRead, readWorkerOperation } from "./WorkerOperations.ts";
+import {
+  boundedWorkerRead,
+  readWorkerOperation,
+  type WorkerOperations,
+} from "./WorkerOperations.ts";
 import type { EnvironmentId, RunId, ThreadId } from "@echo/contracts";
 import {
   isAssistanceViewDiagnostic,
@@ -23,13 +27,16 @@ import {
   type ToolHandlers,
 } from "./tools.ts";
 
-export function createWorkerInboxTools({
-  dispatcher,
-  store,
-  mirror,
-  threads,
-  gateway,
-}: Pick<ToolServices, "dispatcher" | "store" | "mirror" | "threads" | "gateway">) {
+export function createWorkerInboxTools(
+  {
+    dispatcher,
+    store,
+    mirror,
+    threads,
+    gateway,
+  }: Pick<ToolServices, "dispatcher" | "store" | "mirror" | "threads" | "gateway">,
+  operations: WorkerOperations,
+) {
   return {
     async echo_read_worker_result({ binding, args }) {
       const scope = requireSpaceScope(binding);
@@ -156,6 +163,13 @@ export function createWorkerInboxTools({
       };
     },
 
+    echo_propose_extraction_corrections({ binding, args, commit }) {
+      const spaceId = requireSpaceScope(binding);
+      if (Object.keys(args).some((key) => key !== "items"))
+        throw new Error("Provide only items for human review.");
+      return commit(() => dispatcher.inbox.proposeExtractionCorrections(spaceId, args.items));
+    },
+
     async echo_account_item({ binding, args, commit }) {
       // A coordinator's free-text reason is not evidence that the viewer is
       // usable. Probe once, outside the write transaction, only when needed.
@@ -245,7 +259,11 @@ export function createWorkerInboxTools({
       });
     },
 
-    echo_read_operation({ binding, args }) {
+    async echo_read_operation({ binding, args }) {
+      await operations.reconcile(
+        requireSpaceScope(binding),
+        requireNonEmptyString(args, "operationId"),
+      );
       const row = readWorkerOperation(
         store,
         requireSpaceScope(binding),

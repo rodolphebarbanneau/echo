@@ -2,6 +2,7 @@ import type {
   Action,
   ActionId,
   DismissExtraction,
+  DismissExtractions,
   EnvironmentId,
   FleetEvent,
   FleetEventId,
@@ -52,7 +53,12 @@ import {
   stripReportFences,
 } from "./WorkerProseContext.ts";
 import { workerProgress } from "./WorkerProgress.ts";
-import { readRecovery, recordRecovery, type RecoveryMember } from "./WorkerRecovery.ts";
+import {
+  readRecovery,
+  recordRecovery,
+  recoveryVersion,
+  type RecoveryMember,
+} from "./WorkerRecovery.ts";
 import {
   type AssistanceStatusReport,
   isAssistanceViewDiagnostic,
@@ -70,7 +76,12 @@ import {
   reportStopHistory,
 } from "./ReportDecision.ts";
 import { correctCandidates } from "./WorkerCorrections.ts";
-import { extractionOperations, extractionReviews } from "./WorkerExtraction.ts";
+import {
+  correctionCandidates,
+  extractionOperations,
+  extractionReviews,
+  recoveryPreview,
+} from "./WorkerExtraction.ts";
 import { resolveServerActionLocale } from "./conversationLocale.ts";
 import type { WakeDispatcher } from "./WakeDispatcher.ts";
 import {
@@ -973,7 +984,11 @@ export class WorkerInbox {
     });
   }
 
-  private reviewExtractions(row: ResultRow, items: ReportItem[]) {
+  private reviewExtractions(
+    row: ResultRow,
+    items: ReportItem[],
+    mode: "single" | "group" = "single",
+  ) {
     if (reportOf(row).analysis === "pending" || this.awaitingAnalysis(row) || !this.ownsSource(row))
       return null;
     const event = eventById(this.store, row.source_event_id);
@@ -987,19 +1002,140 @@ export class WorkerInbox {
       return null;
     // An operation can be created without changing the report revision.
     // Even a failed attempt belongs to execution history.
+    const operations = extractionOperations(this.store, row, (id) =>
+      this.accessiblePendingDecision(row.space_id, id),
+    );
+    // A group takes ownership before confirmation. Keep recheckable launches
+    // on their existing Actions until the user explicitly dismisses one task.
+    if (mode === "group") {
+      for (const id of this.store.pendingLaunchCheckItems(
+        row.space_id,
+        row.id,
+        row.assignment_revision,
+        row.run_id,
+      )) {
+        if (!operations.has(id)) operations.set(id, null);
+      }
+    }
     return extractionReviews(
       redactCredentials(workerReply(event)),
       items,
-      extractionOperations(this.store, row, (id) =>
-        this.accessiblePendingDecision(row.space_id, id),
-      ),
+      operations,
       row.handled_at !== null,
       (item) => this.pendingRecovery(row.space_id, item.disposition) !== null,
     );
   }
 
+  /** Used by the Space Orchestrator only to queue a review. All actual
+   * corrections go through the authenticated report-control transaction. */
+  proposeExtractionCorrections(spaceId: SpaceId, input: unknown) {
+    const candidates = correctionCandidates(input);
+    const proposals = new Map<string, Map<string, string>>();
+    const rows: ResultRow[] = [];
+    const excluded: { index: number; reason: string }[] = [];
+    const existing = new Set<ActionId>();
+    let suggested = 0;
+    for (const id of new Set(candidates.map((item) => item.resultId))) {
+      const row = this.row(spaceId, id);
+      const items = row ? itemsOf(row) : [];
+      const reviews = row && this.reviewExtractions(row, items, "group");
+      const reasons = new Map<string, string>();
+      candidates.forEach((candidate, index) => {
+        if (candidate.resultId !== id) return;
+        const { itemId, revision, reason } = candidate;
+        const review = reviews?.get(itemId);
+        const item = items.find((value) => value.id === itemId);
+        if (!row || !review || !item || row.revision !== revision || review.blockedBy) {
+          excluded.push({
+            index,
+            reason:
+              row && row.revision === revision && review
+                ? (review.blockedBy ?? "unavailable")
+                : "changed_or_unavailable",
+          });
+          return;
+        }
+        const recovery = this.pendingRecovery(spaceId, item.disposition);
+        if (recovery) existing.add(recovery);
+        if (recovery && item.disposition?.proposedCorrection) return;
+        reasons.set(itemId, cutUtf16Safe(redactCredentials(reason), 500));
+        suggested++;
+      });
+      if (row && reasons.size) {
+        proposals.set(id, reasons);
+        rows.push(row);
+      }
+    }
+    if (existing.size > 1)
+      throw new Error("Review these items in their existing separate Actions.");
+    const prior = [...existing][0];
+    const actionId = rows.length
+      ? this.groupRecovery(spaceId, rows, undefined, proposals, prior)
+      : prior;
+    return {
+      ...(actionId ? { actionId, path: `/echo/actions/${encodeURIComponent(actionId)}` } : {}),
+      suggested,
+      alreadyPending: candidates.length - suggested - excluded.length,
+      excluded,
+      corrected: 0,
+    };
+  }
+
+  /** Recheck the entire selection before writing any part of it. One
+   * per-item audit record and revision are retained, even for one click. */
+  dismissExtractions(actor: string, input: DismissExtractions) {
+    const { spaceId, actionId } = input;
+    const action = this.store.actions.getAction(actionId);
+    const conflict = (reason: string): never => {
+      throw new EchoRpcError({ code: "conflict", reason });
+    };
+    if (
+      !input.confirmed ||
+      !action ||
+      action.status !== "open" ||
+      action.spaceId !== spaceId ||
+      action.source !== "engine" ||
+      !action.dedupeKey.startsWith("worker-recovery:") ||
+      recoveryVersion(action, this.recoveryMembers(action)) !== input.recoveryVersion
+    )
+      return conflict("The reports, revision or access changed. Review the current list.");
+    const selections = new Map<string, DismissExtraction[]>();
+    for (const entry of input.items) {
+      const group = selections.get(entry.resultId) ?? [];
+      if (group.some((candidate) => candidate.itemId === entry.itemId))
+        return conflict("Select each extraction once.");
+      group.push({ ...entry, spaceId, confirmed: true });
+      selections.set(entry.resultId, group);
+    }
+    for (const [resultId, group] of selections) {
+      const row = this.row(spaceId, resultId);
+      if (!row) return conflict("An original report is no longer available.");
+      const items = itemsOf(row);
+      const reviews = this.reviewExtractions(row, items, "group");
+      for (const entry of group) {
+        const item = items.find((value) => value.id === entry.itemId);
+        const review = reviews?.get(entry.itemId);
+        if (
+          !review ||
+          row.revision !== entry.revision ||
+          row.assignment_revision !== entry.assignmentRevision ||
+          this.pendingRecovery(spaceId, item?.disposition) !== actionId
+        )
+          return conflict("The item or its source changed. Review the current list.");
+        if (review.blockedBy)
+          return conflict(`This extraction now needs separate review (${review.blockedBy}).`);
+      }
+    }
+    for (const group of selections.values())
+      group.forEach((entry, index) =>
+        this.dismissExtraction(actor, { ...entry, revision: entry.revision + index }, false),
+      );
+    this.refreshRecovery(spaceId, actionId);
+    return { corrected: input.items.length };
+  }
+
   /** Called only in the authenticated report-control transaction. */
-  dismissExtraction(actor: string, input: DismissExtraction) {
+  dismissExtraction(actor: string, input: DismissExtraction, refresh = true) {
     const { spaceId, resultId, revision, assignmentRevision, itemId } = input;
     const row = this.row(spaceId, resultId);
     const items = row ? itemsOf(row) : [];
@@ -1040,7 +1176,7 @@ export class WorkerInbox {
     }
     // Keep sibling attempts, wake receipts and all dependency edges intact.
     this.saveItems(row, updated, false, { actor, extraction: itemId });
-    if (recovery) this.refreshRecovery(spaceId, recovery);
+    if (recovery && refresh) this.refreshRecovery(spaceId, recovery);
     return { revision: revision + 1 };
   }
 
@@ -1390,7 +1526,17 @@ export class WorkerInbox {
 
   approvalSource(action: Action): WorkerApprovalSource | null {
     const op = workerApprovalTask(this.store, action);
-    if (!op?.result_id) return null;
+    return op ? this.requestSource(op) : null;
+  }
+
+  requestSource(op: {
+    space_id: SpaceId;
+    result_id: string | null;
+    item_id: string | null;
+    owner_revision: number | null;
+    prior_run_id: string | null;
+  }): WorkerApprovalSource | null {
+    if (!op.result_id) return null;
     const row = this.row(op.space_id, op.result_id);
     if (
       !row ||
@@ -2217,12 +2363,16 @@ export class WorkerInbox {
       );
       const review = linked.find((item) => item.id === "review");
       const remaining = linked.filter((item) => item.id !== "review");
+      const proposedItems = remaining
+        .filter((item) => item.disposition?.proposedCorrection)
+        .map((item) => item.id);
       return {
         resultId: row.id,
         environmentId: row.environment_id,
         threadId: row.thread_id,
         runId: row.run_id,
         assignment: row.assignment_revision,
+        ...(proposedItems.length ? { proposedItems } : {}),
         projectId: (report.projectId ?? null) as ProjectId | null,
         title: report.title,
         ...(review ? { review: review.text } : {}),
@@ -2231,10 +2381,11 @@ export class WorkerInbox {
           items.some((item) => item.userDecisions?.at(-1)?.operation === "stop")
             ? "Review the remaining observations without retrying stopped work."
             : report.summary,
-        items: remaining.map(({ id, kind, text, options, dependsOn }) => ({
+        items: remaining.map(({ id, kind, text, options, dependsOn, origin }) => ({
           id,
           kind,
           text,
+          ...(origin ? { origin } : {}),
           ...(options ? { options } : {}),
           ...(dependsOn ? { dependsOn } : {}),
         })),
@@ -2243,8 +2394,32 @@ export class WorkerInbox {
     });
   }
 
-  recoveryPage(action: Action, offset = 0) {
-    return readRecovery(this.store, action, this.recoveryMembers(action), offset);
+  recoveryPage(action: Action, offset = 0, canCorrect = false) {
+    return readRecovery(this.store, action, this.recoveryMembers(action), offset, (member) => {
+      const row = action.spaceId && this.row(action.spaceId, member.resultId);
+      if (!row) return {};
+      const items = itemsOf(row);
+      const reviews =
+        canCorrect && action.status === "open" ? this.reviewExtractions(row, items, "group") : null;
+      const linked = items.filter(
+        (item) =>
+          item.disposition?.kind === "action" &&
+          item.disposition.reference === action.id &&
+          (item.id !== "review" || !member.items.length),
+      );
+      return {
+        previews: linked.map((item) => recoveryPreview(item, items, reviews?.get(item.id))),
+        ...(reviews?.size
+          ? {
+              correctionSource: {
+                resultId: row.id,
+                revision: row.revision,
+                assignmentRevision: row.assignment_revision,
+              },
+            }
+          : {}),
+      };
+    });
   }
 
   recordRecoveryDecision(action: Action, version: unknown) {
@@ -2514,10 +2689,22 @@ export class WorkerInbox {
     spaceId: SpaceId,
     reports: readonly ResultRow[],
     previous?: Action | null,
+    additions?: ReadonlyMap<string, ReadonlySet<string>>,
+    hasProposals = false,
   ) {
+    let itemCount = 0;
     const reportTexts = reports.flatMap((row) => {
       const report = reportOf(row);
-      return [report.title, report.summary, ...itemsOf(row).map((item) => item.text)];
+      const linked = itemsOf(row).filter(
+        (item) =>
+          additions?.get(row.id)?.has(item.id) ||
+          (previous &&
+            item.disposition?.kind === "action" &&
+            item.disposition.reference === previous.id),
+      );
+      itemCount += linked.filter((item) => item.id !== "review").length || (linked.length ? 1 : 0);
+      hasProposals ||= linked.some((item) => item.disposition?.proposedCorrection);
+      return [report.title, report.summary, ...linked.map((item) => item.text)];
     });
     const locale = resolveServerActionLocale(this.store, {
       spaceId,
@@ -2525,7 +2712,7 @@ export class WorkerInbox {
       fallbackAction: previous,
       preferLiveConversation: true,
     });
-    const copy = workerRecoveryCopy(reports.length, locale);
+    const copy = workerRecoveryCopy(reports.length, locale, itemCount, hasProposals);
     return {
       checkId: null,
       environmentId: null,
@@ -2633,7 +2820,13 @@ export class WorkerInbox {
     this.routes.recover();
   }
 
-  private groupRecovery(spaceId: SpaceId, group: ResultRow[], heldFrom?: ActionId) {
+  private groupRecovery(
+    spaceId: SpaceId,
+    group: ResultRow[],
+    heldFrom?: ActionId,
+    proposals?: ReadonlyMap<string, ReadonlyMap<string, string>>,
+    existingId?: ActionId,
+  ) {
     // Consecutive runs often settle in separate polls. Append to the same
     // pending recovery without resetting a user's snooze or their chat.
     const existing = this.db
@@ -2641,10 +2834,46 @@ export class WorkerInbox {
         "SELECT id FROM action WHERE space_id=? AND source='engine' AND dedupe_key GLOB 'worker-recovery:*' AND status IN ('open','snoozed') ORDER BY rowid DESC LIMIT 1",
       )
       .get(spaceId);
-    const previous = existing && this.store.actions.getAction(existing.id as ActionId);
+    const previous = existingId
+      ? this.store.actions.getAction(existingId)
+      : existing && this.store.actions.getAction(existing.id as ActionId);
     const prior = previous ? this.recoveryRows(spaceId, previous.id) : [];
     const reports = [...new Map([...prior, ...group].map((row) => [row.id, row])).values()];
-    const update = this.recoveryDetails(spaceId, reports, previous ?? null);
+    const additions = new Map<string, Set<string>>();
+    for (const row of group) {
+      const items = itemsOf(row);
+      const proposed = proposals?.get(row.id);
+      const selected = proposed
+        ? new Set(proposed.keys())
+        : new Set(
+            (heldFrom
+              ? items.filter(
+                  (item) =>
+                    item.disposition?.kind === "action" && item.disposition.reference === heldFrom,
+                )
+              : this.actionable(row, items)
+            ).map((item) => item.id),
+          );
+      // Avoid waking again solely for the bookkeeping marker. Independent
+      // work and incomplete reports keep their own review and retry budget.
+      if (
+        proposed &&
+        completeForReview(reportOf(row)) &&
+        items.some((item) => isReviewMarker(item) && !item.disposition) &&
+        items.every(
+          (item) =>
+            isReviewMarker(item) ||
+            selected.has(item.id) ||
+            item.disposition?.kind === "extraction_error" ||
+            (previous &&
+              item.disposition?.kind === "action" &&
+              item.disposition.reference === previous.id),
+        )
+      )
+        selected.add("review");
+      additions.set(row.id, selected);
+    }
+    const update = this.recoveryDetails(spaceId, reports, previous ?? null, additions, !!proposals);
     const action = previous
       ? this.store.actions.updateAction("system:worker_report", { ...previous, ...update })
       : this.store.actions.upsertAction("system:worker_report", {
@@ -2668,31 +2897,30 @@ export class WorkerInbox {
         });
     for (const row of group) {
       const items = itemsOf(row);
-      const actionable = new Set(
-        heldFrom
-          ? items.filter(
-              (item) =>
-                item.disposition?.kind === "action" && item.disposition.reference === heldFrom,
-            )
-          : this.actionable(row, items),
-      );
+      const selected = additions.get(row.id)!;
+      const proposed = proposals?.get(row.id);
       this.saveItems(
         row,
         items.map((i) =>
-          actionable.has(i)
+          selected.has(i.id)
             ? {
                 ...i,
                 disposition: {
                   kind: "action",
-                  reason: "Coordination stalled",
+                  reason:
+                    proposed?.get(i.id) ??
+                    (proposed ? "Review proposed extraction corrections" : "Coordination stalled"),
+                  ...(proposed?.has(i.id) ? { proposedCorrection: true as const } : {}),
                   reference: action.id,
                   at: nowIso(),
                 },
               }
             : i,
         ),
+        !proposals,
       );
     }
+    return action.id;
   }
 
   route(spaceId: SpaceId, message: string, parentId?: string, options?: RouteOptions) {

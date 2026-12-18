@@ -197,11 +197,11 @@ export class DecisionDelivery {
       .prepare("UPDATE action_delivery SET state=?,updated_at=?,failure=? WHERE id=? AND state=?")
       .run(state, nowIso(), reason, row.id, row.state).changes;
   }
-  private attention(row: Delivery, cause: string) {
+  private attention(row: Delivery, cause: string, notSent = false) {
     if (!this.db.isOpen) return;
     this.store.atomic(() => {
       if (!this.update(row, "needs_attention", cause)) return;
-      finishWorkerApproval(this.store, row.id, "unknown");
+      finishWorkerApproval(this.store, row.id, notSent ? "refused" : "unknown");
       const action = this.store.actions.getAction(row.action_id);
       if (!action || !this.current(row, action)) return;
       const locale = resolveServerActionLocale(this.store, {
@@ -310,6 +310,40 @@ export class DecisionDelivery {
       )
       .run(state, threadId, revision, observed, nowIso(), row.id, row.state);
   }
+  recovered(id: EffectId) {
+    const row = this.db
+      .prepare("SELECT * FROM action_delivery WHERE id=? AND state='needs_attention'")
+      .get(id) as unknown as Delivery | undefined;
+    if (!row) return;
+    this.accepted(row);
+    const notice = this.store.actions.findActionByDedupeKey("delivery:" + id);
+    if (
+      notice?.source === "engine" &&
+      notice.sourceRef === row.action_id &&
+      (notice.status === "open" || notice.status === "snoozed")
+    ) {
+      this.store.actions.updateAction(
+        "system:delivery",
+        {
+          ...notice,
+          status: "resolved",
+          resolvedBy: "external",
+          snoozedUntil: null,
+          resolvedAt: nowIso(),
+          resolution: {
+            note:
+              resolveServerActionLocale(this.store, {
+                spaceId: notice.spaceId,
+                fallbackAction: notice,
+              }) === "fr"
+                ? "Le worker a confirmé la réception de la commande initiale."
+                : "The worker confirmed receipt of the original command.",
+          },
+        },
+        "action.resolved",
+      );
+    }
+  }
   async dispatch(id: EffectId, recover = false) {
     const pauseId = this.store.automationPause;
     if (pauseId && (recover || this.store.automationDispatches.stopping)) return;
@@ -389,6 +423,30 @@ export class DecisionDelivery {
           result.error === SUPERVISED_APPROVAL_EXPIRED)
       ) {
         this.attention(row, result.error);
+      } else if (result.notSent) {
+        // A transport failure can release the reservation only while the same
+        // approval still owns the original task. A rejected pre-send guard
+        // often means that task moved while the connection was opening.
+        const current = this.store.actions.getAction(row.action_id);
+        let retryable = false;
+        try {
+          retryable = Boolean(
+            current &&
+            this.current(row, current) &&
+            this.executor.workerApproval(current, row.payload_digest, row.id),
+          );
+        } catch {
+          // A stale or ambiguous source cannot authorize a replacement.
+        }
+        if (!retryable) {
+          this.attention(row, "The original permission or worker changed.");
+          return;
+        }
+        this.attention(
+          row,
+          "The command could not be sent. Check the connection and request a new approval.",
+          true,
+        );
       } else this.attention(row, "The worker didn’t confirm receipt.");
     } catch {
       this.attention(row, "Delivery could not be confirmed.");

@@ -232,6 +232,15 @@ export class MachineRequestError extends Schema.TaggedError<MachineRequestError>
   },
 ) {}
 
+/** Only adapters that know the command never reached their send boundary may
+ * report this. A disconnect or timeout by itself proves nothing about delivery. */
+export class WorkerNotDeliveredError extends Schema.TaggedError<WorkerNotDeliveredError>()(
+  "WorkerNotDeliveredError",
+  { message: Schema.String },
+) {}
+
+export type WorkerCommand = Extract<EffectPayload, { kind: "send_message" | "launch_thread" }>;
+
 /**
  * Raised by `sendMasterOrchestratorWake` only when the prompt provably never reached the
  * orchestrator thread. Any other failure leaves delivery unknown, and an unknown delivery is
@@ -396,7 +405,18 @@ export interface T3Gateway {
     denialPauseId?: string | null,
     /** Recheck a verified launch after asynchronous provider and connection reads. */
     ensureCheckout?: CheckoutGuard,
+    /** Journaled recovery destination. The initial message ID derives from t3CommandId. */
+    targetThreadId?: ThreadId,
   ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
+
+  /** Read an exact command at its original destination. Never submit or repeat it.
+   * Absence of a match leaves the command uncertain. */
+  readonly readWorkerCommand?: (
+    spaceId: SpaceId,
+    effect: WorkerCommand,
+    t3CommandId: string,
+    targetThreadId: ThreadId,
+  ) => Promise<{ readonly threadId: ThreadId; readonly runId?: RunId } | null>;
 
   readonly ensureMasterOrchestratorThread?: (input: {
     readonly existingThreadId: ThreadId | null;

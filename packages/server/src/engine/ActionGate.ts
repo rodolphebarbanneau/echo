@@ -24,6 +24,17 @@ export interface GateDecision {
   readonly failure?: "limit";
 }
 
+/** Apply the intent's policy before choosing a delivery route and again at dispatch.
+ * Approval is bound to the exact step digest, never to an adapter or its credentials. */
+export function evaluateDeliveryGate(
+  verdict: GateVerdict,
+  approved: boolean,
+  paused: boolean,
+): GateVerdict {
+  if (paused || verdict === "refuse") return "refuse";
+  return verdict === "allow" || approved ? "allow" : "ask";
+}
+
 /**
  * Pure deterministic policy gate.
  * Reads typed effect fields, SpacePolicy switches, and verified facts ONLY.

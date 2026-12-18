@@ -6,6 +6,7 @@ import {
   formatProviderInputTitle,
   isPublicActionStep,
   isProjectPicker,
+  isTargetGuidance,
   launchCheckOperation,
   needsDerivedProviderInputAsk,
 } from "@echo/contracts";
@@ -267,15 +268,27 @@ export class ActionStore {
     // Drop retained preflight input when the user closes the notice. A picker
     // has its own lifecycle and its checked selection is retained separately.
     const check = launchCheckOperation(a);
-    if (a.status !== "open" && a.status !== "snoozed" && check) {
+    if (
+      a.status !== "open" &&
+      a.status !== "snoozed" &&
+      (check || (isTargetGuidance(a) && a.resolvedBy === "user"))
+    ) {
       // A user cancellation is terminal, even for deterministic task keys.
       this.db
         .prepare(`UPDATE worker_operation SET project_request_json=NULL,
         response_json=CASE WHEN ?=1 THEN json_object('outcome','refused','operationId',id,
-          'blocker','cancelled','reason','The user closed the launch request. Nothing was launched. Do not retry.')
+          'blocker','cancelled','actionId',?,'launchPurpose',
+          CASE WHEN json_valid(project_request_json) THEN json_extract(project_request_json,'$.request.launch.purpose') END,
+          'reason','The user closed the launch request. Nothing was launched. Do not retry.')
           ELSE response_json END
-        WHERE id=? AND space_id=? AND state='refused' AND json_extract(response_json,'$.actionId')=?`)
-        .run(Number(a.resolvedBy === "user"), check, a.spaceId, a.id);
+        WHERE space_id=? AND tool='echo_launch_thread' AND state='refused'
+          AND json_valid(response_json) AND json_extract(response_json,'$.actionId')=?
+          AND (id=? OR (? IS NULL AND project_request_json IS NULL
+            AND json_extract(response_json,'$.blocker')=?
+            AND NOT EXISTS (SELECT 1 FROM effect_row e WHERE e.id=worker_operation.effect_id)
+            AND NOT EXISTS (SELECT 1 FROM worker_dispatch_attempt d WHERE d.effect_id=worker_operation.effect_id)
+            AND NOT EXISTS (SELECT 1 FROM worker_command_receipt r WHERE r.effect_id=worker_operation.effect_id)))`)
+        .run(Number(a.resolvedBy === "user"), a.id, a.spaceId, a.id, check, check, a.sourceRef);
     }
     this.db
       .prepare(
@@ -283,8 +296,8 @@ export class ActionStore {
           id, space_id, check_id, environment_id, thread_id, source, source_ref, dedupe_key,
           kind, rank, ask, summary, options_json, steps_json, recommendation_json, evidence_json,
           proposal_json, effect_json, payload_digest, status, snoozed_until, resolved_by, resolution_json,
-          undo_json, side_chat_thread_id, ask_history_json, created_at, resolved_at, created_revision, review_revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          undo_json, side_chat_thread_id, ask_history_json, created_at, resolved_at, created_revision, review_revision, conversation_locale
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           space_id = excluded.space_id,
           check_id = excluded.check_id,
@@ -344,6 +357,7 @@ export class ActionStore {
         a.resolvedAt,
         a.createdRevision ?? this.transactions.database.getRevision() + 1,
         a.reviewRevision ?? 0,
+        a.conversationLocale ?? null,
       );
   }
 

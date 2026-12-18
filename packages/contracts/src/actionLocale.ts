@@ -7,6 +7,11 @@ import {
   isWorkerRecovery,
 } from "./action.ts";
 import { InspectionDiagnostic } from "./inspectionDiagnostic.ts";
+import {
+  isIssueDraftAction,
+  issueDraftActionCopy,
+  parsePublicGitHubRepository,
+} from "./issueDraft.ts";
 import { launchCheckOperation, inspectionRemedy } from "./launchCheck.ts";
 import type { GoalCheck } from "./goal.ts";
 import { isManualSetupAction } from "./privateSetup.ts";
@@ -1142,6 +1147,15 @@ const WORKER_RECOVERY_SUMMARY: Record<ActionLocale, string> = {
   fr: "Des éléments signalés restent à vérifier après deux examens de l’orchestrateur sans attribution. Demander un nouvel examen renvoie ces rapports à l’orchestrateur sans relancer de commande automatiquement. Clore retire ces éléments de la file d’examen en attente sans marquer le travail comme terminé ni confirmer si une exécution a déjà eu lieu, et cette demande ne peut pas être rouverte.",
 };
 
+const CORRECTION_REVIEW_SUMMARY: Record<ActionLocale, string> = {
+  en: "The Orchestrator flagged possible extraction mistakes. Compare the excerpts and correct only the selected items. Returning sends the remaining items for review without automatically repeating commands. Closing removes them from the queue permanently without recording a correction, completing work or confirming execution.",
+  fr: "L’orchestrateur signale de possibles erreurs d’extraction. Comparez les extraits et corrigez uniquement les éléments sélectionnés. Un nouvel examen renvoie les éléments restants sans relancer automatiquement de commande. Clore les retire définitivement de la file sans enregistrer de correction, terminer de travail ni confirmer une exécution.",
+};
+
+export function isCorrectionReviewSummary(summary: string | null) {
+  return summary === CORRECTION_REVIEW_SUMMARY.en || summary === CORRECTION_REVIEW_SUMMARY.fr;
+}
+
 export function workerRecoveryCountTitle(
   itemCount: number,
   reportCount: number,
@@ -1159,8 +1173,14 @@ export function workerRecoveryCountTitle(
   return `${items} from ${reports} ${verb} review`;
 }
 
-export function workerRecoveryCopy(count: number, locale: ActionLocale, itemCount?: number | null) {
+export function workerRecoveryCopy(
+  count: number,
+  locale: ActionLocale,
+  itemCount?: number | null,
+  corrections = false,
+) {
   const hasItems = typeof itemCount === "number" && itemCount > 0;
+  const summary = corrections ? CORRECTION_REVIEW_SUMMARY[locale] : WORKER_RECOVERY_SUMMARY[locale];
   if (locale === "fr") {
     return {
       ask: hasItems
@@ -1168,7 +1188,7 @@ export function workerRecoveryCopy(count: number, locale: ActionLocale, itemCoun
         : count === 1
           ? "Réexaminer les tâches en attente d’un rapport\u00a0?"
           : `Réexaminer les tâches en attente de ${count} rapports\u00a0?`,
-      summary: WORKER_RECOVERY_SUMMARY.fr,
+      summary,
       options: [
         { id: "retry", label: "Demander un nouvel examen" },
         { id: "dismiss", label: "Clore sans nouvel examen" },
@@ -1179,7 +1199,7 @@ export function workerRecoveryCopy(count: number, locale: ActionLocale, itemCoun
     ask: hasItems
       ? workerRecoveryCountTitle(itemCount, count, "en")
       : `Review unfinished work from ${count === 1 ? "one report" : `${count} reports`}?`,
-    summary: WORKER_RECOVERY_SUMMARY.en,
+    summary,
     options: [
       { id: "retry", label: "Return for review" },
       { id: "dismiss", label: "Close without another review" },
@@ -1191,8 +1211,9 @@ export function workerRecoveryFallbackCopy(
   locale: ActionLocale,
   count?: number | null,
   itemCount?: number | null,
+  corrections = false,
 ) {
-  if (count && count > 0) return workerRecoveryCopy(count, locale, itemCount);
+  if (count && count > 0) return workerRecoveryCopy(count, locale, itemCount, corrections);
   if (locale === "fr") {
     return {
       ask: "Réexaminer les tâches en attente\u00a0?",
@@ -2042,6 +2063,8 @@ export function detectActionConversationLocale(
   extraTexts: ReadonlyArray<string | null | undefined> = [],
 ): ActionLocale | null {
   if (!action) return detectConversationLocale(extraTexts);
+  if (isIssueDraftAction(action))
+    return pinnedResolutionLocale(action) ?? action.conversationLocale ?? null;
   const pinned = pinnedResolutionLocale(action);
   if (pinned) return pinned;
   const stored = storedSystemActionLocale(action);
@@ -2319,6 +2342,25 @@ export function presentSystemActionCopy(
 ): PresentedActionCopy {
   const pinned = pinnedResolutionLocale(action);
   const effectiveLocale = pinned ?? locale;
+  if (
+    isIssueDraftAction(action) &&
+    (pinned || action.status === "open" || action.status === "snoozed")
+  ) {
+    const repo = parsePublicGitHubRepository(action.sourceRef!);
+    if (repo) {
+      const copy = issueDraftActionCopy(
+        repo,
+        effectiveLocale,
+        action.evidence.filter((b) => b.kind === "excerpt").length,
+      );
+      return {
+        ask: copy.ask,
+        summary: copy.summary,
+        optionLabel: (option) =>
+          copy.options.find((o) => o.id === option.id)?.label ?? option.label,
+      };
+    }
+  }
   const optionLabel = (option: Pick<ActionOption, "id" | "label">) =>
     localizeSystemOptionLabel(action, option, effectiveLocale, options);
 
@@ -2456,7 +2498,9 @@ export function presentSystemActionCopy(
       /^Réexaminer les tâches en attente\s*\?$/u.test(action.ask);
     return {
       ask: isGeneric ? copy.ask : action.ask,
-      summary: copy.summary,
+      summary: isCorrectionReviewSummary(action.summary)
+        ? CORRECTION_REVIEW_SUMMARY[effectiveLocale]
+        : copy.summary,
       optionLabel,
     };
   }

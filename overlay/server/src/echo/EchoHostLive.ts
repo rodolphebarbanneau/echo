@@ -1219,7 +1219,15 @@ export const makeEchoHostLive = Effect.gen(function* () {
       );
     },
 
-    executeMasterEffect: async (effect, t3CommandId, workerModel, ensureRunning) => {
+    // Both message and launch call ensureRunning immediately before submission.
+    checksBeforeWorkerDispatch: true,
+    executeMasterEffect: async (
+      effect,
+      t3CommandId,
+      workerModel,
+      ensureRunning,
+      targetThreadId,
+    ) => {
       const commandId = t3CommandId as CommandId;
       switch (effect.kind) {
         case "answer_request": {
@@ -1366,7 +1374,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
           const messageId = `msg_${t3CommandId}` as MessageId;
           const assistanceId = effect.supervisedAssistance
             ? supervisedBrowserThreadId(t3CommandId)
-            : undefined;
+            : targetThreadId;
           ensureRunning?.(projectOpt.value);
           const launched = await runPromise(
             threadLauncher.launch({
@@ -1392,7 +1400,7 @@ export const makeEchoHostLive = Effect.gen(function* () {
             }),
           );
           if (assistanceId && launched.threadId !== assistanceId)
-            throw new Error("The browser helper did not confirm the requested thread.");
+            throw new Error("The worker did not confirm the requested thread.");
           return {
             threadId: launched.threadId,
             ...launchedWorkerRun(launched.projection, messageId),

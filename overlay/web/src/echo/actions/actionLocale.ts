@@ -5,6 +5,7 @@ import {
   detectActionConversationLocale,
   detectConversationLocale,
   extractActionConversationTexts,
+  isIssueDraftAction,
   isWorkerRecovery,
   pinnedResolutionLocale,
   presentSystemActionCopy,
@@ -114,6 +115,7 @@ export function detectSpaceConversationLocale(
   for (const candidate of state.actions.values()) {
     if (candidate.spaceId !== targetSpaceId) continue;
     if (excludeActionId && candidate.id === excludeActionId) continue;
+    if (isIssueDraftAction(candidate)) continue;
     spaceActions.push(candidate);
   }
   spaceActions.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));

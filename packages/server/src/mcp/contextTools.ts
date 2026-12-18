@@ -6,6 +6,7 @@ import {
   isPrivateOrNativeAction,
   publicActionResolution,
   readIssuePublicationReceipt,
+  isIssueDraftAction,
   widgetDisplayTitle,
   type Action,
   type ActionId,
@@ -14,6 +15,7 @@ import {
   type EvidenceBlock,
 } from "@echo/contracts";
 import { wrapUntrustedWorkerOutput } from "../engine/WakePacket.ts";
+import { issueProgress } from "../engine/IssueDelivery.ts";
 import { assistanceTiming } from "../engine/ActionProposals.ts";
 import {
   MAX_MCP_RESULT_BYTES,
@@ -771,6 +773,11 @@ export function createContextTools({
               ? { reportRecovery: JSON.parse(redactCredentialsForJson(history.reportRecovery)) }
               : {}),
             ...(issuePublication ? { issuePublication } : {}),
+            ...(isIssueDraftAction(action)
+              ? {
+                  issueProgress: issueProgress(store, action),
+                }
+              : {}),
             resolution: resolution ? JSON.parse(redactCredentialsForJson(resolution)) : null,
             undo: JSON.parse(redactCredentialsForJson(action.undo)),
             createdAt: action.createdAt,

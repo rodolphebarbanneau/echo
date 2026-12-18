@@ -1175,6 +1175,32 @@ describe("echoNotificationCoordinator", () => {
     }
   });
 
+  it("keeps hydrated recovery subjects and excerpts off the desktop under rich previews", () => {
+    const h = createHarness();
+    try {
+      h.setFocused(false);
+      h.setDesktopPreview("preview");
+      h.publish([
+        makeAction("recovery-desktop", {
+          source: "engine",
+          kind: "failed",
+          dedupeKey: "worker-recovery:batch",
+          ask: "Review unfinished work in PrivateExample?",
+          summary: "PrivateExample excerpt.",
+          options: [
+            { id: "retry", label: "Return for review" },
+            { id: "dismiss", label: "Close without another review" },
+          ],
+        }),
+      ]);
+      const notice = FakeNotification.sent.at(-1)!;
+      expect(notice.title).toBe("Echo");
+      expect(notice.options.body).not.toContain("PrivateExample");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("localizes engine system asks in notifications across EN/FR app and conversation pairs while preserving provider wording", () => {
     const h = createHarness();
     try {

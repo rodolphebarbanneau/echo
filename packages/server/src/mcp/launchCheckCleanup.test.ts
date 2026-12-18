@@ -25,8 +25,14 @@ const operator = {
   scopes: [AuthOrchestrationOperateScope, AuthOrchestrationReadScope],
 };
 
-async function setup() {
-  const { engine, executed } = createMcpHarness();
+async function setup(persistent = false) {
+  const { engine, executed, restart } = createMcpHarness(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    persistent,
+  );
   await engine.start();
   const {
     store,
@@ -69,10 +75,14 @@ async function setup() {
   await expect.poll(() => read().analysis).toBe("complete");
   const tasks = read().items.filter((item) => item.kind === "task");
   const itemId = tasks[0]!.id;
-  const launch = async (idempotencyKey: string, index?: number) => {
+  const launch = async (
+    idempotencyKey: string,
+    index?: number,
+    purpose: "work" | "review" = "work",
+  ) => {
     const receipt = (await mcpServer.callTool(binding, "echo_launch_thread", {
       prompt: "Check the release",
-      purpose: "work",
+      purpose,
       idempotencyKey,
       ...(index !== undefined && { resultId, itemId: tasks[index]!.id }),
     })) as McpEffectResult;
@@ -95,10 +105,17 @@ async function setup() {
       });
       expect(executed).toEqual([]);
     }
-    return { action, check };
+    return {
+      action,
+      check,
+      key: idempotencyKey,
+      purpose,
+      taskId: index === undefined ? undefined : tasks[index]!.id,
+    };
   };
   return {
     engine,
+    restart,
     binding,
     executed,
     store,
@@ -110,6 +127,72 @@ async function setup() {
     read,
   };
 }
+
+it("keeps each legacy refusal linked to its own authorized source, without reconstructing a launch", async () => {
+  const { engine, store, launch, spaceId, assignmentRevision, executed, restart } =
+    await setup(true);
+  const first = await launch("legacy-work", 0);
+  const second = await launch("legacy-review", 1, "review");
+  const actionId = first.action().id;
+  const db = store.database.db;
+  db.prepare("UPDATE action SET dedupe_key=? WHERE id=?").run(
+    "launch-guide:" + spaceId + ":no_member:guide_legacy",
+    actionId,
+  );
+  db.prepare(
+    "UPDATE worker_operation SET response_json=json_set(response_json,'$.actionId',?) WHERE id=?",
+  ).run(actionId, launchCheckOperation(second.action()));
+  db.prepare(
+    "UPDATE worker_operation SET project_request_json=NULL WHERE json_extract(response_json,'$.actionId')=?",
+  ).run(actionId);
+  const read = () => engine.handleRpc(operator, rpc.actionsLaunchCheck, { actionId });
+  expect(await read()).toMatchObject({
+    recheck: "legacy",
+    history: expect.arrayContaining([
+      expect.objectContaining({
+        delivery: "refused",
+        source: expect.objectContaining({ threadId, task: "Fix the export." }),
+      }),
+      expect.objectContaining({
+        delivery: "refused",
+        source: expect.objectContaining({ threadId, task: "Review the release." }),
+      }),
+    ]),
+  });
+  await expect(
+    engine.handleRpc(operator, rpc.actionsRecheckLaunch, { actionId, mutationId: "legacy" }),
+  ).rejects.toMatchObject({ code: "conflict" });
+  await engine.handleRpc(operator, rpc.actionsDismiss, { actionId, mutationId: "legacy-close" });
+  expect(await read()).toMatchObject({
+    recheck: "closed",
+    history: [{ delivery: "refused" }, { delivery: "refused" }],
+  });
+  const fresh = await restart();
+  const binding = await fresh.orchestratorThreads.ensureOrchestratorWorkspace(spaceId);
+  for (const { key, taskId, purpose } of [first, second]) {
+    expect(
+      await fresh.mcpServer.callTool(binding, "echo_launch_thread", {
+        prompt: "Check the release",
+        purpose,
+        idempotencyKey: key,
+        resultId,
+        itemId: taskId,
+      }),
+    ).toMatchObject({ outcome: "refused", blocker: "cancelled", actionId });
+  }
+  const other = fresh.store.createSpace({ actor: "test", name: "Other", color: "#333" });
+  fresh.store.assignThread("test", {
+    mode: "move",
+    environmentId,
+    threadId,
+    spaceId: other.id,
+    expectedRevision: assignmentRevision,
+  });
+  expect(await fresh.handleRpc(operator, rpc.actionsLaunchCheck, { actionId })).toMatchObject({
+    history: [{ source: null }, { source: null }],
+  });
+  expect(executed).toEqual([]);
+});
 
 it.each(["move", "delete", "archive"])("retires open and snoozed checks on %s", async (event) => {
   const { store, launch, spaceId, assignmentRevision } = await setup();
@@ -222,6 +305,41 @@ it.each(["stop", "dismiss", "replace"])(
     sibling.check(false);
   },
 );
+
+it("keeps open and snoozed launch checks usable when a correction group is proposed", async () => {
+  const { engine, store, binding, launch, read, executed } = await setup();
+  const first = await launch("first", 0);
+  const sibling = await launch("sibling", 1);
+  store.actions.updateAction("test", {
+    ...sibling.action(),
+    status: "snoozed",
+    snoozedUntil: "2099-01-01T00:00:00Z",
+  });
+  const before = read();
+  const items = [first, sibling].map((check) => ({
+    resultId,
+    itemId: check.taskId!,
+    revision: before.revision,
+    reason: "Example in a walkthrough.",
+  }));
+  const proposal = await engine.mcpServer.callTool(binding, "echo_propose_extraction_corrections", {
+    items,
+  });
+  expect(proposal).toMatchObject({
+    suggested: 0,
+    excluded: [
+      { index: 0, reason: "operation" },
+      { index: 1, reason: "operation" },
+    ],
+  });
+  expect(read().revision).toBe(before.revision);
+  expect(read().items).toEqual(before.items);
+  expect(sibling.action().status).toBe("snoozed");
+  await expect(
+    engine.handleRpc(operator, rpc.actionsLaunchCheck, { actionId: first.action().id }),
+  ).resolves.toMatchObject({ recheck: "available" });
+  expect(executed).toEqual([]);
+});
 
 it("keeps live launch checks out of recovery and releases just the closed request", async () => {
   const { engine, store, inbox, launch, spaceId, itemId } = await setup();

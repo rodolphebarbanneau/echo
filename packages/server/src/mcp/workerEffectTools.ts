@@ -28,7 +28,7 @@ import {
 } from "./tools.ts";
 
 function formatEffectResult(res: {
-  readonly outcome: "executed" | "needs_approval" | "refused";
+  readonly outcome: EffectRequestResult["outcome"];
   readonly effect: { readonly id: string };
   readonly action?: { readonly id: ActionId };
   readonly threadId?: ThreadId;

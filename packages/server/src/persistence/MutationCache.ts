@@ -16,7 +16,12 @@ export class MutationCache {
     // Treat any persisted enrolment response as sensitive, even after an interrupted upgrade.
     this.db
       .prepare(
-        "UPDATE client_mutation SET response_json = '{}' WHERE method = ? AND response_json != '{}'",
+        `UPDATE client_mutation SET response_json =
+          CASE WHEN json_valid(response_json)
+            AND length(json_extract(response_json,'$.requestDigest'))=64
+            AND json_extract(response_json,'$.requestDigest') NOT GLOB '*[^0-9a-f]*'
+          THEN json_object('requestDigest', json_extract(response_json,'$.requestDigest'))
+          ELSE '{}' END WHERE method = ?`,
       )
       .run(ECHO_RPC_METHODS.fleetEnrolDevice);
   }
@@ -59,7 +64,11 @@ export class MutationCache {
       .run(
         scopedKey,
         method,
-        method === ECHO_RPC_METHODS.fleetEnrolDevice ? "{}" : JSON.stringify(response),
+        method === ECHO_RPC_METHODS.fleetEnrolDevice
+          ? JSON.stringify({
+              requestDigest: (response as { requestDigest?: string }).requestDigest,
+            })
+          : JSON.stringify(response),
         nowIso(),
       );
     this.mutationSavesSincePrune += 1;

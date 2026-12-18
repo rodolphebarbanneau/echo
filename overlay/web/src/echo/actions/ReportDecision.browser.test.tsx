@@ -856,6 +856,161 @@ it("keeps local reporting available through a disconnect and drops stale capabil
   expect(active.rpc).not.toHaveBeenCalled();
 });
 
+it("exports only a chosen workspace failure and the same reviewed observations on both paths", async () => {
+  const rpc = vi.fn().mockResolvedValue({
+    operation: "repositories",
+    diagnostic: "git_index_unreadable",
+    durationMs: 742,
+    checkedAt: GUIDE_CREATED_AT,
+    raw: "Synthetic raw error",
+    prompt: "Synthetic private request",
+  });
+  const ctx = createEchoSurfaceContext({ actions: [], rpc });
+  const surface = (selectedId: string) => (
+    <EchoSurfaceProvider value={ctx}>
+      <WorkspaceDiagnostics fr={false} selectedId={selectedId} />
+    </EchoSurfaceProvider>
+  );
+  await using screen = await render(surface(HOST_ENV_ID));
+  expect(rpc).not.toHaveBeenCalled();
+  await screen.getByText("Report a problem with Echo").click();
+  const include = screen.getByRole("checkbox", { name: /Include the last inspection failure/ });
+  await expect.element(include).toBeVisible();
+  await expect.element(screen.getByText(/git_index_unreadable/)).not.toBeInTheDocument();
+  await include.click();
+  await screen.getByText("Add observations").click();
+  await screen
+    .getByRole("textbox", { name: "What happened" })
+    .fill(
+      "Échec du premier contrôle\nC:\\Users\\Synthetic\\Documents\\repo\npassword=SensitiveString",
+    );
+  const preview = screen.getByText(/git_index_unreadable/);
+  await expect.element(preview).toBeVisible();
+  const text = preview.element().textContent;
+  expect(text).toContain("Project repository inspection");
+  expect(text).toContain("742 ms");
+  expect(text).toContain("Échec du premier contrôle");
+  expect(text).not.toMatch(/Synthetic|SensitiveString|Documents/);
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  const files: HTMLAnchorElement[] = [];
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    files.push(this);
+  });
+  try {
+    await screen.getByRole("button", { name: "Copy diagnostic" }).click();
+    expect(copy).toHaveBeenCalledExactlyOnceWith(text);
+    await screen.getByRole("button", { name: "Download Markdown report" }).click();
+    expect(download).toHaveBeenCalledOnce();
+    const url = files[0]!.href;
+    expect(await (await fetch(url)).text()).toBe(text + "\n");
+  } finally {
+    copy.mockRestore();
+    download.mockRestore();
+  }
+  await screen.rerender(surface("other-workspace"));
+  await expect.element(screen.getByText(/Open the selected workspace/)).toBeVisible();
+  const other = screen.getByText(/Steps to reproduce/);
+  expect(other.element().textContent).not.toMatch(/git_index_unreadable|742 ms|Échec/);
+  expect(rpc).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.recentInspectionFailure, {});
+});
+
+it("explains grouped historical refusals and hides recheck without a verified saved target", async () => {
+  const guide = makeGuideAction("legacy", {
+    source: "engine",
+    kind: "failed",
+    dedupeKey: "launch-guide:team:unverified:guide_legacy",
+    sourceRef: "unverified",
+    ask: "Check project",
+  });
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce({
+      recheck: "legacy",
+      request: "",
+      machines: [],
+      projects: [],
+      candidateCount: 0,
+      checkedAt: "",
+      history: ["work", "review"].map((purpose) => ({
+        entryId: purpose,
+        source: null,
+        delivery: "refused",
+        createdAt: GUIDE_CREATED_AT,
+        finishedAt: null,
+        purpose,
+      })),
+    })
+    .mockRejectedValue(new Error("Hidden details"));
+  const mutate = vi.fn();
+  const surface = (action: Action) => (
+    <EchoSurfaceProvider value={createEchoSurfaceContext({ actions: [action], rpc, mutate })}>
+      <LaunchRecovery action={action} fr={false} canOperate paused={false} />
+    </EchoSurfaceProvider>
+  );
+  await using screen = await render(surface(guide));
+  await expect.element(screen.getByText(/original project check was not saved/)).toBeVisible();
+  await expect.element(screen.getByText(/Request history · 2/)).toBeVisible();
+  await expect.element(screen.getByText(/1\. Work ·/)).toBeVisible();
+  await expect.element(screen.getByText(/2\. Review ·/)).toBeVisible();
+  const check = screen.getByRole("button", { name: "Check again" });
+  await expect.element(check).not.toBeInTheDocument();
+  await screen.rerender(
+    surface({ ...guide, dedupeKey: "launch-guide:team:unverified:check:eff_demo" }),
+  );
+  await expect.element(screen.getByText(/Check again is unavailable/)).toBeVisible();
+  await expect.element(check).not.toBeInTheDocument();
+  await expect.element(screen.getByText(/Hidden details/)).not.toBeInTheDocument();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("preserves the last specific failure on disconnect without exporting private launch details", async () => {
+  const guide = makeGuideAction("disconnected", {
+    source: "engine",
+    kind: "failed",
+    dedupeKey: "launch-guide:team:unverified:check:eff_demo",
+    sourceRef: "unverified",
+  });
+  const rpc = vi.fn().mockResolvedValue({
+    request: "Private request",
+    machines: ["Private machine"],
+    projects: ["Private project"],
+    candidateCount: 1,
+    purpose: "review",
+    recheck: "available",
+    diagnostic: "vcs_timeout",
+    durationMs: 742,
+    checkedAt: GUIDE_CREATED_AT,
+  });
+  const mutate = vi.fn();
+  const surface = (connected: boolean) => (
+    <EchoSurfaceProvider
+      value={createEchoSurfaceContext({
+        actions: [guide],
+        rpc,
+        mutate,
+        status: connected ? "connected" : "disconnected",
+      })}
+    >
+      <LaunchRecovery action={guide} fr={false} canOperate={connected} paused={false} />
+    </EchoSurfaceProvider>
+  );
+  await using screen = await render(surface(true));
+  await expect.element(screen.getByText("Review", { exact: true })).toBeVisible();
+  await screen.rerender(surface(false));
+  await screen.getByText("Report a problem with Echo").click();
+  const preview = screen.getByText(/Workspace connection unavailable/);
+  await expect.element(preview).toBeVisible();
+  expect(preview.element().textContent).toContain("vcs_timeout");
+  expect(preview.element().textContent).toContain("742 ms");
+  expect(preview.element().textContent).toContain(new Date(GUIDE_CREATED_AT).toISOString());
+  expect(preview.element().textContent).not.toMatch(/Private|unverified/);
+  await expect.element(screen.getByRole("button", { name: "Check again" })).not.toBeInTheDocument();
+  expect(rpc).toHaveBeenCalledOnce();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
 it("rechecks a launch without submitting a choice and never exports private context", async () => {
   const guide = makeGuideAction("check-project", {
     source: "engine",

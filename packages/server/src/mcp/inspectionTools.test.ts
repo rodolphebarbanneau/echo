@@ -145,6 +145,7 @@ describe("Space inspection", () => {
     const root = "C:\\work\\private-checkout";
     let ticketStatus = 200;
     let drop = false;
+    let corrupt = false;
     let missing = false;
     const { baseUrl } = await startMockT3Server(
       (request, response) => {
@@ -175,6 +176,15 @@ describe("Space inspection", () => {
       (tag, payload) => {
         expect(tag).toBe(WS_METHODS.subscribeVcsStatus);
         expect(payload).toEqual({ cwd: root, includeRemote: false, omitWorkingTreeFiles: true });
+        if (corrupt)
+          return new RpcFailure({
+            _tag: "GitCommandError",
+            operation: "GitVcsDriver.statusDetails.status",
+            detail: "Git index unreadable.",
+            exitCode: 128,
+            command: "secret-command",
+            cwd: root,
+          });
         return drop
           ? dropReply
           : new RpcFailure({
@@ -202,8 +212,31 @@ describe("Space inspection", () => {
       items: [{ role: "root", status: "unverifiable", diagnostic: "git_index_locked" }],
     });
     expect(JSON.stringify(locked)).not.toMatch(/secret|private-checkout|127\.0\.0\.1|connection/);
+    const report = () => h.engine.handleRpc(guest, methods.recentInspectionFailure, {});
+    expect(await report()).toEqual({
+      operation: "repositories",
+      diagnostic: "git_index_locked",
+      durationMs: expect.any(Number),
+      checkedAt: expect.any(String),
+    });
+    const other = await setup();
+    expect(await other.engine.handleRpc(guest, methods.recentInspectionFailure, {})).toBeNull();
+    await expect(
+      h.engine.handleRpc({ ...guest, scopes: [] }, methods.recentInspectionFailure, {}),
+    ).rejects.toMatchObject({ code: "insufficient_scope" });
+    corrupt = true;
+    const broken = await inventory();
+    expect(broken).toMatchObject({
+      status: "unverifiable",
+      diagnostic: "git_index_unreadable",
+      items: [{ role: "root", status: "unverifiable", diagnostic: "git_index_unreadable" }],
+    });
+    expect(JSON.stringify(broken)).not.toMatch(/secret|private-checkout|127\.0\.0\.1/);
+    expect(await report()).toMatchObject({ diagnostic: "git_index_unreadable" });
+    corrupt = false;
     drop = true;
     expect(await inventory()).toMatchObject({ status: "unverifiable", diagnostic: "transport" });
+    expect(await report()).toMatchObject({ diagnostic: "transport" });
     ticketStatus = 403;
     expect(await inventory()).toMatchObject({
       status: "inaccessible",
@@ -266,6 +299,17 @@ describe("Space inspection", () => {
       ],
     });
     expect(JSON.stringify(partial)).not.toContain("secret");
+    const report = () => h.engine.handleRpc(guest, methods.recentInspectionFailure, {});
+    expect(await report()).toMatchObject({ operation: "tracked_folder" });
+    const first = (await h.call("echo_list_repositories", { ...ids, limit: 1 })) as InspectionPage;
+    expect(first.nextCursor).toBeTruthy();
+    const continuation = await h.call("echo_list_repositories", {
+      ...ids,
+      limit: 1,
+      cursor: first.nextCursor,
+    });
+    expect(continuation).toMatchObject({ status: "unverifiable" });
+    expect(await report()).toMatchObject({ operation: "tracked_folder" });
     for (mode of ["denied", "relink"] as const) {
       const discarded = await inventory();
       expect(discarded).toMatchObject({

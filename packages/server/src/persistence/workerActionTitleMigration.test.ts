@@ -113,6 +113,7 @@ describe("Worker Action title upgrade", () => {
     expect(ask(result.db, "receipt")).toEqual({
       ...before,
       review_revision: 0,
+      conversation_locale: null,
       ask: "Sent a follow-up to “Réparer le déploiement”",
     });
     expect(ask(result.db, "pending")?.ask).toBe("Send a follow-up to “Réparer le déploiement”?");
@@ -195,7 +196,7 @@ describe("Worker Action title upgrade", () => {
     const result = open();
     expect(result.getRevision()).toBe(40);
     expect(result.db.prepare("SELECT * FROM action ORDER BY id").all()).toEqual(
-      before.map((row) => ({ ...row, review_revision: 0 })),
+      before.map((row) => ({ ...row, review_revision: 0, conversation_locale: null })),
     );
   });
 });

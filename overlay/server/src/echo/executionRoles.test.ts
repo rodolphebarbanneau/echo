@@ -1,4 +1,5 @@
 import type { EchoHost } from "@echo/server";
+import { orchestratorUserPrompt } from "@echo/contracts";
 import {
   MessageId,
   ProjectId,
@@ -41,6 +42,7 @@ function authorityFixture(clarificationContext?: (threadId: ThreadId) => string 
   let active = true;
   let owner = "session";
   let principal = "account";
+  const messages: object[] = [];
   const store = {
     findThread: (id: ThreadId) =>
       Effect.succeed({
@@ -53,6 +55,7 @@ function authorityFixture(clarificationContext?: (threadId: ThreadId) => string 
     getThreadRecords: (appThreadId: ThreadId) =>
       Effect.succeed({
         thread: { ...thread, id: appThreadId },
+        messages,
         providerThreads: [
           {
             id: "provider-thread",
@@ -113,6 +116,7 @@ function authorityFixture(clarificationContext?: (threadId: ThreadId) => string 
     thread,
     open,
     claims,
+    messages,
     revoked,
     changeAccount: () => {
       principal = "other-account";
@@ -130,6 +134,42 @@ function authorityFixture(clarificationContext?: (threadId: ThreadId) => string 
 }
 
 describe("Echo provider authority", () => {
+  it("uses only the active user turn for issue review language", async () => {
+    const { claims, messages, open, thread } = authorityFixture();
+    await open("session");
+    const session = claims[0]!;
+    const runId = (await session.activeRun())!;
+    const message = {
+      threadId: thread.id,
+      runId,
+      role: "user",
+      createdBy: "user",
+      text: "Please review the project and prepare an issue for the team.",
+    };
+    messages.push(
+      { ...message, runId: "older" },
+      { ...message, threadId: "other" },
+      { ...message, role: "assistant" },
+      { ...message, createdBy: "agent" },
+      { ...message, scheduledTaskId: "scheduled" },
+      { ...message, notification: { summary: "Check the report" } },
+      { ...message, text: "# Wake Update\n" + message.text },
+    );
+    expect(await session.readUserLocale!(runId)).toBeNull();
+    messages.push({
+      ...message,
+      text: orchestratorUserPrompt(
+        "Peux-tu vérifier les dernières versions du projet et préparer le signalement ?",
+        message.text,
+      ),
+    });
+    expect(await session.readUserLocale!(runId)).toBe("fr");
+    messages.push(message);
+    expect(await session.readUserLocale!(runId)).toBe("en");
+    await open("replacement");
+    expect(await session.readUserLocale!(runId)).toBeNull();
+  });
+
   it.each(["web", "mobile"] as const)(
     "adds the linked Action to the first %s question only for its current parent",
     (creationSource) => {

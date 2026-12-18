@@ -10,6 +10,7 @@ import {
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import type { ReportItem } from "./WorkerReport.ts";
+import { recoveryPreview } from "./WorkerExtraction.ts";
 
 // Keep the receipt on the host. A resolved Action can outlive a worker's
 // assignment. Even its original details require a current read grant.
@@ -20,10 +21,14 @@ export interface RecoveryMember {
   readonly runId: RunId;
   readonly projectId: ProjectId | null;
   readonly assignment: number;
+  readonly proposedItems?: readonly string[];
   readonly title: string;
   readonly summary: string;
   readonly review?: string;
-  readonly items: readonly Pick<ReportItem, "id" | "kind" | "text" | "options" | "dependsOn">[];
+  readonly items: readonly Pick<
+    ReportItem,
+    "id" | "kind" | "text" | "options" | "dependsOn" | "origin"
+  >[];
   readonly unavailable: boolean;
 }
 
@@ -34,7 +39,7 @@ function recoveryConflict() {
   });
 }
 
-function recoveryVersion(action: Action, members: readonly RecoveryMember[]) {
+export function recoveryVersion(action: Action, members: readonly RecoveryMember[]) {
   // Availability and read times can change while a reviewer is deciding.
   // Sort by stable result ID in the query, never by the latest activity.
   return sha256Hex(
@@ -42,7 +47,7 @@ function recoveryVersion(action: Action, members: readonly RecoveryMember[]) {
       action.id,
       action.spaceId,
       action.options,
-      members.map(({ unavailable: _, ...member }) => member),
+      members.map((member) => ({ ...member, unavailable: undefined })),
     ]),
   );
 }
@@ -65,6 +70,9 @@ export function readRecovery(
   action: Action,
   current: readonly RecoveryMember[],
   offset: number,
+  preview?: (
+    member: RecoveryMember,
+  ) => Pick<RecoveryPage["reports"][number], "previews" | "correctionSource">,
 ): RecoveryPage {
   const saved =
     action.status === "resolved"
@@ -117,6 +125,16 @@ export function readRecovery(
       title,
       summary,
       items: items.length ? items.map((item) => item.text) : review ? [review] : [],
+      ...(saved
+        ? {
+            previews: (items.length
+              ? items
+              : review
+                ? [{ id: "review", kind: "review" as const, text: review }]
+                : []
+            ).map((item) => recoveryPreview(item, [], undefined)),
+          }
+        : preview?.(member)),
     });
   }
   return {

@@ -3,7 +3,9 @@ import {
   collapseActionWhitespace,
   containsSensitiveCredential,
   deriveProviderInputAsk,
+  extractWorkerRecoveryCounts,
   isIssueDraftAction,
+  isWorkerRecovery,
   isManualSetupAction,
   isPrivateOrNativeAction,
   isPrivateSetup,
@@ -373,7 +375,12 @@ export function composeActionNotification(input: {
     : safeDecisionSummary(input.state, input.action, subject, inAppTitle, copy, locale);
 
   const previewMode = readDesktopNotificationPreview(input.desktopPreview);
-  const richDesktop = previewMode === "preview" && !sensitive;
+  // Recovery subjects can be hydrated from a scoped report read. They may
+  // only be shown inside Echo, even when rich desktop previews are enabled.
+  const richDesktop =
+    previewMode === "preview" &&
+    !sensitive &&
+    (!isWorkerRecovery(input.action) || extractWorkerRecoveryCounts(input.action.ask) !== null);
   const minimalDesktopBody = sensitive
     ? copy.minimalBody.input
     : copy.minimalBody[input.action.kind];

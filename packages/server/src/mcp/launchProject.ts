@@ -2,6 +2,8 @@ import {
   ECHO_RPC_METHODS,
   EchoRpcError,
   isProjectPicker,
+  isTargetGuidance,
+  type LaunchRequestHistory,
   launchCheckOperation,
   type LaunchCheck,
   projectPickerAsk,
@@ -22,7 +24,8 @@ import { shortWorkerName } from "../engine/actionTitles.ts";
 import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
 import { readWorkerOverride } from "../fleet/workerModel.ts";
 import { machineAccess } from "../inspection/access.ts";
-import { canonicalJson } from "../recordIdentity.ts";
+import { recordInspectionFailure } from "../inspection/recentFailure.ts";
+import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 import { nowIso } from "../time.ts";
 import { cutUtf16Safe } from "./mcpResponseBudget.ts";
@@ -485,6 +488,7 @@ function saveCheck(
       WHERE id=? AND space_id=? AND state='running' AND tool='echo_launch_thread' AND finished_at IS NULL`)
       .run(JSON.stringify(pending), JSON.stringify(receipt), nowIso(), id, spaceId);
     if (!row.changes) throw stale();
+    if (diagnostic) recordInspectionFailure(store, "launch", diagnostic, durationMs);
     return receipt;
   });
 }
@@ -501,19 +505,39 @@ function readCheck(services: Services, action: Action) {
     AND json_extract(o.response_json,'$.actionId')=? AND json_extract(o.response_json,'$.blocker')=?
     AND NOT EXISTS (SELECT 1 FROM effect_row e WHERE e.id=o.id)
     AND NOT EXISTS (SELECT 1 FROM worker_command_receipt r WHERE r.effect_id=o.id)
+    AND NOT EXISTS (SELECT 1 FROM worker_dispatch_attempt d WHERE d.effect_id=o.id)
     AND NOT EXISTS (SELECT 1 FROM worker_operation other WHERE other.space_id=o.space_id AND other.result_id=o.result_id
       AND other.item_id=o.item_id AND other.owner_revision=o.owner_revision AND other.id<>o.id AND other.state NOT IN ('failed','refused','worker_failed'))`)
     .get(id, spaceId, action.id, action.sourceRef);
-  if (!row || typeof row.project_request_json !== "string") throw stale();
+  if (
+    !row ||
+    typeof row.project_request_json !== "string" ||
+    typeof row.finished_at !== "string" ||
+    !row.finished_at
+  )
+    throw stale();
   checkSource(services, spaceId, id);
   let check: SavedCheck;
   try {
     check = JSON.parse(row.project_request_json) as SavedCheck;
     if (
       check?.request?.launch?.kind !== "launch_thread" ||
-      typeof check.request.launch.prompt !== "string"
+      typeof check.request.launch.prompt !== "string" ||
+      !check.request.launch.prompt.trim() ||
+      !["work", "review", "helper"].includes(check.request.launch.purpose) ||
+      (check.request.launch.title !== undefined &&
+        typeof check.request.launch.title !== "string") ||
+      [
+        check.request.repository,
+        check.request.projectId,
+        check.request.environmentId,
+        check.request.groupWithThreadId,
+        check.request.launch.checkId,
+      ].some((value) => value !== undefined && (typeof value !== "string" || !value.trim()))
     )
       throw stale();
+    if (check.request.launch.checkId)
+      assertCheckInSpace(store, spaceId, check.request.launch.checkId);
   } catch {
     throw stale();
   }
@@ -526,9 +550,90 @@ function readCheck(services: Services, action: Action) {
   };
 }
 
+// A pre-upgrade guide may have represented multiple operations. Only explicit
+// receipt links in this Space can establish a relationship to the notice.
+function launchHistory(services: Services, action: Action, spaceId: SpaceId) {
+  const rows = services.store.database.db
+    .prepare(`SELECT o.id,o.created_at,o.finished_at,o.result_id,o.item_id,
+    o.owner_revision,o.prior_run_id, json_extract(o.response_json,'$.launchPurpose') AS purpose,
+    r.effect_id AS accepted, e.attempts, d.effect_id AS attempted, COUNT(*) OVER () AS total
+    FROM worker_operation o
+    LEFT JOIN effect_row e ON e.id=o.effect_id AND e.space_id=o.space_id
+    LEFT JOIN worker_command_receipt r ON r.effect_id=o.effect_id
+    LEFT JOIN worker_dispatch_attempt d ON d.effect_id=o.effect_id
+    WHERE o.space_id=? AND o.tool='echo_launch_thread' AND o.state='refused'
+      AND json_valid(o.response_json) AND json_extract(o.response_json,'$.actionId')=?
+      AND json_extract(o.response_json,'$.blocker') IN (?, 'cancelled')
+    ORDER BY o.created_at,o.id LIMIT 40`)
+    .all(spaceId, action.id, action.sourceRef);
+  const history: LaunchRequestHistory[] = rows.map((row) => {
+    const source = services.dispatcher.inbox.requestSource({
+      space_id: spaceId,
+      result_id: row.result_id as string | null,
+      item_id: row.item_id as string | null,
+      owner_revision: row.owner_revision as number | null,
+      prior_run_id: row.prior_run_id as string | null,
+    });
+    const purpose = row.purpose;
+    return {
+      entryId: sha256Hex(JSON.stringify([action.id, row.id])).slice(0, 20),
+      createdAt: String(row.created_at),
+      finishedAt: row.finished_at as string | null,
+      source: source && {
+        ...source,
+        task: promptPreview(source.task),
+        title: promptPreview(source.title),
+      },
+      ...((purpose === "work" || purpose === "review" || purpose === "helper") && { purpose }),
+      delivery: row.accepted
+        ? "accepted"
+        : row.attempted || Number(row.attempts) > 0
+          ? "unconfirmed"
+          : "refused",
+    };
+  });
+  return { history, omitted: Number(rows[0]?.total ?? 0) - history.length };
+}
+
 export function launchCheckInfo(services: Services, action: Action): LaunchCheck {
+  const spaceId = action.spaceId;
+  if (
+    !spaceId ||
+    !isTargetGuidance(action) ||
+    services.store.getSpace(spaceId)?.status !== "active"
+  )
+    throw stale();
+  const history = launchHistory(services, action, spaceId);
+  const singleCheck = !!launchCheckOperation(action);
+  let saved;
+  if (singleCheck && action.status === "open") {
+    try {
+      saved = readCheck(services, action);
+    } catch (error) {
+      if (!isRpcError(error) || error.code !== "conflict") throw error;
+    }
+  }
+  if (!saved)
+    return {
+      ...history,
+      recheck:
+        action.status !== "open"
+          ? "closed"
+          : !singleCheck && history.history.some((row) => row.delivery === "refused")
+            ? "legacy"
+            : "unavailable",
+      request: "",
+      machines: [],
+      projects: [],
+      candidateCount: 0,
+      checkedAt: "",
+    };
+  return { ...history, ...currentCheckInfo(services, saved) };
+}
+
+function currentCheckInfo(services: Services, saved: ReturnType<typeof readCheck>): LaunchCheck {
   const { store } = services;
-  const { check, spaceId, checkedAt } = readCheck(services, action);
+  const { check, spaceId, checkedAt } = saved;
   const { request, diagnostic, failedProjects } = check;
   const matches = candidateProjects(store, spaceId, request);
   const machines = new Set<string>();
@@ -556,6 +661,8 @@ export function launchCheckInfo(services: Services, action: Action): LaunchCheck
       );
   }
   return {
+    recheck: "available",
+    purpose: request.launch.purpose,
     checkedAt,
     ...(check.durationMs !== undefined && { durationMs: check.durationMs }),
     request: promptPreview(request.launch.title || request.launch.prompt),
@@ -644,6 +751,7 @@ export async function selectLaunchProject(
   actor: string,
   optionId: string,
   mutationId: unknown,
+  requestDigest: string,
   locale?: ActionLocale,
 ) {
   const { store } = services;
@@ -719,12 +827,10 @@ export async function selectLaunchProject(
       "action.resolved",
     );
     if (typeof mutationId === "string" && mutationId)
-      store.mutations.saveCachedMutation(
-        mutationId,
-        ECHO_RPC_METHODS.actionsResolve,
-        actor,
-        updated,
-      );
+      store.mutations.saveCachedMutation(mutationId, ECHO_RPC_METHODS.actionsResolve, actor, {
+        requestDigest,
+        receipt: updated,
+      });
     return updated;
   });
   // Claim the original operation before the first possible dispatch. A crash

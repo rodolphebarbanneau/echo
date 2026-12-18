@@ -31,15 +31,21 @@ When several linked checkouts match, compare the Project, machine and folder. Se
 
 If a launch stops before dispatch, open its Action and check the request, repository and machine. Correct the missing link, connection, permission or limit, then choose **Check again**. This only inspects the target. Even with one match, you choose the verified checkout before Echo applies the Space rules. **Close without retrying** closes that launch request.
 
+An older failure notice can represent multiple requests. Expand **Request history** to see which were for work or review and what was acknowledged. When the original request is missing, Echo cannot safely reconstruct a target. Check the original thread and its outcome before requesting new work. Opening or closing that notice dispatches nothing.
+
 ## Review a public GitHub issue
 
 You can ask the Space Orchestrator to check a public GitHub release or prepare a bug report even when the linked Project is a different repository. Name the public repository explicitly. Echo uses anonymous lookups. Reading an issue gives Echo no permission to change the repository.
 
-1. Check the destination and look for duplicates, including closed issues. If a submission timed out, check GitHub for the existing issue before posting again.
-2. Review the draft for private information. Copy the title and body, open the blank GitHub form, and edit the text there. You decide whether to publish on GitHub.
-3. Paste the resulting issue URL back into the Action. Echo checks that the issue exists in the intended repository. If GitHub cannot be reached or limits requests, the receipt identifies the URL as confirmed by you alone.
+Ask for related issues in one review. For older requests, **Include other draft reviews** gathers open and snoozed drafts for the same repository in this Space.
 
-You can also choose **Do not publish** to close the draft. Closing the draft leaves any issue you already posted on GitHub unchanged.
+1. Select **Check account and duplicates** to use the GitHub CLI account on the workspace host. Verify the account and public destination. Echo compares titles and bodies with recent open and closed issues. Check GitHub for older duplicates if the search is incomplete.
+2. Read the exact public title and body of each draft. Select the issues you want and check the number on **Publish on GitHub**. Canceling the review sends nothing. Echo asks you to review again if the account, destination or content changes.
+3. Echo reads each issue back and checks the account, repository, title and body. For issues already posted through another tool, use **Verify without resending**. A confirmed match retires the corresponding review and preserves the evidence. A lost reply leaves the result uncertain until Echo can confirm delivery. Check the original result before trying another route.
+
+For a manual submission, copy the title and body, open the blank GitHub form, and post it yourself. Paste the resulting issue URL back into the Action. Anonymous verification confirms that the public issue exists. It cannot certify that your exact draft was published. If GitHub cannot be reached, Echo records your confirmation separately.
+
+**Do not publish** closes the local draft. It leaves existing GitHub issues unchanged.
 
 ## Answer a worker permission request
 
@@ -118,6 +124,8 @@ Restarting a follow-up leaves its prerequisites in place. Check its current stat
 ## Correct an extracted item
 
 If Echo mistook an example, a test result or a button label for a task or blocker, open **Work** in the Space Orchestrator. Find the item, choose **Dismiss as extraction error**, compare it with the original reply and enter a reason (12 to 500 characters). Confirm the correction. Echo keeps the source and records the correction so the same text does not keep returning for review.
+
+When several reports contain examples, ask the Orchestrator to group the proposed corrections. Review the original excerpts, reasons and affected dependencies. Select only the mistakes and confirm the corrections together. If circumstances changed, review the latest report before deciding. Closing a recovery notice alone does not classify any excerpt as an extraction error.
 
 This removes a mistaken reminder. It leaves running workers, answers and completion records alone. If the item has dependencies or a linked decision, use **Review extraction** and inspect the related work first.
 

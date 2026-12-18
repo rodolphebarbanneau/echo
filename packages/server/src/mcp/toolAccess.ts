@@ -15,6 +15,7 @@ const TOOL_SCOPES: Record<McpToolName, readonly OrchestratorTokenBinding["scope"
   echo_read_action: ["root", "space"],
   echo_read_worker_result: ["space"],
   echo_account_item: ["space"],
+  echo_propose_extraction_corrections: ["space"],
   echo_acknowledge_route: ["root"],
   echo_read_route: ["root", "space"],
   echo_report_route: ["space"],

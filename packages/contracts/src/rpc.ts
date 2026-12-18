@@ -1,4 +1,6 @@
 import { LaunchCheck } from "./launchCheck.ts";
+import { RecentInspectionFailure } from "./inspectionDiagnostic.ts";
+import { IssueReview, IssueReviewSelection } from "./issueReview.ts";
 import {
   AuthAccessWriteScope,
   ProjectIconOverride,
@@ -78,7 +80,12 @@ import {
   WidgetId,
   WidgetSlug,
 } from "./ids.ts";
-import { DismissExtraction, OrchestratorWork, PendingReportCursor } from "./orchestratorWork.ts";
+import {
+  DismissExtraction,
+  DismissExtractions,
+  OrchestratorWork,
+  PendingReportCursor,
+} from "./orchestratorWork.ts";
 import { OrchestratorHistoryPage } from "./orchestratorHistory.ts";
 import {
   LearnedRule,
@@ -256,7 +263,11 @@ export const ECHO_RPC_METHODS = {
   hello: "echo.hello",
   syncSubscribe: "echo.sync.subscribe",
   syncSnapshot: "echo.sync.snapshot",
+  actionsIssueAttempts: "echo.actions.issueAttempts",
+  actionsIssueReview: "echo.actions.issueReview",
+  actionsIssueSubmit: "echo.actions.issueSubmit",
   actionsLaunchCheck: "echo.actions.launchCheck",
+  recentInspectionFailure: "echo.diagnostics.recentInspectionFailure",
   actionsRecheckLaunch: "echo.actions.recheckLaunch",
   actionsRecovery: "echo.actions.recovery",
   actionsResolve: "echo.actions.resolve",
@@ -311,6 +322,7 @@ export const ECHO_RPC_METHODS = {
   orchestratorControlReportItems: "echo.orchestrator.reportItems.control",
   orchestratorRestartReportItems: "echo.orchestrator.reportItems.restart",
   orchestratorDismissExtraction: "echo.orchestrator.reportItems.dismissExtraction",
+  orchestratorDismissExtractions: "echo.orchestrator.reportItems.dismissExtractions",
   orchestratorControlAutomation: "echo.orchestrator.automation.control",
   orchestratorSetWorkerRuntimeMode: "echo.orchestrator.worker.setRuntimeMode",
   orchestratorHistory: "echo.orchestrator.history",
@@ -355,7 +367,11 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.hello]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.syncSubscribe]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.syncSnapshot]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.actionsIssueAttempts]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.actionsIssueReview]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.actionsIssueSubmit]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsLaunchCheck]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.recentInspectionFailure]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsRecheckLaunch]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsRecovery]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsResolve]: AuthOrchestrationOperateScope,
@@ -410,6 +426,7 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.orchestratorControlReportItems]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorRestartReportItems]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorDismissExtraction]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.orchestratorDismissExtractions]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorControlAutomation]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.orchestratorSetWorkerRuntimeMode]: AuthSettingsWriteScope,
   [ECHO_RPC_METHODS.orchestratorHistory]: AuthOrchestrationReadScope,
@@ -487,9 +504,35 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
     stream: true,
   }),
+  Rpc.make(ECHO_RPC_METHODS.actionsIssueAttempts, {
+    payload: Schema.Struct({ actionId: ActionId }),
+    success: Schema.Array(Schema.Struct({ index: Schema.Int, url: Schema.NullOr(Schema.String) })),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.actionsIssueReview, {
+    payload: Schema.Struct({ actionId: ActionId, related: Schema.Boolean }),
+    success: IssueReview,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.actionsIssueSubmit, {
+    payload: Schema.Struct({
+      actionId: ActionId,
+      related: Schema.Boolean,
+      locale: Schema.Literals(["en", "fr"]),
+      selection: Schema.Array(IssueReviewSelection),
+      mutationId: ClientMutationId,
+    }),
+    success: IssueReview,
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.actionsLaunchCheck, {
     payload: Schema.Struct({ actionId: ActionId }),
     success: LaunchCheck,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.recentInspectionFailure, {
+    payload: Schema.Struct({}),
+    success: Schema.NullOr(RecentInspectionFailure),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.actionsRecheckLaunch, {
@@ -983,6 +1026,11 @@ export const EchoRpcs = RpcGroup.make(
   Rpc.make(ECHO_RPC_METHODS.orchestratorDismissExtraction, {
     payload: Schema.Struct({ mutationId: ClientMutationId, ...DismissExtraction.fields }),
     success: Schema.Struct({ revision: NonNegativeInt }),
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.orchestratorDismissExtractions, {
+    payload: Schema.Struct({ mutationId: ClientMutationId, ...DismissExtractions.fields }),
+    success: Schema.Struct({ corrected: NonNegativeInt }),
     error: EchoRpcError,
   }),
   Rpc.make(ECHO_RPC_METHODS.orchestratorRestartReportItems, {

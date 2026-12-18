@@ -6,9 +6,11 @@ import {
 import { clarificationContext } from "../engine/prompts.ts";
 import { isUserDenial } from "../AutomationDispatches.ts";
 import { nowIso } from "../time.ts";
+import { recentInspectionFailure } from "../inspection/recentFailure.ts";
 import { readPullRequestEvidence } from "../evidence/EvidenceResolver.ts";
 import {
   AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
 } from "@t3tools/contracts";
@@ -58,6 +60,8 @@ import {
 } from "../mcp/launchProject.ts";
 import { machineProblem, verifyCheckout } from "../mcp/launchTargets.ts";
 import { resolveIssueDraftAction } from "../mcp/issueDraftAction.ts";
+import { issueProgress, reviewIssues } from "../engine/IssueDelivery.ts";
+import { githubCliIssues, type GitHubIssues } from "../engine/GitHubIssues.ts";
 import type { PublicGitHubIssueVerifier } from "../mcp/publicGitHubIssueVerify.ts";
 import type { WorkerOperations } from "../mcp/WorkerOperations.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
@@ -137,6 +141,7 @@ interface ActionServices {
   readonly metrics: { wakesEnqueued: number };
   readonly executor: EffectExecutor;
   readonly verifyPublicGitHubIssue?: PublicGitHubIssueVerifier;
+  readonly githubIssues?: GitHubIssues;
 }
 
 export function createActionHandlers({
@@ -152,6 +157,7 @@ export function createActionHandlers({
   metrics,
   executor,
   verifyPublicGitHubIssue,
+  githubIssues = githubCliIssues,
 }: ActionServices) {
   function readAction(actionId: ActionId): Action {
     const action = store.actions.getAction(actionId);
@@ -452,6 +458,26 @@ export function createActionHandlers({
   }
 
   return {
+    // Opening the draft only reads local receipts. Account checks stay user initiated.
+    [ECHO_RPC_METHODS.actionsIssueAttempts]({ payload }) {
+      const action = requireAction(requireRpcString(payload, "actionId") as ActionId);
+      if (
+        !isIssueDraftAction(action) ||
+        !action.spaceId ||
+        store.getSpace(action.spaceId)?.status !== "active"
+      )
+        throw new EchoRpcError({ code: "conflict", reason: "Issue draft unavailable." });
+      return issueProgress(store, action).uncertain.map(({ index, url }) => ({ index, url }));
+    },
+    [ECHO_RPC_METHODS.actionsIssueReview]({ payload, actor }) {
+      return reviewIssues(store, githubIssues, wakeDispatcher, actor, payload, false);
+    },
+    [ECHO_RPC_METHODS.actionsIssueSubmit]({ payload, actor }) {
+      return reviewIssues(store, githubIssues, wakeDispatcher, actor, payload, true);
+    },
+    [ECHO_RPC_METHODS.recentInspectionFailure]() {
+      return recentInspectionFailure(store);
+    },
     [ECHO_RPC_METHODS.actionsLaunchCheck]({ payload }) {
       return launchCheckInfo(
         { store, gateway, executor, mirror, dispatcher: wakeDispatcher },
@@ -466,7 +492,7 @@ export function createActionHandlers({
         actor,
       );
     },
-    [ECHO_RPC_METHODS.actionsRecovery]({ payload }) {
+    [ECHO_RPC_METHODS.actionsRecovery]({ payload, user }) {
       const action = readAction(requireRpcString(payload, "actionId") as ActionId);
       const offset = payload.offset ?? 0;
       if (
@@ -479,7 +505,11 @@ export function createActionHandlers({
           code: "invalid_input",
           reason: "Choose a worker recovery request and a valid page.",
         });
-      return wakeDispatcher.inbox.recoveryPage(action, offset);
+      return wakeDispatcher.inbox.recoveryPage(
+        action,
+        offset,
+        user.scopes.includes(AuthOrchestrationOperateScope),
+      );
     },
 
     async [ECHO_RPC_METHODS.actionsResolve]({ actor, method, payload, user }) {
@@ -575,6 +605,7 @@ export function createActionHandlers({
             actor,
             selectedOption.id,
             payload.mutationId,
+            sha256Hex(canonicalJson(payload)),
             resolution.locale,
           );
       }
@@ -1254,7 +1285,10 @@ export function createActionHandlers({
         const receipt = delivery ? { ...updated, deliveryId: delivery } : updated;
         const unblocked = wakeDispatcher.inbox.recheckAction(receipt);
         if (typeof payload.mutationId === "string" && payload.mutationId)
-          store.mutations.saveCachedMutation(payload.mutationId, method, actor, receipt);
+          store.mutations.saveCachedMutation(payload.mutationId, method, actor, {
+            requestDigest: sha256Hex(canonicalJson(payload)),
+            receipt,
+          });
         return {
           afterDeliveryDecision: deliveryNotice
             ? wakeDispatcher.decideDelivery(action.spaceId, action.dedupeKey, selectedOption?.id)

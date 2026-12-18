@@ -1073,7 +1073,14 @@ describe("task-bound approval and delegation", () => {
         ).run(nowIso(), a.actionId);
       if (mode === "attempted")
         db.prepare("UPDATE effect_row SET attempts=1 WHERE id=?").run(b.effectId);
-      db.exec(`DROP INDEX worker_operation_effect;
+      // Remove both schema 24 and schema 23 additions before exercising the
+      // real upgrade of this isolated legacy database.
+      db.exec(`DROP TABLE plan_attempt;
+      DROP TABLE plan_step;
+      DROP TABLE worker_dispatch_attempt;
+      DROP TABLE conversation_language;
+      ALTER TABLE action DROP COLUMN conversation_locale;
+      DROP INDEX worker_operation_effect;
       ALTER TABLE worker_operation DROP COLUMN project_request_json;
       ALTER TABLE action DROP COLUMN review_revision;
       UPDATE schema_meta SET value='22' WHERE key='schema_version'`);

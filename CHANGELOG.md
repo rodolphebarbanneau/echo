@@ -2,6 +2,27 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.22] - 2026-12-18
+
+**Back up your workspace before upgrading.** Alpha 22 migrates the database from schema 23 to 24. Update the host and clients together, then reload browser tabs. Returning to Alpha 21 requires restoring your backup. [Upgrade guide](docs/upgrade.mdx#upgrading-to-alpha-22)
+
+### Review and publish GitHub issues
+
+- Review several drafts together and choose which ones to publish. Echo shows the GitHub CLI account on the host, the public repository, the exact text and possible duplicates among open and closed issues. Manual posting remains available.
+- Each approved draft gets its own receipt. Echo checks the published issue against the approved content and account. If a reply is lost, use **Verify without resending** to check the outcome before trying again.
+- In French conversations, Echo keeps the review and saved decision in French even when the issue itself is in English.
+
+### Recover work and correct reports
+
+- Grouped reviews show the affected items from older reports. Review proposed extraction errors across reports together, compare the excerpts and confirm only the corrections you select.
+- Older launch notices show request history and explain when the original request is unavailable. Checking a Project never launches a worker.
+- Echo tracks worker delivery across restarts so an uncertain result can be checked before someone sends the same work again.
+
+### Project inspection and diagnostics
+
+- Passive Git checks avoid writing the index, including on Windows when another tool holds the index lock. Genuine repository errors remain visible.
+- You can include a recent, sanitized Project inspection failure in a workspace diagnostic. Review the report before copying or downloading it.
+
 ## [0.1.0-alpha.21] - 2026-12-18
 
 Alpha 21 keeps database schema 23. Back up your workspace, update the host and clients together, then reload browser tabs. [Upgrade guide](docs/upgrade.mdx#upgrading-to-alpha-21)

@@ -503,7 +503,7 @@ describe("server conversation locale & system Action templates", () => {
       .listActions({ spaceId: space.id })
       .find((a) => a.dedupeKey.startsWith("worker-recovery:"));
     expect(single).toBeTruthy();
-    expect(single!.ask).toBe("Réexaminer les tâches en attente d’un rapport\u00a0?");
+    expect(single!.ask).toBe("1 élément d’un rapport reste à vérifier");
     expect(single!.options).toEqual([
       { id: "retry", label: "Demander un nouvel examen" },
       { id: "dismiss", label: "Clore sans nouvel examen" },
@@ -516,7 +516,7 @@ describe("server conversation locale & system Action templates", () => {
     recordReport(2, "Notes de version", "Relire la section migration");
     engine.wakeDispatcher.inbox.recover();
     const plural = engine.store.actions.getAction(single!.id)!;
-    expect(plural.ask).toBe("Réexaminer les tâches en attente de 2 rapports\u00a0?");
+    expect(plural.ask).toBe("2 éléments de 2 rapports restent à vérifier");
 
     // Stale recoveryVersion must be rejected
     await expect(

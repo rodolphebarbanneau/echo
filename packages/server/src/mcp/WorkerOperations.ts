@@ -16,6 +16,7 @@ import {
   workerApprovalKey,
 } from "../engine/WorkerApproval.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
+import type { EffectExecutor } from "../engine/EffectExecutor.ts";
 import { newId, sha256Hex } from "../recordIdentity.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -147,9 +148,61 @@ export function readWorkerOperation(store: OrchestrationStore, spaceId: SpaceId,
 export class WorkerOperations {
   private readonly store: OrchestrationStore;
   private readonly dispatcher: WakeDispatcher;
-  constructor(store: OrchestrationStore, dispatcher: WakeDispatcher) {
+  private readonly executor: EffectExecutor;
+  private readonly checking = new Map<EffectId, Promise<boolean>>();
+  private lastAttempt = 0;
+  constructor(store: OrchestrationStore, dispatcher: WakeDispatcher, executor: EffectExecutor) {
     this.store = store;
     this.dispatcher = dispatcher;
+    this.executor = executor;
+  }
+
+  /** All recovery routes join the same destination read. Failure or missing
+   * evidence keeps the original reservation in place, including across keys. */
+  async reconcile(spaceId: SpaceId, id: string) {
+    const operation = readWorkerOperation(this.store, spaceId, id);
+    if (operation?.state !== "unknown") return false;
+    const effectId = operation.summary.effectId as EffectId;
+    const prior = this.checking.get(effectId);
+    if (prior) return prior;
+    const task = this.executor
+      .reconcileWorkerCommand(
+        spaceId,
+        effectId,
+        () => readWorkerOperation(this.store, spaceId, id)?.state === "unknown",
+      )
+      .then((accepted) => {
+        if (accepted)
+          this.dispatcher.enqueueWake({
+            spaceId,
+            reason:
+              "The worker confirmed the original command. Inspect echo_read_operation with operationId " +
+              String(operation.summary.operationId) +
+              ". Do not duplicate work.",
+          });
+        return accepted;
+      })
+      .catch(() => false);
+    this.checking.set(effectId, task);
+    try {
+      return await task;
+    } finally {
+      this.checking.delete(effectId);
+    }
+  }
+
+  reconcileOutstanding() {
+    if (this.store.automationPause) return;
+    // Walk the journal in bounded batches. An offline worker cannot starve
+    // later recoveries, including after a long shutdown.
+    const attempts = this.store.database.db
+      .prepare(`SELECT o.id,o.space_id,a.rowid AS cursor
+      FROM worker_dispatch_attempt a JOIN worker_operation o ON o.effect_id=a.effect_id
+      WHERE o.state='unknown' AND a.rowid>?
+      ORDER BY a.rowid LIMIT 8`)
+      .all(this.lastAttempt);
+    this.lastAttempt = attempts.length === 8 ? Number(attempts.at(-1)?.cursor) : 0;
+    for (const row of attempts) void this.reconcile(row.space_id as SpaceId, String(row.id));
   }
 
   // The executor journals an effect before contacting a worker. Also keep
@@ -358,6 +411,19 @@ export class WorkerOperations {
     ) as EffectId;
     const db = this.store.database.db;
     const receipt = queuedReceipt(id);
+    const same = db
+      .prepare("SELECT state,request_digest FROM worker_operation WHERE id=? AND space_id=?")
+      .get(id, spaceId);
+    if (same?.state === "unknown" && same.request_digest === digest)
+      await this.reconcile(spaceId, id);
+    if (!same && resolveSource) {
+      const source = resolveSource();
+      const uncertain = db
+        .prepare(`SELECT id FROM worker_operation WHERE result_id=? AND item_id=?
+        AND space_id=? AND owner_revision=? AND state='unknown' LIMIT 1`)
+        .get(source.resultId, source.itemId, spaceId, source.ownerRevision);
+      if (uncertain) await this.reconcile(spaceId, String(uncertain.id));
+    }
     const replay = this.store.atomic(() => {
       const existing = db
         .prepare(
@@ -453,7 +519,10 @@ export class WorkerOperations {
         if (!detached && this.releaseUncommitted(spaceId, id, "running")) throw error;
 
         const effect = db.prepare("SELECT status FROM effect_row WHERE id=?").get(id);
-        const uncertain = effect?.status === "executing" || effect?.status === "done";
+        const uncertain =
+          effect?.status === "executing" ||
+          effect?.status === "done" ||
+          Boolean(db.prepare("SELECT 1 FROM worker_dispatch_attempt WHERE effect_id=?").get(id));
         const state = uncertain ? "unknown" : "failed";
         const reason = error instanceof Error ? error.message : "Worker operation failed.";
         this.finish(
@@ -463,6 +532,8 @@ export class WorkerOperations {
           state,
           {
             outcome: state,
+            operationId: id,
+            effectId: id,
             reason: uncertain
               ? reason + " Check the original target before retrying. The command may have run."
               : reason,

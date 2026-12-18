@@ -83,7 +83,7 @@ describe("worker operation reservations", () => {
       throw new Error("Automation is paused.");
     });
     const result = await launch();
-    expect(result).toMatchObject({ outcome: "refused" });
+    expect(result).toMatchObject({ outcome: "unknown" });
     engine.store.setAutomationPause("user", null);
     expect(await launch()).toEqual(result);
     await expect(launch("Different")).rejects.toThrow(/different request/);

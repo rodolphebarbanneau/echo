@@ -21,6 +21,24 @@ function* causes(value: unknown, depth = 0): Generator<Record<string, unknown>> 
   }
 }
 
+function gitStage(operation: unknown, detail: unknown): InspectionDiagnostic {
+  switch (operation) {
+    case "GitVcsDriver.statusDetails.indexPath":
+      return "git_index_check";
+    case "GitVcsDriver.statusDetails.status":
+      if (detail === "Git index unreadable.") return "git_index_unreadable";
+      if (detail === "Git ownership check failed.") return "git_ownership";
+      if (detail === "Git file access denied.") return "git_file_access";
+      return "git_status_failed";
+    case "GitVcsDriver.statusDetails.numstat":
+      return "git_diff_failed";
+    case "GitVcsDriver.statusDetails.primaryRemoteExists":
+      return "git_remote_failed";
+    default:
+      return "vcs_error";
+  }
+}
+
 export function inspectionDiagnostic(error: unknown): InspectionDiagnostic {
   if (isInspectionError(error)) {
     if (error.status === "inaccessible") return "access_denied";
@@ -49,12 +67,18 @@ export function inspectionDiagnostic(error: unknown): InspectionDiagnostic {
       (_tag === "GitCommandError" && detail === "Git command timed out.")
     )
       diagnostic = "vcs_timeout";
+    else if (
+      _tag === "GitCommandError" &&
+      (diagnostic === "unverified" || diagnostic === "vcs_error")
+    )
+      diagnostic = gitStage(operation, detail);
+    else if (
+      (code === "EACCES" || code === "EPERM") &&
+      (diagnostic === "git_index_check" || diagnostic === "git_status_failed")
+    )
+      diagnostic = "git_file_access";
     else if (diagnostic === "unverified") {
-      if (
-        _tag === "GitCommandError" ||
-        _tag === "GitManagerError" ||
-        (typeof _tag === "string" && /^Vcs\w+Error$/.test(_tag))
-      )
+      if (_tag === "GitManagerError" || (typeof _tag === "string" && /^Vcs\w+Error$/.test(_tag)))
         diagnostic = "vcs_error";
       else if (code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") diagnostic = "timeout";
       else if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "ENOTFOUND")

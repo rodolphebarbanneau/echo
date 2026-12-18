@@ -269,6 +269,16 @@ async function start(
     assert.equal(records, previous.records);
     // Both client retries and native event redelivery must be harmless across releases.
     assert.equal(createdId(await rpc("spaces.create", request)), space.id);
+    for (const changed of [
+      { name: "Changed" },
+      { color: "#ef4444" },
+      { description: "New request" },
+    ]) {
+      await assert.rejects(
+        rpc("spaces.create", { ...request, ...changed }),
+        (error: unknown) => isRecord(error) && error.code === "conflict",
+      );
+    }
     assert.equal(engine.store.recordFleetEvent(server.event), false);
     assert.equal((await snapshot()).revision, state.revision);
     assert.equal(receipts(engine.database.db, server.version), records);
@@ -297,7 +307,7 @@ async function run({ checkout, home, previous }: Invocation) {
     assert.notEqual(digest, alpha9Writer, "The target still contains the Alpha 9 writer");
   }
   const server = await loadRelease(serverDir);
-  assert.equal(server.version, previous ? 23 : 17);
+  assert.equal(server.version, previous ? 24 : 17);
   if (!previous) return start(server, home);
   const { migrateSpaces } = await import("../../scripts/workspace/migrate-spaces.ts");
   const bytes = () =>

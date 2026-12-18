@@ -4,7 +4,7 @@ import { ExternalLinkIcon } from "lucide-react";
 import { useActionPermissions } from "./useActionPermissions";
 import {
   isProjectPicker,
-  launchCheckOperation,
+  isTargetGuidance,
   localizeSystemOptionLabel,
   redactCredentials,
   workerLaunchMode,
@@ -68,7 +68,7 @@ export function ActionImpact({
   const threads = useT3ThreadShells();
   return (
     <>
-      {active && action.status === "open" && launchCheckOperation(action) && (
+      {active && isTargetGuidance(action) && (
         <LaunchRecovery
           key={action.id}
           action={action}

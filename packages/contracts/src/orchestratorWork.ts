@@ -64,6 +64,24 @@ export const DismissExtraction = Schema.Struct({
 });
 export type DismissExtraction = typeof DismissExtraction.Type;
 
+/** One confirmed selection from the visible, versioned recovery review. */
+export const DismissExtractions = Schema.Struct({
+  spaceId: SpaceId,
+  actionId: ActionId,
+  recoveryVersion: TrimmedNonEmptyString,
+  confirmed: Schema.Literal(true),
+  items: Schema.Array(
+    Schema.Struct({
+      resultId: TrimmedNonEmptyString,
+      revision: NonNegativeInt,
+      assignmentRevision: NonNegativeInt,
+      itemId: TrimmedNonEmptyString,
+      reason: DismissExtraction.fields.reason,
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(64)),
+});
+export type DismissExtractions = typeof DismissExtractions.Type;
+
 const ExtractionReview = Schema.Struct({
   excerpt: Schema.String,
   operationActionId: Schema.optionalKey(ActionId),

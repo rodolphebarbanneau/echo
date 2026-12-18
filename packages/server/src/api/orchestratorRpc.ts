@@ -2,6 +2,7 @@ import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
   DismissExtraction,
+  DismissExtractions,
   ECHO_RPC_METHODS,
   EchoRpcError,
   ReportItemSelection,
@@ -47,6 +48,7 @@ const decodeRootModel = Schema.decodeUnknownSync(RootModelOverride);
 const decodeRootBudgets = Schema.decodeUnknownSync(RootBudgets);
 const isReportItemSelection = Schema.is(ReportItemSelection);
 const isDismissExtraction = Schema.is(DismissExtraction);
+const isDismissExtractions = Schema.is(DismissExtractions);
 const isReportRestartSelections = Schema.is(ReportRestartSelections);
 const isPendingCursor = Schema.is(PendingReportCursor);
 
@@ -270,6 +272,18 @@ export function createOrchestratorHandlers({
       return commit(() => {
         requireActiveSpace(store, payload.spaceId);
         return wakeDispatcher.inbox.dismissExtraction(actor, payload);
+      });
+    },
+
+    [ECHO_RPC_METHODS.orchestratorDismissExtractions]({ actor, commit, payload }) {
+      if (!isDismissExtractions(payload))
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason: "Confirm the selection from the current correction review.",
+        });
+      return commit(() => {
+        requireActiveSpace(store, payload.spaceId);
+        return wakeDispatcher.inbox.dismissExtractions(actor, payload);
       });
     },
 

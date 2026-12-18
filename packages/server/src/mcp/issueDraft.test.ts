@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Each test owns an isolated temporary workspace.
 import * as Fs from "node:fs";
+import { epochMillis, isoAt } from "../time.ts";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
@@ -21,6 +22,8 @@ import {
   readIssuePublicationReceipt,
   type Action,
   type ActionId,
+  type IssueReview,
+  issueDeliveryLinks,
   type ClientMutationId,
   type EnvironmentId,
   type IsoDateTime,
@@ -28,9 +31,12 @@ import {
   type RunId,
   type ThreadId,
 } from "@echo/contracts";
+import type { GitHubIssues, RemoteIssue, IssueSnapshot } from "../engine/GitHubIssues.ts";
+import { recordConversationText } from "../engine/conversationLocale.ts";
 import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
-import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
+import type { EchoAuthenticatedUser, EchoHost, EchoProviderSession } from "../host/EchoHost.ts";
+import { resolveIssueDraftAction } from "./issueDraftAction.ts";
 import {
   verifyPublicGitHubIssue,
   type PublicGitHubIssueFetcher,
@@ -49,7 +55,11 @@ const READER_ONLY: EchoAuthenticatedUser = {
   scopes: [AuthOrchestrationReadScope],
 };
 
-function createIssueDraftHarness(verifyPublicGitHubIssue?: PublicGitHubIssueVerifier) {
+function createIssueDraftHarness(
+  verifyPublicGitHubIssue?: PublicGitHubIssueVerifier,
+  githubIssues?: GitHubIssues,
+  database?: string,
+) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-issue-draft-test-"));
   const executed: unknown[] = [];
 
@@ -123,8 +133,9 @@ function createIssueDraftHarness(verifyPublicGitHubIssue?: PublicGitHubIssueVeri
   const engine = new OrchestrationEngine({
     host,
     gateway,
+    ...(githubIssues ? { githubIssues } : {}),
     ...(verifyPublicGitHubIssue ? { verifyPublicGitHubIssue } : {}),
-    dbPath: ":memory:",
+    dbPath: database ?? ":memory:",
     disableBackgroundTimers: true,
   });
 
@@ -139,7 +150,10 @@ function createIssueDraftHarness(verifyPublicGitHubIssue?: PublicGitHubIssueVeri
 async function issueBinding(
   engine: OrchestrationEngine,
   spaceId: string | null,
-  options?: { readonly clarification?: boolean },
+  options?: {
+    readonly clarification?: boolean;
+    readonly readUserLocale?: EchoProviderSession["readUserLocale"];
+  },
 ) {
   const workspace = await engine.orchestratorThreads.ensureOrchestratorWorkspace(spaceId as never);
   const lease = engine.orchestratorThreads.issueProviderSession(workspace, {
@@ -147,6 +161,7 @@ async function issueBinding(
     providerInstanceId: "test",
     providerSessionId: "session",
     clarification: options?.clarification ?? false,
+    ...(options?.readUserLocale && { readUserLocale: options.readUserLocale }),
     activeRun: async () => "run_active" as RunId,
   });
   return engine.orchestratorThreads.resolveMcpToken(lease.token)!;
@@ -488,6 +503,11 @@ describe("echo_prepare_issue MCP tool and publication confirmation flow", () => 
     const { engine } = createIssueDraftHarness(verifier);
     await engine.start();
     const space = engine.store.createSpace({ actor: "test", name: "Confirm Flow", color: "#456" });
+    recordConversationText(
+      engine.store,
+      space.id,
+      "Veuillez préparer ce signalement pour moi dans la conversation.",
+    );
     const binding = await issueBinding(engine, space.id);
 
     const prepared = (await engine.mcpServer.callTool(binding, "echo_prepare_issue", {
@@ -497,7 +517,7 @@ describe("echo_prepare_issue MCP tool and publication confirmation flow", () => 
       idempotencyKey: "fr-issue-1",
     })) as { actionId: ActionId };
 
-    // French localization applied automatically from draft copy.
+    // The conversation determines the decision language, independently of the public copy.
     const openAction = engine.store.actions.getAction(prepared.actionId)!;
     expect(openAction.ask).toContain("Vérifier le brouillon");
 
@@ -587,14 +607,18 @@ describe("echo_prepare_issue MCP tool and publication confirmation flow", () => 
       url: "https://github.com/rodolphebarbanneau/echo/issues/101",
     });
 
-    // Re-calling echo_prepare_issue for the same draft reports already_published (no duplicate!).
+    // Anonymous verification establishes existence only. Retain the manual evidence on replay.
     const retryAfterPublish = (await engine.mcpServer.callTool(binding, "echo_prepare_issue", {
       repository: "github.com/rodolphebarbanneau/echo",
       title: "Signalement Alpha 20",
       body: "Impossible de vérifier le dépôt lors d’un verrou Git.",
       idempotencyKey: "brand-new-key",
     })) as { outcome: string; publishedIssueUrl: string; verification: string };
-    expect(retryAfterPublish.outcome).toBe("already_published");
+    expect(retryAfterPublish).toMatchObject({
+      outcome: "already_recorded",
+      posted: null,
+      evidence: "user_confirmation",
+    });
     expect(retryAfterPublish.publishedIssueUrl).toBe(
       "https://github.com/rodolphebarbanneau/echo/issues/101",
     );
@@ -658,5 +682,466 @@ describe("echo_prepare_issue MCP tool and publication confirmation flow", () => 
       },
     )) as { outcome: string };
     expect(closedReplay.outcome).toBe("already_closed");
+  });
+});
+
+async function deliveryFixture(database?: string) {
+  const remote: RemoteIssue[] = [];
+  const posts: string[] = [];
+  const faults = new Map<string, string>();
+  const snapshot: IssueSnapshot = {
+    account: "alice",
+    destination: "10",
+    issues: remote,
+    problem: null,
+  };
+  const git: GitHubIssues = {
+    async inspect() {
+      return { ...snapshot, issues: [...remote] };
+    },
+    async post(repo, binding, text, current) {
+      if (!current()) return { kind: "rejected", reason: "changed" };
+      posts.push(text.title);
+      const fault = faults.get(text.title);
+      if (fault === "denied") return { kind: "rejected", reason: "permission" };
+      const url = repo.issuesUrl + "/" + (remote.length + 1);
+      remote.push({ url, title: text.title, body: text.body, author: "alice" });
+      if (fault === "timeout") throw new Error("accepted with lost reply");
+      return { kind: "accepted", reference: url };
+    },
+    async read(_, url) {
+      const value = remote.find((i) => i.url === url);
+      return value && faults.get(value.title) !== "timeout" ? value : null;
+    },
+  };
+  const resolver: PublicGitHubIssueVerifier = async (_repo, link) => ({
+    status: "unverified",
+    url: link.url,
+    checkedAt: isoAt(epochMillis()),
+    reason: "rate_limited",
+  });
+  const { engine, executed } = createIssueDraftHarness(resolver, git, database);
+  await engine.start();
+  const space = engine.store.createSpace({ actor: "test", name: "QA", color: "#123" });
+  const binding = await issueBinding(engine, space.id);
+  const text = (n: number) => ({
+    title: "Problem " + n,
+    body: "The project cannot open when the worker is disconnected. Case " + n,
+  });
+  const prepare = async (n: number, count = 1) => {
+    const reply = (await engine.mcpServer.callTool(binding, "echo_prepare_issue", {
+      repository: "github.com/example/sample",
+      ...text(n),
+      additionalDrafts: Array.from({ length: count - 1 }, (_, i) => text(n + 1 + i)),
+    })) as { actionId: ActionId };
+    return reply.actionId;
+  };
+  const review = (actionId: ActionId, related = false) =>
+    engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsIssueReview, {
+      actionId,
+      related,
+    }) as Promise<IssueReview>;
+  let mutation = 0;
+  const submit = (id: ActionId, review: IssueReview, related = false) =>
+    engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsIssueSubmit, {
+      mutationId: "test" + ++mutation,
+      actionId: id,
+      related,
+      locale: "fr",
+      selection: review.items.map(({ actionId, index, approval, match }) => ({
+        actionId,
+        index,
+        approval,
+        operation: match ? "match" : "publish",
+        ...(match ? { url: match } : {}),
+      })),
+    }) as Promise<IssueReview>;
+  return {
+    remote,
+    posts,
+    engine,
+    space,
+    executed,
+    review,
+    submit,
+    prepare,
+    text,
+    faults,
+    snapshot,
+    git,
+    binding,
+  };
+}
+
+describe("approved publication and reconciliation", () => {
+  it("preserves an accepted reference through manual confirmation and rechecks it after lookup", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1);
+    const other = await h.prepare(2);
+    const original = "https://github.com/example/sample/issues/1";
+    const wrong = "https://github.com/example/sample/issues/2";
+    h.git.read = async () => null;
+    // Independent reviews can publish while the manual URL is being checked.
+    const manual = (url: string, mutationId: string) =>
+      h.engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsResolve, {
+        actionId: id,
+        mutationId,
+        resolution: { optionId: ISSUE_DRAFT_OPTION_CONFIRM, note: url, locale: "en" },
+      });
+    await expect(
+      resolveIssueDraftAction(
+        {
+          store: h.engine.store,
+          wakeDispatcher: h.engine.wakeDispatcher,
+          metrics: h.engine.metrics,
+          async verifyPublicGitHubIssue() {
+            await h.submit(id, await h.review(id));
+            return { status: "unverified", reason: "timeout", checkedAt: isoAt(epochMillis()) };
+          },
+        },
+        {
+          action: h.engine.store.actions.getAction(other)!,
+          actor: "user:test",
+          method: ECHO_RPC_METHODS.actionsResolve,
+          payload: {},
+          resolution: { optionId: ISSUE_DRAFT_OPTION_CONFIRM, note: original, locale: "en" },
+          saveRuleText: "",
+        },
+      ),
+    ).rejects.toThrow(/pending GitHub submission/);
+    expect(h.engine.store.actions.getAction(other)?.status).toBe("open");
+    await expect(manual(wrong, "wrong-url")).rejects.toThrow(/pending GitHub submission/);
+    expect(h.engine.store.actions.getAction(id)?.status).toBe("open");
+    await manual(original, "same-url");
+    const issueProgress = {
+      manual: [{ index: 0, url: original }],
+      verified: [],
+      remaining: [],
+      uncertain: [{ index: 0, attempts: 1, url: original }],
+    };
+    expect(
+      await h.engine.mcpServer.callTool(h.binding, "echo_read_action", { actionId: id }),
+    ).toMatchObject({ action: { status: "resolved", issueProgress } });
+    const replay = await h.engine.mcpServer.callTool(h.binding, "echo_prepare_issue", {
+      repository: "github.com/example/sample",
+      ...h.text(1),
+      idempotencyKey: "after-manual",
+    });
+    expect(replay).toMatchObject({
+      outcome: "already_recorded",
+      posted: null,
+      reason: expect.stringContaining("uncertain"),
+      issueProgress,
+    });
+    expect(h.posts).toEqual(["Problem 1"]);
+  });
+  it("retains a timed-out attempt separately from a manual link in a batch", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1, 2);
+    h.faults.set("Problem 1", "timeout");
+    const review = await h.review(id);
+    await h.submit(id, { ...review, items: review.items.slice(0, 1) });
+    const url = "https://github.com/example/sample/issues/1";
+    await h.engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: id,
+      mutationId: "manual-timeout",
+      resolution: { optionId: ISSUE_DRAFT_OPTION_CONFIRM, note: url, answers: { index: "0" } },
+    });
+    const replay = await h.engine.mcpServer.callTool(h.binding, "echo_prepare_issue", {
+      repository: "github.com/example/sample",
+      ...h.text(1),
+      additionalDrafts: [h.text(2)],
+    });
+    expect(replay).toMatchObject({
+      outcome: "partially_recorded",
+      posted: null,
+      issueProgress: {
+        manual: [{ index: 0, url }],
+        verified: [],
+        remaining: [{ index: 1, status: "review" }],
+        uncertain: [{ index: 0, attempts: 1, url: null }],
+      },
+    });
+  });
+  it("commits the completion wake with the receipt and reconciles a failed commit without a second post", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1);
+    const db = h.engine.store.database.db;
+    db.exec(`CREATE TEMP TRIGGER fail_completion BEFORE INSERT ON pending_wake
+      BEGIN SELECT RAISE(ABORT, 'wake interrupted'); END`);
+    await expect(h.submit(id, await h.review(id))).rejects.toThrow(/wake interrupted/);
+    db.exec("DROP TRIGGER fail_completion");
+    expect(h.engine.store.actions.getAction(id)?.status).toBe("open");
+    expect((await h.review(id)).items[0]).toMatchObject({
+      status: "unknown",
+      url: "https://github.com/example/sample/issues/1",
+    });
+    await h.submit(id, await h.review(id));
+    expect(h.posts).toEqual(["Problem 1"]);
+    expect(h.engine.store.actions.getAction(id)?.status).toBe("resolved");
+    expect(h.engine.store.pendingWakes().filter((w) => w.reason.includes(id))).toHaveLength(1);
+  });
+  it("binds prior confirmed language, a lost reply and the other independent failures across a real restart", async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-publication-"));
+    const database = Path.join(directory, "state.db");
+    const h = await deliveryFixture(database);
+    recordConversationText(
+      h.engine.store,
+      h.space.id,
+      "Peux-tu préparer les tickets nécessaires et vérifier le dépôt ?",
+    );
+    const id = await h.prepare(1, 7);
+    h.faults.set("Problem 6", "timeout");
+    h.faults.set("Problem 7", "denied");
+    const readProgress = () =>
+      h.engine.mcpServer.callTool(h.binding, "echo_read_action", { actionId: id });
+    expect(await readProgress()).toMatchObject({
+      action: { issueProgress: { total: 7, reviewGroups: [[0, 1, 2, 3, 4, 5, 6]] } },
+    });
+    const pending = await h.submit(id, await h.review(id));
+    expect(await readProgress()).toMatchObject({
+      action: {
+        issueProgress: {
+          remaining: [
+            { index: 5, status: "unknown", attempts: 1 },
+            { index: 6, status: "failed", attempts: 1 },
+          ],
+        },
+      },
+    });
+    expect(pending.items.slice(5).map((i) => i.status)).toEqual(["unknown", "failed"]);
+    h.engine.stop();
+    h.faults.clear();
+    const restarted = createIssueDraftHarness(undefined, h.git, database).engine;
+    try {
+      await restarted.start();
+      const binding = await issueBinding(restarted, h.space.id);
+      const extra = (await restarted.mcpServer.callTool(binding, "echo_prepare_issue", {
+        repository: "github.com/example/sample",
+        ...h.text(9),
+      })) as { actionId: ActionId };
+      expect(restarted.store.actions.getAction(extra.actionId)?.conversationLocale).toBe("fr");
+      expect(
+        await restarted.handleRpc(READER_ONLY, ECHO_RPC_METHODS.actionsIssueAttempts, {
+          actionId: id,
+        }),
+      ).toEqual([{ index: 5, url: null }]);
+      const fresh = (await restarted.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsIssueReview, {
+        actionId: id,
+      })) as IssueReview;
+      const result = (await restarted.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsIssueSubmit, {
+        actionId: id,
+        mutationId: "after-restart",
+        selection: fresh.items.slice(5).map((r) => ({
+          actionId: id,
+          index: r.index,
+          approval: r.approval,
+          operation: r.match ? "match" : "publish",
+        })),
+      })) as IssueReview;
+      expect(result.items.every((i) => i.status === "verified")).toBe(true);
+      expect(h.posts.filter((p) => p === "Problem 6")).toHaveLength(1);
+      expect(h.posts.filter((p) => p === "Problem 7")).toHaveLength(2);
+      expect(restarted.store.actions.getAction(id)?.resolution?.locale).toBe("fr");
+      expect(restarted.store.actions.getAction(extra.actionId)?.status).toBe("open");
+    } finally {
+      restarted.stop();
+      Fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("deduplicates intersecting bundles and blocks unresolved writes even when a new key and incomplete list hide a post", async () => {
+    const h = await deliveryFixture();
+    const x = await h.prepare(1);
+    const xy = await h.prepare(1, 2);
+    h.faults.set("Problem 1", "timeout");
+    const first = await h.submit(x, await h.review(x, true), true);
+    expect(h.posts).toEqual(["Problem 1", "Problem 2"]);
+    expect(first.items.map((i) => i.status)).toEqual(["unknown", "blocked", "verified"]);
+    h.remote.length = 0;
+    h.snapshot.problem = "incomplete";
+    expect((await h.review(xy)).items[0]?.detail).toBe("overlap");
+    await h.submit(xy, await h.review(xy));
+    expect(h.posts).toHaveLength(2);
+  });
+  it("distinguishes a manually recorded URL and verifies only the other step", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1, 2);
+    await h.engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: id,
+      mutationId: "manual",
+      resolution: {
+        optionId: ISSUE_DRAFT_OPTION_CONFIRM,
+        note: "https://github.com/example/sample/issues/123",
+        answers: { index: "0" },
+        locale: "fr",
+      },
+    });
+    const result = await h.submit(id, await h.review(id));
+    expect(result.items.map((i) => i.status)).toEqual(["recorded", "verified"]);
+    expect(h.posts).toEqual(["Problem 2"]);
+    expect(h.engine.store.actions.getAction(id)?.resolution?.rationale).toContain("manuellement");
+    const fresh = await h.engine.mcpServer.callTool(h.binding, "echo_prepare_issue", {
+      repository: "github.com/example/sample",
+      ...h.text(2),
+      idempotencyKey: "different",
+    });
+    expect(fresh).toMatchObject({
+      actionId: id,
+      posted: null,
+      verified: [{ index: 1 }],
+      manual: [{ index: 0 }],
+    });
+  });
+  it("rejects ambiguous identical results and permits a retry only on a fresh failure receipt", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1, 2);
+    for (const n of [1, 2])
+      h.remote.push({
+        ...h.text(1),
+        author: "alice",
+        url: "https://github.com/example/sample/issues/" + n,
+      });
+    h.faults.set("Problem 2", "denied");
+    const first = await h.review(id);
+    const failed = await h.submit(id, first);
+    expect(failed.items[0]?.detail).toBe("duplicate");
+    expect(failed.items[1]?.status).toBe("failed");
+    h.faults.clear();
+    await h.submit(id, first);
+    expect(h.posts).toEqual(["Problem 2"]);
+    const done = await h.submit(id, failed);
+    expect(done.items[1]?.status).toBe("verified");
+    expect(h.posts).toEqual(["Problem 2", "Problem 2"]);
+  });
+
+  it("binds a batch to one account and one review, rejects changed account and preserves unselected items", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1, 7);
+    expect(h.engine.store.actions.listActions({ spaceId: h.space.id })).toHaveLength(1);
+    const review = await h.review(id);
+    expect(review.items).toHaveLength(7);
+    expect(h.posts).toHaveLength(0);
+    h.snapshot.account = "other";
+    expect((await h.submit(id, review)).items.every((i) => i.status === "changed")).toBe(true);
+    expect(h.posts).toHaveLength(0);
+    h.snapshot.account = "alice";
+    await h.submit(id, { ...review, items: review.items.slice(1, 3) });
+    expect(h.posts).toEqual(["Problem 2", "Problem 3"]);
+    expect(h.engine.store.actions.getAction(id)?.status).toBe("open");
+    expect(issueDeliveryLinks(h.engine.store.actions.getAction(id)!)).toHaveLength(2);
+    expect(h.executed).toEqual([]);
+    await expect(
+      h.engine.handleRpc(READER_ONLY, ECHO_RPC_METHODS.actionsIssueReview, {
+        actionId: id,
+        related: false,
+      }),
+    ).rejects.toThrow();
+  });
+  it("never resends an accepted issue and retries only a rejected issue after readback", async () => {
+    const h = await deliveryFixture();
+    const id = await h.prepare(1, 7);
+    h.faults.set("Problem 6", "timeout");
+    h.faults.set("Problem 7", "denied");
+    const result = await h.submit(id, await h.review(id));
+    expect(result.items.map((i) => i.status)).toEqual([
+      ...Array(5).fill("verified"),
+      "unknown",
+      "failed",
+    ]);
+    h.faults.clear();
+    const fresh = await h.review(id);
+    const final = await h.submit(id, { ...fresh, items: fresh.items.slice(5) });
+    expect(final.items.every((i) => i.status === "verified")).toBe(true);
+    expect(h.posts.filter((s) => s === "Problem 6")).toHaveLength(1);
+    expect(h.posts.filter((s) => s === "Problem 7")).toHaveLength(2);
+    expect(h.engine.store.actions.getAction(id)?.status).toBe("resolved");
+  });
+  it("matches external work across old pending and snoozed reviews only for the same account and content", async () => {
+    const h = await deliveryFixture();
+    const a = await h.prepare(1);
+    const b = await h.prepare(2);
+    const c = await h.prepare(3);
+    await h.engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsSnooze, {
+      mutationId: "later",
+      actionId: b,
+      snoozedUntil: isoAt(epochMillis() + 3600000),
+    });
+    for (const n of [1, 2, 3])
+      h.remote.push({
+        ...h.text(n),
+        url: "https://github.com/example/sample/issues/" + n,
+        author: n === 3 ? "bob" : "alice",
+      });
+    const review = await h.review(a, true);
+    const items = review.items.filter((i) => i.match);
+    expect(items).toHaveLength(2);
+    await h.submit(a, { ...review, items }, true);
+    const wakes = h.engine.store.pendingWakes().filter((w) => w.reason.includes(a));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.reason).toContain(b);
+    expect(wakes[0]?.reason).not.toContain(c);
+    for (const id of [a, b])
+      expect(h.engine.store.actions.getAction(id)).toMatchObject({
+        resolvedBy: "external",
+        status: "resolved",
+        snoozedUntil: null,
+      });
+    expect(h.engine.store.actions.getAction(c)?.status).toBe("open");
+    expect(h.posts).toEqual([]);
+  });
+  it("prefers the native user turn to an earlier starter and pins the manual URL receipt", async () => {
+    const h = await deliveryFixture();
+    recordConversationText(
+      h.engine.store,
+      h.space.id,
+      "Please review the project and report the issue.",
+    );
+    const turns: RunId[] = [];
+    const binding = await issueBinding(h.engine, h.space.id, {
+      readUserLocale: async (runId) => {
+        turns.push(runId);
+        return "fr";
+      },
+    });
+    const { actionId } = (await h.engine.mcpServer.callTool(binding, "echo_prepare_issue", {
+      repository: "github.com/example/sample",
+      ...h.text(1),
+    })) as { actionId: ActionId };
+    expect(turns).toEqual(["run_active"]);
+    const action = h.engine.store.actions.getAction(actionId)!;
+    expect(action.conversationLocale).toBe("fr");
+    expect(action.ask).toContain("Vérifier le brouillon");
+    expect(action.options[1]?.label).toBe("Ne pas publier");
+    expect(readIssueDraft(action)).toMatchObject(h.text(1));
+    const url = "https://github.com/example/sample/issues/42";
+    const saved = (await h.engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      mutationId: "native-confirmation",
+      resolution: { optionId: ISSUE_DRAFT_OPTION_CONFIRM, note: url, locale: "en" },
+    })) as Action;
+    expect(saved.resolution?.locale).toBe("fr");
+    expect(saved.resolution?.rationale).toContain("Lien confirmé par l’utilisateur");
+    expect(readIssuePublicationReceipt(saved)).toMatchObject({ url, verification: "unverified" });
+  });
+
+  it("never infers conversation language from issue text, and keeps French in an English public report", async () => {
+    const h = await deliveryFixture();
+    const first = await h.prepare(1);
+    expect(h.engine.store.actions.getAction(first)?.conversationLocale).toBeUndefined();
+    recordConversationText(
+      h.engine.store,
+      h.space.id,
+      "Peux-tu vérifier les dernières versions du projet et préparer le signalement ?",
+    );
+    const id = await h.prepare(2);
+    const action = h.engine.store.actions.getAction(id)!;
+    expect(action.conversationLocale).toBe("fr");
+    expect(readIssueDraft(action)?.body).toBe(h.text(2).body);
+    await h.engine.handleRpc(OPERATOR, ECHO_RPC_METHODS.actionsResolve, {
+      actionId: id,
+      mutationId: "cancel",
+      resolution: { optionId: "dismiss", locale: "en" },
+    });
+    expect(h.engine.store.actions.getAction(id)?.resolution?.locale).toBe("fr");
   });
 });

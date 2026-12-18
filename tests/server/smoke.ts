@@ -221,7 +221,7 @@ async function main(): Promise<void> {
       };
     };
     const toolNames = mcpListBody.result.tools.map((t) => t.name);
-    assert(toolNames.length === 33, `Expected 33 space-scoped MCP tools, got ${toolNames.length}`);
+    assert(toolNames.length === 34, `Expected 34 space-scoped MCP tools, got ${toolNames.length}`);
     for (const name of [
       "echo_list_projects",
       "echo_inspect_access",

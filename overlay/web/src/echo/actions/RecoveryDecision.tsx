@@ -1,7 +1,9 @@
 import {
   ECHO_RPC_METHODS,
+  isCorrectionReviewSummary,
   isWorkerRecovery,
   pinnedResolutionLocale,
+  workerRecoveryCopy,
   workerRecoveryCountTitle,
   type Action,
   type ActionLocale,
@@ -11,13 +13,17 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import type { EchoContextValue } from "../EchoProvider";
 import { threadRouteState } from "../sidebar/threadRouteState";
-import { Button } from "../t3";
+import { Button, toastManager } from "../t3";
+import { CorrectionControls, RecoveryItem, selectedCorrections } from "./RecoveryCorrections";
 import { recoveryDecisionCopy } from "./actionLocale";
 import type { ReportCommit } from "./reportItems";
 import { useRecoveryAccess, useRecoveryLanguage } from "./recoverySubjects";
 import { useActionDecisionLocale, usePublishRecoveryPageLocale } from "./useActionDecisionLocale";
 
-type Client = Pick<EchoContextValue, "rpc" | "activeHostEnvironmentId" | "status" | "state"> &
+type Client = Pick<
+  EchoContextValue,
+  "rpc" | "mutate" | "activeHostEnvironmentId" | "status" | "state"
+> &
   Partial<Pick<EchoContextValue, "refreshSnapshot">>;
 type Page = RecoveryPage;
 type View = {
@@ -100,12 +106,14 @@ function WorkList({
   locale,
   change,
   next,
+  corrections,
 }: {
   page: Page;
   action: Action;
   locale: ActionLocale;
   change?: string | undefined;
   next: () => void;
+  corrections: React.ComponentProps<typeof CorrectionControls>;
 }) {
   const copy = recoveryDecisionCopy(locale);
   const saved = page.status === "resolved";
@@ -114,6 +122,9 @@ function WorkList({
   const retry = optionId === "retry";
   const hasKnownOutcome = optionId === "retry" || optionId === "dismiss";
   const receipt = retry ? copy.returnedReceipt : copy.closedReceipt;
+  const fr = locale === "fr";
+  const omitted =
+    page.itemCount - page.reports.reduce((sum, report) => sum + report.items.length, 0);
   if (!page.reportCount)
     return saved ? (
       <div role="status" className="my-4 space-y-1 text-sm text-muted-foreground">
@@ -143,7 +154,11 @@ function WorkList({
               {workerRecoveryCountTitle(page.itemCount, page.reportCount, locale)}
             </p>
           )}
-          <p>{copy.openContext}</p>
+          <p>
+            {isCorrectionReviewSummary(action.summary)
+              ? workerRecoveryCopy(page.reportCount, locale, page.itemCount, true).summary
+              : copy.openContext}
+          </p>
           {snoozed && <p>{copy.snoozedNote}</p>}
         </div>
       )}
@@ -171,8 +186,19 @@ function WorkList({
           )}
           {report.items.length ? (
             <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">
-              {listedItems(report.items).map(({ key, text }) => (
-                <li key={key}>{text}</li>
+              {listedItems(report.items).map(({ key, text }, index) => (
+                <li key={key} className="py-1">
+                  {report.previews?.[index] ? (
+                    <RecoveryItem
+                      {...corrections}
+                      report={report}
+                      item={report.previews[index]}
+                      text={text}
+                    />
+                  ) : (
+                    text
+                  )}
+                </li>
               ))}
             </ul>
           ) : (
@@ -186,11 +212,19 @@ function WorkList({
           {saved ? copy.unavailableSavedDetail : copy.unavailableOpenDetail}
         </p>
       )}
+      {omitted > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {fr
+            ? `${omitted} élément${omitted === 1 ? "" : "s"} non affiché${omitted === 1 ? "" : "s"}`
+            : `${omitted} more item${omitted === 1 ? "" : "s"} not shown`}
+        </p>
+      )}
       {page.next !== null && (
         <Button variant="outline" size="sm" onClick={next}>
           {copy.showMoreReports(page.reports.length, page.reportCount - page.unavailable)}
         </Button>
       )}
+      <CorrectionControls {...corrections} />
       {page.status === "open" && <p className="text-xs text-muted-foreground">{copy.snoozeHint}</p>}
     </section>
   );
@@ -210,10 +244,12 @@ export function useRecoveryDecision(
     action?.spaceId,
     action?.id,
     action?.createdAt,
+    canOperate,
   ]);
   const [view, setView] = useState<View>();
   const [request, setRequest] = useState({ offset: 0, serial: 0 });
   const [submitting, setSubmitting] = useState(false);
+  const [selection, setSelection] = useState<{ scope: string; selected: ReadonlySet<string> }>();
   const pending = useRef(false);
   // Hide old details synchronously when authorization or ownership changes.
   const access = useRecoveryAccess(state, active);
@@ -310,14 +346,70 @@ export function useRecoveryDecision(
       ? appLanguage
       : decisionLocale;
   const copy = recoveryDecisionCopy(detailLocale);
+  const fr = detailLocale === "fr";
+  const scope = JSON.stringify([identity, access, page?.visibility, page?.version, page?.status]);
+  const selected = selection?.scope === scope ? selection.selected : new Set<string>();
+  const correcting = selected.size > 0;
+  const busy = loading || submitting || !canOperate;
   const disabled =
     active &&
-    (!canOperate ||
-      loading ||
-      submitting ||
+    (busy ||
+      correcting ||
       action.status !== "open" ||
       page?.status !== "open" ||
       !page.reportCount);
+  async function confirmCorrections() {
+    if (
+      !active ||
+      busy ||
+      pending.current ||
+      !origin?.spaceId ||
+      origin.status !== "open" ||
+      page?.status !== "open" ||
+      !correcting
+    )
+      return;
+    const items = selectedCorrections(page, selected, fr);
+    pending.current = true;
+    setSubmitting(true);
+    try {
+      if (items.length !== selected.size) throw new Error("Selection changed.");
+      const { corrected } = await client.mutate<{ corrected: number }>(
+        ECHO_RPC_METHODS.orchestratorDismissExtractions,
+        {
+          spaceId: origin.spaceId,
+          actionId: origin.id,
+          recoveryVersion: page.version,
+          confirmed: true,
+          items,
+        },
+      );
+      toastManager.add({
+        type: "success",
+        title: fr
+          ? corrected === 1
+            ? "1 erreur d’extraction corrigée"
+            : `${corrected} erreurs d’extraction corrigées`
+          : corrected === 1
+            ? "1 extraction corrected"
+            : `${corrected} extractions corrected`,
+      });
+    } catch {
+      toastManager.add({
+        type: "error",
+        title: fr ? "Corrections non confirmées" : "Corrections unconfirmed",
+        description: fr
+          ? "Vérifiez les sources, les dépendances et les droits d’accès dans la liste actualisée."
+          : "Check the sources, dependencies and access in the refreshed list.",
+      });
+    } finally {
+      setSelection(undefined);
+      setSubmitting(false);
+      pending.current = false;
+      reload();
+      void refreshSnapshot?.().catch(() => undefined);
+    }
+  }
   async function choose(target: Action, optionId: string) {
     if (!active || disabled || pending.current || !page || target.id !== origin?.id) return;
     pending.current = true;
@@ -368,6 +460,13 @@ export function useRecoveryDecision(
       <WorkList
         page={page}
         action={action}
+        corrections={{
+          fr,
+          selected,
+          busy,
+          select: (next) => setSelection({ scope, selected: next }),
+          confirm: () => void confirmCorrections(),
+        }}
         locale={detailLocale}
         change={current?.change?.[detailLocale]}
         next={() => {

@@ -305,6 +305,7 @@ export const ECHO_MCP_TOOL_NAMES = [
   "echo_read_thread",
   "echo_read_worker_result",
   "echo_account_item",
+  "echo_propose_extraction_corrections",
   "echo_read_route",
   "echo_report_route",
   "echo_acknowledge_route",

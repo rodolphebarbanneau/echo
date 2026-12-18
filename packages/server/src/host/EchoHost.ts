@@ -11,6 +11,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import type {
+  ActionLocale,
   EffectPayload,
   OrchestratorHistoryPage,
   OrchestratorProfile,
@@ -47,6 +48,8 @@ export interface EchoProviderSession {
   readonly providerSessionId: string;
   readonly clarification: boolean;
   readonly activeRun: () => Promise<RunId | null>;
+  /** Language of the user's native composer message in this exact turn. */
+  readonly readUserLocale?: (runId: RunId) => Promise<ActionLocale | null>;
 }
 
 export interface EchoSessionLease {
@@ -158,11 +161,13 @@ export interface EchoHost {
     ensureCurrent: () => void,
   ) => Promise<void>;
   /** In-process effect execution on Master via OrchestratorV2 / ThreadLaunchService / PullRequestService / GitWorkflowService. */
+  readonly checksBeforeWorkerDispatch?: boolean;
   readonly executeMasterEffect?: (
     effect: EffectPayload,
     t3CommandId: string,
     workerModel?: ModelSelection | null,
     ensureRunning?: CheckoutGuard,
+    targetThreadId?: ThreadId,
   ) => Promise<{ readonly threadId?: ThreadId; readonly runId?: RunId; readonly detail?: string }>;
   /** Read rotated conversations from the existing Master workspace without starting a thread. */
   readonly listMasterOrchestratorHistory?: (input: {

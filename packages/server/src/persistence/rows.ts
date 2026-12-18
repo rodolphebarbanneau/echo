@@ -231,6 +231,9 @@ export function mapAction(r: Record<string, unknown>): Action {
       ? { createdRevision: Number(r.created_revision) }
       : {}),
     ...(r.review_revision ? { reviewRevision: Number(r.review_revision) } : {}),
+    ...(r.conversation_locale === "fr" || r.conversation_locale === "en"
+      ? { conversationLocale: r.conversation_locale }
+      : {}),
     createdAt: r.created_at as IsoDateTime,
     resolvedAt: (r.resolved_at as IsoDateTime | null) ?? null,
   });

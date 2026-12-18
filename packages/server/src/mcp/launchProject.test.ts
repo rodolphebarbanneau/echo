@@ -141,6 +141,52 @@ async function setup(
 }
 
 describe("worker Project selection", () => {
+  it("distinguishes identical work and review requests before and after closing and disables an incomplete check", async () => {
+    const h = await setup();
+    h.link();
+    h.repositoryReads(false);
+    const call = (purpose: "work" | "review") =>
+      h.launch({ repository, title: "Verify project", idempotencyKey: purpose, purpose });
+    const first = await call("work");
+    const second = await call("review");
+    const detail = (actionId: ActionId) =>
+      h.engine.handleRpc(operator, rpc.actionsLaunchCheck, { actionId });
+    expect(await detail(first.actionId!)).toMatchObject({
+      purpose: "work",
+      request: "Verify project",
+      recheck: "available",
+    });
+    expect(await detail(second.actionId!)).toMatchObject({
+      purpose: "review",
+      request: "Verify project",
+      recheck: "available",
+    });
+    expect(await h.engine.handleRpc(operator, rpc.recentInspectionFailure, {})).toMatchObject({
+      operation: "launch",
+    });
+    const inspect = vi.spyOn(h.engine.gateway, "openInspection");
+    h.store.database.db
+      .prepare("UPDATE worker_operation SET project_request_json=NULL WHERE id=?")
+      .run(second.operationId!);
+    expect(await detail(second.actionId!)).toMatchObject({
+      recheck: "unavailable",
+      history: [{ source: null, delivery: "refused" }],
+    });
+    await expect(
+      h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+        actionId: second.actionId,
+        mutationId: "no-check",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await h.choose(h.store.actions.getAction(first.actionId!)!, "dismiss");
+    expect(await detail(first.actionId!)).toMatchObject({
+      recheck: "closed",
+      history: [{ purpose: "work", delivery: "refused" }],
+    });
+    expect(h.store.actions.getAction(second.actionId!)?.status).toBe("open");
+    expect(inspect).not.toHaveBeenCalled();
+    expect(h.executed).toEqual([]);
+  });
   it("can inspect public B and reconcile a manual issue after a failed launch on A and a lost acknowledgement", async () => {
     const fetch = vi.fn(async () =>
       Response.json({

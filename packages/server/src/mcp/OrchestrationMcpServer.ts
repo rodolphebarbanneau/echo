@@ -89,7 +89,7 @@ export class OrchestrationMcpServer {
 
   constructor(deps: ToolServices) {
     this.store = deps.store;
-    this.operations = new WorkerOperations(deps.store, deps.dispatcher);
+    this.operations = new WorkerOperations(deps.store, deps.dispatcher, deps.executor);
     this.threads = deps.threads;
     this.dispatcher = deps.dispatcher;
     this.handlers = {
@@ -97,7 +97,7 @@ export class OrchestrationMcpServer {
       ...createInspectionTools(deps),
       ...createPublicGitHubTools(deps),
       ...createIssueDraftTools(deps),
-      ...createWorkerInboxTools(deps),
+      ...createWorkerInboxTools(deps, this.operations),
       ...createRouteTools(deps),
       ...createProposalTools(deps),
       ...createWorkerEffectTools(deps),
@@ -375,7 +375,7 @@ export class OrchestrationMcpServer {
             : null;
           if (!action || action.spaceId !== binding.spaceId)
             throw new Error("This issue draft is no longer available.");
-          return issueDraftReplayOutcome(action);
+          return issueDraftReplayOutcome(action, this.store);
         }
         return cached.value;
       }
@@ -403,6 +403,18 @@ export class OrchestrationMcpServer {
       if (prior) {
         if (prior.digest !== digest)
           throw new Error("This idempotency key was already used for a different request.");
+        if (toolName === "echo_create_action" || toolName === "echo_update_action") {
+          const receipt = prior.value as { actionId: ActionId; status: string };
+          const action = this.store.actions.getAction(receipt.actionId);
+          if (!action || action.spaceId !== binding.spaceId)
+            throw new Error("This decision is no longer available in this Space.");
+          return {
+            actionId: action.id,
+            status: action.status,
+            ...(action.reviewRevision && { reviewRevision: action.reviewRevision }),
+            ...(receipt.status !== action.status && { statusAtCommit: receipt.status }),
+          };
+        }
         if (toolName === "echo_request_assistance") {
           // A retry identifies the same offer, even after it expires or is replaced.
           const action = this.store.actions.getAction(
@@ -418,7 +430,7 @@ export class OrchestrationMcpServer {
           );
           if (!action || action.spaceId !== binding.spaceId)
             throw new Error("This issue draft is no longer available.");
-          return issueDraftReplayOutcome(action);
+          return issueDraftReplayOutcome(action, this.store);
         }
         return prior.value;
       }

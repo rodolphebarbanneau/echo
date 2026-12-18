@@ -28,8 +28,97 @@ import { ActionDetailSurface } from "./ActionsSurface";
 import { ActionView } from "./ActionView";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { IssueDraftPanel } from "./IssueDraftPanel";
+import { presentActionForDisplay } from "./actionLocale";
 
 const NOW = "2026-12-18T12:00:00.000Z" as IsoDateTime;
+
+it("uses the app fallback only when no conversation signal was recorded, then pins history", () => {
+  const { conversationLocale: _signal, ...draft } = makeDraftAction("en");
+  const fr = presentActionForDisplay(draft, { appLanguage: "fr" });
+  expect(fr.ask).toContain("Vérifier le brouillon");
+  expect(fr.optionLabel(draft.options[1]!)).toBe("Ne pas publier");
+  expect(
+    presentActionForDisplay({ ...draft, conversationLocale: "en" }, { appLanguage: "fr" }).locale,
+  ).toBe("en");
+  for (const optionId of ["confirm_published", "dismiss"]) {
+    const saved: Action = {
+      ...draft,
+      status: "resolved",
+      resolvedBy: "user",
+      resolution: { optionId, locale: "fr" },
+    };
+    expect(presentActionForDisplay(saved, { appLanguage: "en" }).ask).toBe(fr.ask);
+  }
+});
+
+it("previews the account, selects only explicit posts and cancels without writing", async () => {
+  const draft = makeDraftAction("fr");
+  const mutate = vi.fn();
+  const context = draftContext(draft, mutate);
+  const items = [0, 1].map((index) => ({
+    actionId: draft.id,
+    index,
+    approval: "proof" + index,
+    title: "Report " + index,
+    body: "Public text " + index,
+    match: null,
+    duplicates: [],
+    url: null,
+    status: "pending",
+    detail: null,
+  }));
+  const review = { repository: draft.sourceRef, account: "alice", problem: null, items };
+  const rpc = vi
+    .fn()
+    .mockImplementation(async (method: string) =>
+      method === ECHO_RPC_METHODS.actionsIssueAttempts ? [] : review,
+    );
+  mutate.mockResolvedValue({
+    ...review,
+    items: [items[0], { ...items[1], status: "verified", url: draft.sourceRef + "/issues/2" }],
+  });
+  await using screen = await render(
+    <EchoContext value={{ ...context, rpc }}>
+      <IssueDraftPanel action={draft} disabled={false} locale="fr" onChoose={vi.fn()} />
+    </EchoContext>,
+  );
+  expect(rpc).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.actionsIssueAttempts, {
+    actionId: draft.id,
+  });
+  const open = screen.getByRole("button", { name: "Vérifier le compte et les doublons" });
+  await open.click();
+  await expect.element(screen.getByText(/@alice/)).toBeVisible();
+  await screen.getByRole("checkbox", { name: "Report 0" }).click();
+  await screen.getByRole("button", { name: "Annuler" }).click();
+  expect(mutate).not.toHaveBeenCalled();
+  await open.click();
+  await screen.getByRole("checkbox", { name: "Report 1" }).click();
+  await screen.getByRole("button", { name: "Publier sur GitHub (1)" }).click();
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.actionsIssueSubmit, {
+    actionId: draft.id,
+    related: false,
+    locale: "fr",
+    selection: [{ actionId: draft.id, index: 1, approval: "proof1", operation: "publish" }],
+  });
+});
+
+it("recovers an uncertain post on open without contacting GitHub or starting another submission", async () => {
+  const action = makeDraftAction("en");
+  const mutate = vi.fn();
+  const url = "https://github.com/rodolphebarbanneau/echo/issues/123";
+  const rpc = vi.fn().mockResolvedValue([{ index: 0, url }]);
+  await using screen = await render(
+    <EchoContext value={{ ...draftContext(action, mutate), rpc }}>
+      <IssueDraftPanel action={action} disabled={false} locale="en" onChoose={vi.fn()} />
+    </EchoContext>,
+  );
+  await expect.element(screen.getByText(/GitHub may already have received/)).toBeVisible();
+  await expect.element(screen.getByRole("link", { name: url })).toHaveAttribute("href", url);
+  expect(rpc).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.actionsIssueAttempts, {
+    actionId: action.id,
+  });
+  expect(mutate).not.toHaveBeenCalled();
+});
 
 function makeDraftAction(locale: "en" | "fr", redacted = false): Action {
   const repo = parsePublicGitHubRepository("github.com/rodolphebarbanneau/echo")!;
@@ -44,6 +133,7 @@ function makeDraftAction(locale: "en" | "fr", redacted = false): Action {
     sourceRef: repo.canonical,
     dedupeKey: "issue-draft:spc_1:content:ui",
     kind: "review",
+    conversationLocale: locale,
     rank: 18,
     ask: copy.ask,
     summary: copy.summary,
@@ -199,7 +289,11 @@ function draftContext(action: Action, mutate: EchoContextValue["mutate"]): EchoC
     hostProbes: new Map(),
     localRole: "master",
     refreshHostProbes: vi.fn(),
-    rpc: vi.fn().mockResolvedValue({ results: [] }),
+    rpc: vi
+      .fn()
+      .mockImplementation(async (method: string) =>
+        method === ECHO_RPC_METHODS.actionsIssueAttempts ? [] : { results: [] },
+      ),
     mutate,
     refreshSnapshot: vi.fn(),
     retryConnection: vi.fn(),

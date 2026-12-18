@@ -243,8 +243,12 @@ test("Alpha 9 WAL workspace keeps its assignments, routed work and delivery rece
   const records = (db: DatabaseSync) =>
     tables.map((table) => db.prepare("SELECT * FROM " + table).all());
   const data = withDatabase(home, records);
-  // Schema 23 adds a revision to every existing decision, initially unedited.
-  for (const action of data[tables.indexOf("action")]!) action.review_revision = 0;
+  // Existing decisions are unedited. Schema 24 leaves the original conversation
+  // language unknown unless the host actually observed it.
+  for (const action of data[tables.indexOf("action")]!) {
+    action.review_revision = 0;
+    action.conversation_locale = null;
+  }
   const before = databaseFiles(home);
   assert.deepEqual(await migrateSpaces(home), {
     from: alpha9,

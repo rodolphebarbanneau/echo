@@ -10,7 +10,6 @@ import {
 import * as Schema from "effect/Schema";
 import {
   assistanceExpiresAt,
-  isWorkerRecovery,
   DEFAULT_ORCHESTRATOR_PROFILE,
   profileFromSelection,
   ECHO_RPC_METHODS,
@@ -82,15 +81,19 @@ import { createWorkspaceHandlers } from "./workspaceRpc.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
-const DIGEST_BOUND_MUTATIONS = new Set<EchoRpcMethod>([
-  ECHO_RPC_METHODS.actionsRecheckLaunch,
-  ECHO_RPC_METHODS.orchestratorControlReportItems,
-  ECHO_RPC_METHODS.orchestratorRestartReportItems,
-  ECHO_RPC_METHODS.orchestratorDismissExtraction,
+const ACTION_RECEIPTS = new Set<EchoRpcMethod>([
+  ECHO_RPC_METHODS.actionsSnooze,
+  ECHO_RPC_METHODS.actionsUnsnooze,
+  ECHO_RPC_METHODS.actionsDismiss,
+  ECHO_RPC_METHODS.actionsReopen,
+  ECHO_RPC_METHODS.actionsResolve,
+  ECHO_RPC_METHODS.actionsAttachSideChat,
 ]);
 
 const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
+  ECHO_RPC_METHODS.orchestratorDismissExtractions,
   ECHO_RPC_METHODS.actionsRecheckLaunch,
+  ECHO_RPC_METHODS.actionsIssueSubmit,
   ECHO_RPC_METHODS.orchestratorControlReportItems,
   ECHO_RPC_METHODS.orchestratorRestartReportItems,
   ECHO_RPC_METHODS.actionsResolve,
@@ -106,6 +109,7 @@ export interface OrchestrationEngineOptions {
   readonly sandbox?: WidgetSandbox;
   readonly publicGitHub?: PublicGitHubReaderOptions;
   readonly verifyPublicGitHubIssue?: PublicGitHubIssueVerifier;
+  readonly githubIssues?: import("../engine/GitHubIssues.ts").GitHubIssues;
   readonly dbPath?: string;
   readonly wakeCoalesceMs?: number;
   readonly wakeMaxCoalesceMs?: number;
@@ -249,6 +253,7 @@ export class OrchestrationEngine {
         this.reconcileLaunch(spaceId, environmentId, threadId);
       },
       (...args) => this.wakeDispatcher.inbox.operationSource(...args),
+      (id) => this.deliveries.recovered(id),
     );
     this.evidence = new EvidenceResolver(this.gateway);
     this.orchestratorThreads = new OrchestratorThreads(this.host, this.store);
@@ -466,6 +471,7 @@ export class OrchestrationEngine {
         deliveries: this.deliveries,
         metrics: this.metrics,
         executor: this.executor,
+        ...(options.githubIssues ? { githubIssues: options.githubIssues } : {}),
         ...(options.verifyPublicGitHubIssue
           ? { verifyPublicGitHubIssue: options.verifyPublicGitHubIssue }
           : {}),
@@ -803,6 +809,7 @@ export class OrchestrationEngine {
     if (!this.disableBackgroundTimers) {
       void this.enrolment.retryPendingRevocations().catch(() => {});
       this.wakeDispatcher.restorePending();
+      this.mcpServer.operations.reconcileOutstanding();
       void this.mirror.pollAll();
       this.mirror.start(2_500);
       this.startAutomationTimers();
@@ -816,6 +823,7 @@ export class OrchestrationEngine {
         this.workerJobs.pump();
         this.deliveries.reconcile();
         this.reviewLoop.expire();
+        this.mcpServer.operations.reconcileOutstanding();
         this.wakeDispatcher.inbox.recover();
         this.wakeSnoozedActions();
       }, 30_000);
@@ -899,7 +907,10 @@ export class OrchestrationEngine {
               AuthOrchestrationOperateScope,
               ...(delegated ? [] : [requiredScope]),
             ]
-          : method === ECHO_RPC_METHODS.actionsLaunchCheck ||
+          : method === ECHO_RPC_METHODS.orchestratorDismissExtractions ||
+              method === ECHO_RPC_METHODS.actionsIssueReview ||
+              method === ECHO_RPC_METHODS.actionsIssueSubmit ||
+              method === ECHO_RPC_METHODS.actionsLaunchCheck ||
               method === ECHO_RPC_METHODS.actionsRecheckLaunch
             ? [AuthOrchestrationReadScope, AuthOrchestrationOperateScope]
             : [requiredScope];
@@ -930,27 +941,49 @@ export class OrchestrationEngine {
             code: "conflict",
             reason: "Mutation ID reused with a different request.",
           });
-        const cached = this.store.mutations.getCachedMutation<unknown>(mutationId, method, actor);
-        if (cached !== null) {
+        const envelope = this.store.mutations.getCachedMutation<unknown>(mutationId, method, actor);
+        if (envelope !== null) {
+          // Old Space creation receipts contain the complete normalized input.
+          // Validate every field before returning the original Space on upgrade.
           if (
-            DIGEST_BOUND_MUTATIONS.has(method) ||
-            (method === ECHO_RPC_METHODS.actionsResolve &&
-              typeof cached === "object" &&
-              "requestDigest" in cached)
+            method === ECHO_RPC_METHODS.spacesCreate &&
+            typeof envelope === "object" &&
+            !("requestDigest" in envelope)
           ) {
-            // A retry must identify the exact operation, selection and revisions.
+            const saved = envelope as Partial<{
+              id: SpaceId;
+              name: string;
+              color: string;
+              description: string;
+            }>;
             if (
-              typeof cached !== "object" ||
-              !("requestDigest" in cached) ||
-              cached.requestDigest !== requestDigest ||
-              !("receipt" in cached)
-            )
-              throw new EchoRpcError({
-                code: "conflict",
-                reason: "Mutation ID reused with a different request.",
-              });
-            return cached.receipt;
+              saved.id &&
+              typeof payload.name === "string" &&
+              payload.name === saved.name &&
+              typeof payload.color === "string" &&
+              payload.color === saved.color &&
+              (payload.description === undefined ? "" : payload.description) ===
+                saved.description &&
+              Object.keys(payload).every((field) =>
+                ["name", "description", "color", "mutationId"].includes(field),
+              )
+            ) {
+              const current = this.store.getSpace(saved.id);
+              if (current) return current;
+            }
           }
+          // Other legacy receipts cannot prove which payload was applied. Do not
+          // replay the write or present their response as the result of a new request.
+          if (typeof envelope !== "object" || !("requestDigest" in envelope))
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "This operation already completed. Refresh to see the current state.",
+            });
+          if (envelope.requestDigest !== requestDigest)
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "Mutation ID reused with a different request.",
+            });
           if (method === ECHO_RPC_METHODS.fleetEnrolDevice) {
             const reply = this.enrolmentReplies.get(key);
             if (
@@ -968,65 +1001,38 @@ export class OrchestrationEngine {
                 "This enrolment already completed. Its pairing links are no longer available.",
             });
           }
-          if (
-            method === ECHO_RPC_METHODS.actionsSnooze ||
-            method === ECHO_RPC_METHODS.actionsUnsnooze ||
-            method === ECHO_RPC_METHODS.actionsAttachSideChat
-          ) {
-            const saved = cached as Action;
-            if (assistanceExpiresAt(saved) !== null) {
-              if (saved.id !== payload.actionId)
-                throw new EchoRpcError({
-                  code: "conflict",
-                  reason: "This mutation belongs to a different assistance request.",
-                });
-              const current = this.store.actions.getAction(saved.id);
-              if (!current)
-                throw new EchoRpcError({
-                  code: "conflict",
-                  reason: "Assistance is no longer available.",
-                });
-              if (
-                method === ECHO_RPC_METHODS.actionsAttachSideChat &&
-                (!current.sideChatThreadId ||
-                  current.sideChatThreadId !== saved.sideChatThreadId ||
-                  (payload.sideChatThreadId !== undefined &&
-                    payload.sideChatThreadId !== current.sideChatThreadId) ||
-                  !current.spaceId ||
-                  current.spaceId !== saved.spaceId ||
-                  this.store.getSpace(current.spaceId)?.status !== "active" ||
-                  this.store.actions.findActionBySideChat(current.sideChatThreadId)?.id !==
-                    current.id)
-              )
-                throw new EchoRpcError({
-                  code: "conflict",
-                  reason: "This conversation is no longer linked to this assistance request.",
-                });
-              return { ...saved, ...current };
-            }
-          }
-          if (method === ECHO_RPC_METHODS.actionsResolve) {
-            const saved = cached as Action;
+          // Keep the historical receipt immutable. RPCs returning an Action
+          // always describe its current state, even after a later transition.
+          const cached = "receipt" in envelope ? envelope.receipt : undefined;
+          if (ACTION_RECEIPTS.has(method)) {
+            const saved = cached as Action & {
+              parentThreadId?: string;
+              sideChatEnvironmentId?: string;
+            };
+            const current =
+              saved?.id === payload.actionId && saved?.id && this.store.actions.getAction(saved.id);
+            if (!current || current.spaceId !== saved.spaceId)
+              throw new EchoRpcError({
+                code: "conflict",
+                reason: "The original decision is no longer available here.",
+              });
+            if (method !== ECHO_RPC_METHODS.actionsAttachSideChat) return current;
             if (
-              saved.id !== payload.actionId ||
-              (isWorkerRecovery(saved) &&
-                (!payload.recoveryVersion ||
-                  payload.recoveryVersion !==
-                    this.store.database.db
-                      .prepare("SELECT version FROM worker_recovery_receipt WHERE action_id=?")
-                      .get(saved.id)?.version)) ||
-              canonicalJson(saved.resolution) !==
-                canonicalJson({
-                  ...(payload.resolution as Record<string, unknown>),
-                  ...(typeof payload.saveRuleText === "string" && payload.saveRuleText.trim()
-                    ? { savedRule: payload.saveRuleText.trim() }
-                    : {}),
-                })
+              !current.sideChatThreadId ||
+              current.sideChatThreadId !== saved.sideChatThreadId ||
+              !current.spaceId ||
+              this.store.getSpace(current.spaceId)?.status !== "active" ||
+              this.store.actions.findActionBySideChat(current.sideChatThreadId)?.id !== current.id
             )
               throw new EchoRpcError({
                 code: "conflict",
-                reason: "This mutation already recorded a different decision.",
+                reason: "This conversation is no longer linked to this decision.",
               });
+            return {
+              ...current,
+              parentThreadId: saved.parentThreadId,
+              sideChatEnvironmentId: saved.sideChatEnvironmentId,
+            };
           }
           return cached;
         }
@@ -1056,24 +1062,29 @@ export class OrchestrationEngine {
       const actionId = ACTION_TRANSITIONS.has(method)
         ? requireRpcString(payload, "actionId")
         : null;
-      if (actionId && this.pendingActionTransitions.has(actionId)) {
+      // A grouped submission can update reviews other than the one the user opened.
+      const transitions = new Set(actionId ? [actionId] : []);
+      if (method === ECHO_RPC_METHODS.actionsIssueSubmit && Array.isArray(payload.selection)) {
+        for (const entry of payload.selection) {
+          if (typeof entry?.actionId === "string") transitions.add(entry.actionId);
+        }
+      }
+      if ([...transitions].some((id) => this.pendingActionTransitions.has(id))) {
         throw new EchoRpcError({
           code: "conflict",
           reason: "This action is already being updated.",
         });
       }
-      if (actionId) this.pendingActionTransitions.add(actionId);
+      for (const id of transitions) this.pendingActionTransitions.add(id);
       try {
         // Decision delivery records its receipt in the outbox transaction.
         const { commit, complete } = this.store.mutation(
           mutationId && method !== ECHO_RPC_METHODS.actionsResolve
             ? (value) =>
-                this.store.mutations.saveCachedMutation(
-                  mutationId,
-                  method,
-                  actor,
-                  DIGEST_BOUND_MUTATIONS.has(method) ? { requestDigest, receipt: value } : value,
-                )
+                this.store.mutations.saveCachedMutation(mutationId, method, actor, {
+                  requestDigest,
+                  receipt: value,
+                })
             : undefined,
         );
         const request = Promise.resolve(
@@ -1091,7 +1102,7 @@ export class OrchestrationEngine {
           this.pendingMutations.delete(key);
           this.mutationDigests.delete(key);
         }
-        if (actionId) this.pendingActionTransitions.delete(actionId);
+        for (const id of transitions) this.pendingActionTransitions.delete(id);
       }
     } catch (err) {
       this.metrics.rpcErrors += 1;

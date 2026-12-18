@@ -265,6 +265,7 @@ export function isIssueDraftAction(action: Action): boolean {
 export function issueDraftActionCopy(
   repository: PublicGitHubRepository,
   locale: ActionLocale,
+  count = 1,
 ): {
   readonly ask: string;
   readonly summary: string;
@@ -272,10 +273,12 @@ export function issueDraftActionCopy(
 } {
   if (locale === "fr") {
     return {
-      ask: `Vérifier le brouillon de ticket GitHub pour ${repository.canonical}`,
+      ask:
+        count > 1
+          ? `Examiner ${count} tickets pour ${repository.canonical}`
+          : `Vérifier le brouillon de ticket GitHub pour ${repository.canonical}`,
       summary:
-        `Destination : ${repository.canonical}. Echo ne publie jamais automatiquement sur GitHub. ` +
-        `Vérifiez les doublons éventuels, copiez le titre et le texte, ouvrez le formulaire GitHub vierge pour publier vous-même, puis confirmez l’URL publique du ticket ou annulez.`,
+        "Examinez les doublons et le texte public. Choisissez les tickets à publier avec votre compte GitHub ou utilisez le formulaire manuel.",
       options: [
         {
           id: ISSUE_DRAFT_OPTION_CONFIRM,
@@ -291,10 +294,12 @@ export function issueDraftActionCopy(
     };
   }
   return {
-    ask: `Review GitHub issue draft for ${repository.canonical}`,
+    ask:
+      count > 1
+        ? `Review ${count} GitHub issues for ${repository.canonical}`
+        : `Review GitHub issue draft for ${repository.canonical}`,
     summary:
-      `Destination: ${repository.canonical}. Echo never posts to GitHub automatically. ` +
-      `Check for duplicates, copy the reviewed title and body, open GitHub’s blank new-issue form to post explicitly, then confirm the published public issue URL or cancel.`,
+      "Check for duplicates and review the public text. Choose which issues to publish with your GitHub account or use the manual form.",
     options: [
       {
         id: ISSUE_DRAFT_OPTION_CONFIRM,
@@ -392,8 +397,8 @@ export function issueDraftVerificationNote(
             : "état inconnu"
         : input.state;
     return locale === "fr"
-      ? `Vérifié par lecture GitHub anonyme (${stateLabel}) : ${input.url}`
-      : `Verified via anonymous GitHub GET (${stateLabel}): ${input.url}`;
+      ? `Vérifié par lecture GitHub anonyme (${stateLabel}, existence du ticket uniquement) : ${input.url}`
+      : `Verified via anonymous GitHub GET (${stateLabel}, issue existence only): ${input.url}`;
   }
   if (locale === "fr") {
     const reason = {
@@ -567,4 +572,51 @@ export function readIssueDraft(action: Action): IssueDraftDetails | null {
     possibleDuplicates,
     publication: readIssuePublicationReceipt(action),
   };
+}
+
+export function readIssueDrafts(action: Action) {
+  const base = readIssueDraft(action);
+  if (!base) return [];
+  return action.evidence
+    .filter((b) => b.kind === "excerpt")
+    .map((b, index) => ({
+      ...base,
+      title: b.title,
+      body: b.markdown,
+      index,
+    }));
+}
+
+export function issueDeliveryLinks(action: Action) {
+  if (!isIssueDraftAction(action)) return [];
+  const repo = parsePublicGitHubRepository(action.sourceRef!);
+  if (!repo) return [];
+  return action.evidence.flatMap((block) =>
+    block.kind === "checks"
+      ? block.rows.flatMap((row) => {
+          if (!row.source?.startsWith("issue_delivery:") || !row.url) return [];
+          const link = parsePublicGitHubIssueUrl(row.url, repo);
+          if (!link) return [];
+          return [{ index: Number(row.source.slice("issue_delivery:".length)), url: link.url }];
+        })
+      : [],
+  );
+}
+export function recordedIssueLinks(action: Action) {
+  if (!isIssueDraftAction(action)) return [];
+  const repo = parsePublicGitHubRepository(action.sourceRef!);
+  if (!repo) return [];
+  return [
+    ...issueDeliveryLinks(action),
+    ...action.evidence.flatMap((block) =>
+      block.kind === "checks"
+        ? block.rows.flatMap((row) => {
+            if (!row.source?.startsWith("issue_manual:") || !row.url) return [];
+            const link = parsePublicGitHubIssueUrl(row.url, repo);
+            if (!link) return [];
+            return [{ index: Number(row.source.slice("issue_manual:".length)), url: link.url }];
+          })
+        : [],
+    ),
+  ];
 }

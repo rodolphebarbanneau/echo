@@ -6,6 +6,7 @@ import {
   pinnedResolutionLocale,
   storedSystemActionLocale,
   workerRecoveryCountTitle,
+  isCorrectionReviewSummary,
   workerRecoveryFallbackCopy,
   workerRecoverySubjectTitle,
   type Action,
@@ -124,7 +125,12 @@ function recoveryFallback(action: Action, locale: ActionLocale): Action {
   const existing = entry?.[locale];
   if (existing) return existing;
   const counts = extractWorkerRecoveryCounts(action.ask);
-  const copy = workerRecoveryFallbackCopy(locale, counts?.reportCount, counts?.itemCount);
+  const copy = workerRecoveryFallbackCopy(
+    locale,
+    counts?.reportCount,
+    counts?.itemCount,
+    isCorrectionReviewSummary(action.summary),
+  );
   const display: Action = {
     ...action,
     ask: copy.ask,

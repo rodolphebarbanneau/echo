@@ -1,6 +1,10 @@
 import { draftModelPickMatchesThread } from "@t3tools/shared/model";
 import type { EchoHost } from "@echo/server";
-import { supportsEchoIsolation } from "@echo/contracts";
+import {
+  detectConversationLocale,
+  orchestratorHistoryUserText,
+  supportsEchoIsolation,
+} from "@echo/contracts";
 import type {
   EnvironmentId,
   ModelSelection,
@@ -338,6 +342,48 @@ export class ExecutionRoles {
       providerInstanceId,
       providerSessionId: nativeSessionId,
       clarification,
+      readUserLocale: async (runId) => {
+        if (role !== "space_orchestrator" || this.live.get(thread.id) !== session) return null;
+        // Native composer messages bypass Echo's starter-prompt RPC. Never
+        // infer language from a different turn, an automated wake or a reply.
+        const record = await this.runPromise(
+          this.store.getThreadRecords(thread.id, ["runs", "messages"], {
+            runIds: [runId],
+            runStatuses: ["running", "starting", "waiting"],
+            messageRunIds: [runId],
+            messageRoles: ["user"],
+            recentMessageLimit: 8,
+          }),
+        );
+        if (
+          this.live.get(thread.id) !== session ||
+          workspace.current !== thread.id ||
+          record.thread.id !== thread.id ||
+          record.thread.projectId !== thread.projectId ||
+          record.thread.archivedAt ||
+          record.thread.deletedAt ||
+          !record.runs.some((run) => run.id === runId)
+        )
+          return null;
+        const message = record.messages.findLast(
+          (m) =>
+            m.threadId === thread.id &&
+            m.runId === runId &&
+            m.role === "user" &&
+            m.createdBy === "user" &&
+            !m.streaming &&
+            !m.notification &&
+            !m.scheduledTaskId &&
+            !m.workflowScript &&
+            !m.senderThreadId &&
+            !m.linkedSender &&
+            !m.idleCompaction &&
+            !m.delegatedCompletion,
+        );
+        return message
+          ? detectConversationLocale([orchestratorHistoryUserText(message.text)])
+          : null;
+      },
       activeRun: async () => {
         const record = await this.runPromise(
           this.store.getThreadRecords(thread.id, ["runs", "providerThreads"], {

@@ -3,6 +3,8 @@ import {
   ISSUE_DRAFT_OPTION_CONFIRM,
   ISSUE_DRAFT_OPTION_DISMISS,
   isIssueDraftAction,
+  readIssueDrafts,
+  recordedIssueLinks,
   issueDraftVerificationBlock,
   issueDraftVerificationNote,
   parsePublicGitHubIssueUrl,
@@ -13,6 +15,7 @@ import {
   type SpaceId,
 } from "@echo/contracts";
 import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
+import { conflictsWithIssueReference } from "../engine/IssueDelivery.ts";
 import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { canonicalJson, sha256Hex } from "../recordIdentity.ts";
@@ -61,6 +64,7 @@ export async function resolveIssueDraftAction(
       });
   }
   const locale: ActionLocale =
+    action.conversationLocale ??
     resolution.locale ??
     resolveServerActionLocale(store, {
       spaceId: action.spaceId,
@@ -88,8 +92,20 @@ export async function resolveIssueDraftAction(
   const optionId = resolution.optionId;
   const validOption =
     optionId === ISSUE_DRAFT_OPTION_CONFIRM || optionId === ISSUE_DRAFT_OPTION_DISMISS;
+  const drafts = readIssueDrafts(action);
+  const batch = drafts.length > 1;
+  const index = Number(resolution.answers?.index);
   const hasDisallowedResolutionField = Object.keys(resolution).some(
-    (key) => key !== "optionId" && key !== "note" && key !== "locale",
+    (key) =>
+      key !== "optionId" &&
+      key !== "note" &&
+      key !== "locale" &&
+      !(
+        key === "answers" &&
+        batch &&
+        optionId === ISSUE_DRAFT_OPTION_CONFIRM &&
+        Object.keys(resolution.answers ?? {}).length === 1
+      ),
   );
   if (
     !validOption ||
@@ -145,7 +161,7 @@ export async function resolveIssueDraftAction(
           resolvedBy: "user",
           resolution: {
             optionId: ISSUE_DRAFT_OPTION_DISMISS,
-            ...(resolution.locale ? { locale: resolution.locale } : {}),
+            locale,
           },
           resolvedAt: nowIso(),
         },
@@ -153,7 +169,7 @@ export async function resolveIssueDraftAction(
       );
       const wakeReason =
         `Action [${updated.id}] resolved by user. The user chose not to publish the prepared GitHub issue draft for ${repository.canonical}. ` +
-        `No issue was posted. Do not recreate or submit this draft unless requested.`;
+        `This closes the local review only. External publication status is unchanged. Do not recreate or submit this draft unless requested.`;
       const pendingWake = {
         spaceId: current.spaceId as SpaceId,
         reason: wakeReason,
@@ -178,6 +194,21 @@ export async function resolveIssueDraftAction(
     );
   }
 
+  if (batch && (!Number.isInteger(index) || !drafts[index]))
+    throw invalidDraftInput(
+      locale,
+      "Review the individual issues in this group.",
+      "Vérifiez chaque ticket du groupe.",
+    );
+  const checkReference = (spaceId: SpaceId) => {
+    if (conflictsWithIssueReference(store, spaceId, action.id, batch ? index : 0, link.url))
+      throw invalidDraftInput(
+        locale,
+        "This URL conflicts with a pending GitHub submission. Check the original issue first.",
+        "Ce lien ne correspond pas à la publication GitHub en attente. Vérifiez le ticket d’origine.",
+      );
+  };
+  checkReference(action.spaceId);
   const verify = services.verifyPublicGitHubIssue ?? verifyPublicGitHubIssue;
   const verification = await verify(repository, link);
   if (verification.status === "invalid") {
@@ -249,6 +280,55 @@ export async function resolveIssueDraftAction(
             : "This issue draft changed. Refresh before confirming.",
       });
     }
+    // Another draft may have received this GitHub URL during the lookup.
+    checkReference(current.spaceId);
+    if (
+      store.actions
+        .listActions({ spaceId: current.spaceId })
+        .some(
+          (other) =>
+            isIssueDraftAction(other) &&
+            (other.resolution?.note?.toLowerCase() === link.url.toLowerCase() ||
+              recordedIssueLinks(other).some(
+                (i) => i.url.toLowerCase() === link.url.toLowerCase(),
+              )),
+        )
+    )
+      throw invalidDraftInput(
+        locale,
+        "This URL already belongs to a different draft.",
+        "Ce lien est déjà associé à un autre brouillon.",
+      );
+    const previous = recordedIssueLinks(current);
+    if (batch && previous.some((r) => r.index === index))
+      throw invalidDraftInput(locale, "Already recorded.", "Déjà enregistré.");
+    const extra: Action["evidence"] = batch
+      ? [
+          {
+            kind: "checks",
+            title: locale === "fr" ? "Lien confirmé par vous" : "User-confirmed link",
+            rows: [
+              {
+                name: String(index + 1),
+                status: verification.status === "verified" ? "ok" : "warn",
+                url: link.url,
+                detail: rationale,
+                source: "issue_manual:" + String(index),
+              },
+            ],
+            provenance: { source: "orchestrator", readAt: nowIso() },
+          },
+        ]
+      : [];
+    if (batch && previous.length + 1 < drafts.length) {
+      const partial = store.actions.updateAction(
+        actor,
+        { ...current, evidence: [...current.evidence, ...extra] },
+        "action.updated",
+      );
+      remember(partial);
+      return { saved: partial, pending: null };
+    }
     const updated = store.actions.updateAction(
       actor,
       {
@@ -260,16 +340,16 @@ export async function resolveIssueDraftAction(
           optionId: ISSUE_DRAFT_OPTION_CONFIRM,
           note: link.url,
           rationale,
-          ...(resolution.locale ? { locale: resolution.locale } : {}),
+          locale,
         },
-        evidence: [...current.evidence, receiptBlock],
+        evidence: [...current.evidence, ...extra, receiptBlock],
         resolvedAt: nowIso(),
       },
       "action.resolved",
     );
     const wakeReason =
       verification.status === "verified"
-        ? `Action [${updated.id}] resolved by user. Public GitHub issue confirmed and independently verified via anonymous GET for ${repository.canonical}: ${link.url} (state: ${verification.state}). Read echo_read_action for issuePublication details. Do not prepare or submit a duplicate issue.`
+        ? `Action [${updated.id}] resolved by user. User supplied a GitHub URL. Anonymous GET confirmed issue existence only, not draft content or authorship for ${repository.canonical}: ${link.url} (state: ${verification.state}). Read echo_read_action for issuePublication details. Do not prepare or submit a duplicate issue.`
         : `Action [${updated.id}] resolved by user. User confirmed public GitHub issue URL for ${repository.canonical}: ${link.url}, but independent anonymous GET verification was unavailable (${verification.reason}). Treat the URL as user-confirmed only (not independently verified) and do not submit a duplicate issue without checking.`;
     const pendingWake = {
       spaceId: current.spaceId as SpaceId,
@@ -280,7 +360,9 @@ export async function resolveIssueDraftAction(
     return { saved: updated, pending: pendingWake };
   });
 
-  wakeDispatcher.enqueueWake(pending);
-  metrics.wakesEnqueued++;
+  if (pending) {
+    wakeDispatcher.enqueueWake(pending);
+    metrics.wakesEnqueued++;
+  }
   return saved;
 }

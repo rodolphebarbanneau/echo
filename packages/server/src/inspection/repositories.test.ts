@@ -120,7 +120,44 @@ describe("Repository inventory", () => {
     const wrapped = (failure: unknown) => new Error("secret", { cause: [{ failure }] });
     for (const [error, diagnostic] of [
       [wrapped(lock), "git_index_locked"],
-      [wrapped({ ...lock, detail: "Failed to check the Git index lock." }), "vcs_error"],
+      [wrapped({ ...lock, detail: "Failed to check the Git index lock." }), "git_index_check"],
+      [wrapped({ ...lock, detail: "secret", cause: { code: "EPERM" } }), "git_file_access"],
+      [
+        wrapped({ ...lock, operation: "GitVcsDriver.statusDetails.status", detail: "secret" }),
+        "git_status_failed",
+      ],
+      [wrapped({ ...lock, operation: "GitVcsDriver.statusDetails.numstat" }), "git_diff_failed"],
+      [
+        wrapped({ ...lock, operation: "GitVcsDriver.statusDetails.primaryRemoteExists" }),
+        "git_remote_failed",
+      ],
+      [
+        wrapped({
+          _tag: "GitManagerError",
+          cause: {
+            ...lock,
+            operation: "GitVcsDriver.statusDetails.status",
+            detail: "Git index unreadable.",
+          },
+        }),
+        "git_index_unreadable",
+      ],
+      [
+        wrapped({
+          ...lock,
+          operation: "GitVcsDriver.statusDetails.status",
+          detail: "Git file access denied.",
+        }),
+        "git_file_access",
+      ],
+      [
+        wrapped({
+          ...lock,
+          operation: "GitVcsDriver.statusDetails.status",
+          detail: "Git ownership check failed.",
+        }),
+        "git_ownership",
+      ],
       [wrapped({ ...lock, operation: "other" }), "vcs_error"],
       [wrapped({ ...lock, detail: "Git command timed out." }), "vcs_timeout"],
       [wrapped({ _tag: "VcsProcessTimeoutError" }), "vcs_timeout"],

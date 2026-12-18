@@ -1435,11 +1435,18 @@ describe("Orchestration RPC authorization and recovery", () => {
       color: "#3b82f6",
     })) as { id: string; name: string };
 
-    // Same user + same method + same mutationId -> replays cached response
+    // Same user + method + mutation ID only replays the original request.
+    await expect(
+      engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.spacesCreate, {
+        mutationId: "mut_shared",
+        name: "Changed duplicate",
+        color: "#000000",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
     const projAReplay = (await engine.handleRpc(ADMIN_A, ECHO_RPC_METHODS.spacesCreate, {
       mutationId: "mut_shared",
-      name: "Ignored Duplicate",
-      color: "#000000",
+      name: "Alice Space",
+      color: "#3b82f6",
     })) as { id: string; name: string };
     expect(projAReplay.id).toBe(projA.id);
     expect(projAReplay.name).toBe("Alice Space");
@@ -1471,7 +1478,12 @@ describe("Orchestration RPC authorization and recovery", () => {
       server.database.db
         .prepare("SELECT response_json FROM client_mutation WHERE method = ?")
         .get(method);
-    expect(readCache(engine)).toEqual({ response_json: "{}" });
+    expect(readCache(engine)).toEqual({
+      response_json: JSON.stringify({ requestDigest: sha256Hex(canonicalJson(input)) }),
+    });
+    await expect(
+      engine.handleRpc(ADMIN_A, method, { ...input, label: "Changed" }),
+    ).rejects.toMatchObject({ code: "conflict" });
 
     // Simulate a database from a version that persisted the entire credential response.
     engine.database.db

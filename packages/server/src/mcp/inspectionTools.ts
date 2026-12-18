@@ -24,6 +24,7 @@ import {
 import { sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 import { nowIso } from "../time.ts";
+import { recordInspectionFailure } from "../inspection/recentFailure.ts";
 import { jsonUtf8ByteLength, sliceUtf16Safe, MAX_MCP_RESULT_BYTES } from "./mcpResponseBudget.ts";
 import {
   requireSpaceScope,
@@ -434,6 +435,32 @@ export function createInspectionTools(deps: ToolServices) {
         source: "Echo membership and native T3 projections",
         observedAt: nowIso(),
       };
+      const started = performance.now();
+      function recordFailure(page: InspectionPage) {
+        if (name !== "echo_list_repositories") return;
+        // The first failed row owns the inventory diagnostic. A continuation
+        // page may contain only failed tracked folders and no root at all.
+        const duration = performance.now() - started;
+        for (const item of page.items) {
+          if (!item || typeof item !== "object" || !("role" in item)) continue;
+          const operation = item.role === "tracked_folder" ? "tracked_folder" : "repositories";
+          if (page.diagnostic && "diagnostic" in item && item.diagnostic === page.diagnostic) {
+            return recordInspectionFailure(store, operation, page.diagnostic, duration);
+          }
+          if (
+            !page.diagnostic &&
+            "association" in item &&
+            item.association &&
+            typeof item.association === "object" &&
+            "status" in item.association &&
+            item.association.status === "unverifiable"
+          ) {
+            return recordInspectionFailure(store, operation, "association_unknown", duration);
+          }
+        }
+        if (page.diagnostic)
+          recordInspectionFailure(store, "repositories", page.diagnostic, duration);
+      }
       try {
         const page = await inspect();
         if (
@@ -454,9 +481,12 @@ export function createInspectionTools(deps: ToolServices) {
             "unverifiable",
             "The response exceeded the inspection limit. Request fewer items.",
           );
+        recordFailure(page);
         return result;
       } catch (error) {
-        return { ...metadata, ...failure(error) };
+        const page = failure(error);
+        recordFailure(page);
+        return { ...metadata, ...page };
       }
     };
   }

@@ -8,8 +8,7 @@ import {
 } from "@echo/contracts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 
-// Track the latest confirmed user conversation locale per workspace store & scope
-// without requiring any schema migration. Durable SQLite records back this up across restarts.
+// Store a language signal, never the text from which it was inferred.
 const liveConversationLocales = new WeakMap<
   OrchestrationStore,
   Map<SpaceId | null, ActionLocale>
@@ -25,10 +24,23 @@ export function recordConversationText(
 ): ActionLocale | null {
   const detected = detectConversationLocale(texts);
   if (!detected) return null;
+  return recordConversationLocale(store, spaceId, detected);
+}
+
+export function recordConversationLocale(
+  store: OrchestrationStore,
+  spaceId: SpaceId | null,
+  detected: ActionLocale,
+) {
   let byScope = liveConversationLocales.get(store);
   if (!byScope) {
     byScope = new Map();
     liveConversationLocales.set(store, byScope);
+  }
+  if (store.database.db.isOpen && byScope.get(spaceId) !== detected) {
+    store.database.db
+      .prepare("INSERT OR REPLACE INTO conversation_language(scope, locale) VALUES (?,?)")
+      .run(spaceId ?? "", detected);
   }
   byScope.set(spaceId, detected);
   return detected;
@@ -39,6 +51,20 @@ function readLiveConversationLocale(
   spaceId: SpaceId | null,
 ): ActionLocale | null {
   return liveConversationLocales.get(store)?.get(spaceId) ?? null;
+}
+
+export function confirmedConversationLocale(
+  store: OrchestrationStore,
+  spaceId: SpaceId | null,
+): ActionLocale | null {
+  const live = readLiveConversationLocale(store, spaceId);
+  if (live) return live;
+  const stored = store.database.db
+    .prepare("SELECT locale FROM conversation_language WHERE scope=?")
+    .get(spaceId ?? "")?.locale;
+  return stored === "fr" || stored === "en"
+    ? stored
+    : readDurableConversationLocale(store, spaceId);
 }
 
 function readDurableConversationLocale(
@@ -148,6 +174,7 @@ function readRecentActionLocale(
   ) as Array<Record<string, unknown>>;
 
   for (const row of rows) {
+    if (String(row.dedupe_key).startsWith("issue-draft:")) continue;
     // Direct user questions in side-chat carry the strongest live user-language signal.
     if (typeof row.ask_history_json === "string") {
       try {

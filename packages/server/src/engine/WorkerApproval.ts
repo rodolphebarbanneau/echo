@@ -190,12 +190,14 @@ export function linkWorkerApproval(
 export function finishWorkerApproval(
   store: OrchestrationStore,
   effectId: EffectId,
-  outcome: "executed" | "unknown",
+  outcome: "executed" | "unknown" | "refused",
 ) {
   const reason =
     outcome === "executed"
       ? "The worker accepted the approved command."
-      : "Delivery is uncertain. Inspect the original request without repeating the command.";
+      : outcome === "refused"
+        ? "The approved command did not reach the worker. Correct the connection and request a new approval."
+        : "Delivery is uncertain. Inspect the original request without repeating the command.";
   store.database.db
     .prepare(`UPDATE worker_operation
     SET state=?, response_json=json_set(response_json,'$.outcome',?,'$.reason',?),finished_at=?

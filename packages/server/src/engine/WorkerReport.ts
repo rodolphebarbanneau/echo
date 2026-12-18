@@ -103,6 +103,8 @@ export interface ReportItem {
     readonly reference?: string;
     /** A replay can refer to a step whose ID belongs to an earlier run. */
     readonly stepId?: string;
+    /** A suggestion for a person, never a correction or execution receipt. */
+    readonly proposedCorrection?: true;
     readonly reason: string;
     readonly at: string;
     readonly until?: string;

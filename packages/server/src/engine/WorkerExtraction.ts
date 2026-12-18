@@ -4,15 +4,106 @@ import {
   type ActionId,
   type EffectId,
   type ExtractionReview,
+  type RecoveryItemPreview,
   type SpaceId,
 } from "@echo/contracts";
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { workerApprovalKey } from "./WorkerApproval.ts";
 import { itemKey, type ReportItem } from "./WorkerReport.ts";
+import { isReportedCopy, isSimulatedOrRubricContext, isUiControlLabel } from "./WorkerQuestions.ts";
 
 const plain = (value: string) => value.replace(/\*\*/gu, "").replace(/\s+/gu, " ").trim();
 const comparable = (value: string) => plain(value).normalize("NFKC").toLowerCase();
+
+export type CorrectionCandidate = {
+  resultId: string;
+  itemId: string;
+  revision: number;
+  reason: string;
+};
+
+/** Validate direct tool calls too. No caller-supplied source, scope or approval. */
+export function correctionCandidates(input: unknown): CorrectionCandidate[] {
+  if (!Array.isArray(input) || input.length < 1 || input.length > 64)
+    throw new Error("Choose between 1 and 64 items for human review.");
+  const seen = new Set<string>();
+  return input.map((value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("Provide one reason for each report item.");
+    const { resultId, itemId, revision, reason } = value as Record<string, unknown>;
+    const key = JSON.stringify([resultId, itemId]);
+    if (
+      Object.keys(value).some(
+        (name) => !["resultId", "itemId", "revision", "reason"].includes(name),
+      ) ||
+      typeof resultId !== "string" ||
+      !resultId.trim() ||
+      typeof itemId !== "string" ||
+      !itemId.trim() ||
+      typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) ||
+      revision < 0 ||
+      typeof reason !== "string" ||
+      reason.trim().length < 12 ||
+      reason.length > 500 ||
+      seen.has(key)
+    )
+      throw new Error(
+        "Identify each item once with its current revision and a reason of 12 to 500 characters.",
+      );
+    seen.add(key);
+    return { resultId, itemId, revision, reason: reason.trim() };
+  });
+}
+
+/** Presentation clues only. These labels never authorize or dismiss work. */
+export function recoveryPreview(
+  item: ReportItem,
+  items: readonly ReportItem[],
+  review: ExtractionReview | undefined,
+): RecoveryItemPreview {
+  const inferred = item.origin === "prose" || item.origin === "analysis";
+  const text = plain(item.text);
+  const example =
+    inferred &&
+    (isUiControlLabel(text.replace(/^[“"'«]+|[”"'»]+$/gu, "").trim()) ||
+      isReportedCopy(text) ||
+      isSimulatedOrRubricContext(text, true) ||
+      /(?:^|[^\p{L}])(?:simulation|simulated|simulée?s?|ficti(?:f|ve|onal)|example|exemple|critère d[’']acceptation|acceptance criterion)(?!\p{L})/iu.test(
+        text,
+      ));
+  const context =
+    item.kind === "review" && !inferred
+      ? "observation"
+      : example
+        ? "possible_example"
+        : inferred
+          ? "inferred"
+          : "reported";
+  return {
+    itemId: item.id,
+    kind: item.kind,
+    context,
+    ...(review
+      ? {
+          correction: {
+            excerpt: review.excerpt,
+            ...(item.disposition?.proposedCorrection
+              ? { proposedReason: item.disposition.reason }
+              : {}),
+            ...(review.blockedBy ? { blockedBy: review.blockedBy } : {}),
+            prerequisites: (item.dependsOn ?? []).map(
+              (id) => items.find((other) => other.id === id)?.text ?? "",
+            ),
+            dependents: items
+              .filter((other) => other.dependsOn?.includes(item.id))
+              .map((other) => other.text),
+          },
+        }
+      : {}),
+  };
+}
 
 /** Keep attempted work protected. Offer navigation only when the exact
  * reservation still owns its open picker or independently bound approval. */
