@@ -16,6 +16,12 @@ import { jsonUtf8ByteLength, truncateStringToUtf8Bytes } from "../mcp/mcpRespons
 import { newId, sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 import { epochMillis } from "../time.ts";
+import {
+  boundedInspectionRead,
+  classifyInspectionError,
+  inspectionFailure,
+  INSPECTION_READ_TIMEOUT_MS,
+} from "./diagnostics.ts";
 import type { InspectionContext, InspectionPage } from "./types.ts";
 
 const ITEM_BUDGET = 14_000;
@@ -143,22 +149,28 @@ function pageStart(ctx: InspectionContext, fingerprint: string, count: number) {
 async function repositoryAt(ctx: Pick<InspectionContext, "project" | "rpc">, cwd: string) {
   // A passive first snapshot avoids retaining a refresh loop or pulling into a checkout.
   // Never send a caller's path. Only project metadata selected by the gateway supplies cwd.
-  const snapshot = await ctx.rpc<unknown>(
-    WS_METHODS.subscribeVcsStatus,
-    { cwd, includeRemote: false, omitWorkingTreeFiles: true },
-    { stream: true, firstChunkOnly: true },
-  );
+  const snapshot = await boundedInspectionRead(
+    ctx.rpc<unknown>(
+      WS_METHODS.subscribeVcsStatus,
+      { cwd, includeRemote: false, omitWorkingTreeFiles: true },
+      { stream: true, firstChunkOnly: true },
+    ),
+  ).catch((error: unknown) => {
+    throw classifyInspectionError(error);
+  });
   const base = {
     workspaceRoot: safeText(cwd, 1024),
     role: cwd === ctx.project.workspaceRoot ? "root" : "tracked_folder",
   };
   if (!isVcsEvent(snapshot) || snapshot._tag !== "snapshot")
-    return { ...base, status: "unverifiable" };
+    throw inspectionFailure("invalid_snapshot");
   const { local, remote } = snapshot;
   const identity = ctx.project.repositoryIdentity;
   const association = cwd === ctx.project.workspaceRoot ? repositoryAssociation(ctx.project) : null;
-  if (!local.isRepo)
-    return { ...base, status: association?.status === "available" ? "unverifiable" : "absent" };
+  if (!local.isRepo) {
+    if (association?.status === "available") throw inspectionFailure("association_unknown");
+    return { ...base, status: "absent" as const };
+  }
   const tree = local.workingTree;
   const conflict =
     isIdentity(identity) &&
@@ -167,17 +179,14 @@ async function repositoryAt(ctx: Pick<InspectionContext, "project" | "rpc">, cwd
     !sameRepositoryRoot(identity.rootPath, tree.rootPath);
   return {
     ...base,
-    status: "available",
+    status: "available" as const,
     repositoryRoot: tree.rootPath ? safeText(tree.rootPath, 1024) : null,
     association:
       association?.status === "available" && !conflict && local.hasPrimaryRemote
         ? association
-        : {
-            status:
-              local.hasPrimaryRemote || association?.status === "available"
-                ? "unverifiable"
-                : "not_associated",
-          },
+        : local.hasPrimaryRemote || association?.status === "available"
+          ? { status: "unverifiable" as const, diagnostic: "association_unknown" as const }
+          : { status: "not_associated" as const },
     provider: local.sourceControlProvider?.kind ?? null,
     hasPrimaryRemote: local.hasPrimaryRemote,
     branch: local.refName ? safeText(local.refName) : null,
@@ -202,13 +211,10 @@ async function repositoryAt(ctx: Pick<InspectionContext, "project" | "rpc">, cwd
  * non-repository or checkout with no remote. */
 export async function inspectCheckoutRepository(ctx: Pick<InspectionContext, "project" | "rpc">) {
   const root = await repositoryAt(ctx, ctx.project.workspaceRoot);
+  if (root.status === "available" && root.association.status === "unverifiable")
+    throw inspectionFailure("association_unknown");
   if (
-    root.status === "unverifiable" ||
-    ("association" in root && root.association.status === "unverifiable")
-  )
-    throw new Error("The checkout repository could not be verified.");
-  if (
-    "association" in root &&
+    root.status === "available" &&
     root.association.status === "available" &&
     "canonicalKey" in root.association
   )
@@ -228,26 +234,55 @@ export async function inspectRepositories(ctx: InspectionContext): Promise<Inspe
   if (start === null) return restart();
   const items = [];
   let bytes = 0;
+  const deadline = epochMillis() + INSPECTION_READ_TIMEOUT_MS;
   for (const cwd of paths.slice(start, start + ctx.limit)) {
-    const item = await repositoryAt(ctx, cwd);
+    // A failed checkout consumes its own slot. Never carry the shell identity
+    // onto a failed row, or publish any rows when access was denied.
+    let item;
+    try {
+      item = await repositoryAt(ctx, cwd);
+    } catch (error) {
+      const failure = classifyInspectionError(error);
+      if (failure.status !== "unverifiable") throw failure;
+      item = {
+        role: cwd === ctx.project.workspaceRoot ? "root" : "tracked_folder",
+        index: start + items.length,
+        status: "unverifiable" as const,
+        diagnostic: failure.diagnostic ?? "unverified",
+        reason: failure.message,
+      };
+    }
     const size = jsonUtf8ByteLength(item) + 1;
     if (bytes + size > ITEM_BUDGET) break;
     bytes += size;
     items.push(item);
+    // Return a continuation instead of paying a full timeout per tracked folder.
+    if (epochMillis() >= deadline) break;
   }
   if (!items.length) return unavailable("The repository status exceeded the response limit.");
   const next = start + items.length;
   const complete = start === 0 && next === paths.length;
-  const partial = items.some((item) => item.status === "unverifiable");
+  const failed = items.find((item) => item.status === "unverifiable");
+  const partial = failed && items.some((item) => item.status !== "unverifiable");
+  // Tracked folders cannot compensate for a failed Project root.
+  const rootFailed = failed?.role === "root";
   return {
     status:
       complete && items.every((item) => item.status === "absent")
         ? "absent"
-        : items.every((item) => item.status === "unverifiable")
+        : rootFailed || (failed && !items.some((item) => item.status === "available"))
           ? "unverifiable"
           : "available",
     items,
-    ...(partial && { reason: "Some checkout states could not be verified." }),
+    ...(failed && {
+      diagnostic: failed.diagnostic,
+      reason: !partial
+        ? failed.reason
+        : rootFailed
+          ? "Partial inventory. The root could not be verified. Tracked folders cannot identify the launch repository."
+          : "Partial inventory. Check the failed rows before selecting a Project.",
+    }),
+    ...(partial && { partial: true }),
     ...(next < paths.length && { nextCursor: next + "." + stamp }),
   };
 }

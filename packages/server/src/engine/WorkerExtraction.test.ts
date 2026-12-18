@@ -9,6 +9,8 @@ import {
   type ProjectId,
   type RunId,
   type ThreadId,
+  type WakeId,
+  type WakeRecord,
 } from "@echo/contracts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -154,6 +156,102 @@ it("reviews a failed run using the failure text captured when its reply was empt
   expect(read().items.find((item) => item.id === blocker.id)?.disposition?.kind).toBe(
     "extraction_error",
   );
+  expect(read().handledAt).toBeNull();
+});
+
+it.each([false, true])(
+  "keeps a separate observation until explicitly corrected, including grouped recovery (%s)",
+  async (grouped) => {
+    const { inbox, store, spaceId, runBothPasses, reopen } = fixture({ persistent: true });
+    const resultId = "walkthrough";
+    const reply = "Ouvrir la décision.\nBlocked by the rehearsal server.";
+    const { saved } = await runBothPasses(resultId, reply);
+    const observation = saved.items.find(
+      (item) => item.origin === "analysis" && item.kind === "review",
+    )!;
+    const blocker = saved.items.find((item) => item.kind === "blocker")!;
+    if (grouped) {
+      store.database.db.prepare("UPDATE worker_result SET attempts=2 WHERE id=?").run(resultId);
+      inbox.recover();
+      expect(store.actions.listActions()).toMatchObject([{ status: "open" }]);
+    }
+
+    const after = reopen();
+    const detail = () =>
+      after.inbox.activityPage(spaceId, resultId, undefined, false, undefined, undefined, true)
+        .results[0]!;
+    function dismissOne(itemId: string) {
+      const current = detail();
+      expect(current.items.find((item) => item.id === "review")?.extractionReview).toBeUndefined();
+      expect(current.items.find((item) => item.id === itemId)?.extractionReview).toBeDefined();
+      after.inbox.dismissExtraction("user:reviewer", {
+        spaceId,
+        resultId,
+        itemId,
+        revision: current.revision,
+        assignmentRevision: current.assignmentRevision,
+        reason,
+        confirmed: true,
+      });
+    }
+    dismissOne(blocker.id);
+    expect(detail().items.find((item) => item.id === observation.id)).toMatchObject({
+      extractionReview: { excerpt: observation.text },
+    });
+    if (grouped) expect(after.store.actions.listActions()).toMatchObject([{ status: "open" }]);
+    else expect(detail().handledAt).toBeNull();
+    dismissOne(observation.id);
+    const fresh = reopen();
+    fresh.inbox.recover();
+    const result = fresh.inbox.read(spaceId, resultId);
+    expect(result.handledAt).not.toBeNull();
+    expect(
+      result.items.filter((item) => item.disposition?.kind === "extraction_error"),
+    ).toHaveLength(2);
+    expect(result.items.find((item) => item.id === "review")?.disposition?.kind).toBe("handled");
+    expect(fresh.inbox.evidence(spaceId, resultId)).toBe(reply);
+    expect(fresh.inbox.eligible(spaceId, resultId)).toBe(false);
+    expect(fresh.wakes).toEqual([]);
+    expect(
+      fresh.store.actions.listActions().filter((action) => action.status !== "expired"),
+    ).toEqual([]);
+    expect(
+      fresh.store.database.db
+        .prepare("SELECT actor FROM activity WHERE verb='worker.extraction_dismissed'")
+        .all(),
+    ).toHaveLength(2);
+  },
+);
+
+it("does not deliver an unchanged empty review again or silently remove actual work", async () => {
+  const { inbox, spaceId, runBothPasses, reopen } = fixture({ persistent: true });
+  const results = await Promise.all([
+    runBothPasses("simulation", "## Simulation results\nBlocked by an example."),
+    runBothPasses("task", "Fix the release issue."),
+    runBothPasses("uncertain", "Ouvrir la décision."),
+  ]);
+  const wake: WakeRecord = {
+    id: "wake" as WakeId,
+    spaceId,
+    status: "delivered",
+    reason: "Review worker reports",
+    eventIds: results.map(({ saved }) => saved.resultId),
+    orchestratorThreadId: null,
+    runId: null,
+    toolCalls: 0,
+    createdAt: nowIso(),
+    settledAt: null,
+  };
+  inbox.delivered(wake, [], new Map(results.map(({ saved }) => [saved.resultId, saved.revision])));
+  inbox.settled({ ...wake, status: "settled", settledAt: nowIso() });
+  const fresh = reopen();
+  fresh.inbox.recover();
+  expect(fresh.inbox.read(spaceId, "simulation").handledAt).not.toBeNull();
+  expect(fresh.inbox.read(spaceId, "task").handledAt).toBeNull();
+  expect(fresh.inbox.read(spaceId, "uncertain").handledAt).toBeNull();
+  expect(
+    fresh.wakes.flatMap((entry) => entry.events?.map((event) => event.id) ?? []).sort(),
+  ).toEqual(["task", "uncertain"]);
 });
 
 it.each(["correction", "reanalysis"])(
@@ -494,11 +592,17 @@ it("keeps older simulation and label corrections through SQLite reload and reana
     });
   const after = reopen();
   // A later analyzer may discover an edge, but the dismissed blocker cannot satisfy it.
+  const observation = {
+    ...oldItems[0]!,
+    id: itemKey("review", oldItems[0]!.text),
+    kind: "review" as const,
+  };
   after.inbox.analysisResult(job, eventById(after.store, saved.resultId)!, {
     ...analysis,
-    items: [...oldItems, { ...task, dependsOn: [oldItems[0]!.id] }],
+    items: [...oldItems, observation, { ...task, dependsOn: [oldItems[0]!.id] }],
   });
   const items = after.inbox.read(spaceId, saved.resultId).items;
+  expect(items.some((item) => item.id === observation.id)).toBe(false);
   for (const { id } of oldItems) {
     expect(items.filter((item) => item.id === id)).toMatchObject([
       { disposition: { kind: "extraction_error", reason } },
@@ -509,4 +613,20 @@ it("keeps older simulation and label corrections through SQLite reload and reana
   expect(() => after.inbox.operationSource(spaceId, saved.resultId, task.id)).toThrow(
     /prerequisite/,
   );
+  after.inbox.analysisResult(job, eventById(after.store, saved.resultId)!, {
+    ...analysis,
+    items: [{ ...observation, suggestedKind: "decision" }],
+  });
+  const updated = after.inbox.activityPage(
+    spaceId,
+    saved.resultId,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    true,
+  ).results[0]!;
+  const hint = updated.items.find((item) => item.id === observation.id);
+  expect(hint).toMatchObject({ kind: "review", suggestedKind: "decision" });
+  expect(hint?.extractionReview).toBeUndefined();
 });

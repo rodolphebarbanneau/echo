@@ -1,6 +1,12 @@
 import { selectOpenActions } from "@echo/client/state/actions";
 import type { EchoClientState } from "@echo/client/sync";
-import type { Action, ActionId, GoalId, SpaceId } from "@echo/contracts";
+import {
+  isReportDecision,
+  type Action,
+  type ActionId,
+  type GoalId,
+  type SpaceId,
+} from "@echo/contracts";
 import { resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { actionThreadCurrentInSpace } from "../orchestrator/work";
 import { extractThreadRouteRef } from "../sidebar/scope";
@@ -32,6 +38,174 @@ export interface ActionOrigin {
   readonly collection: ActionCollection;
   readonly returnTo: ReturnEntry | null;
   readonly masterId: string | null;
+}
+
+export interface ReportRestartTarget {
+  readonly resultId: string;
+  readonly itemId: string;
+}
+
+export interface ReportRestartReviewIntent {
+  readonly kind: "restart";
+  readonly scope: "all" | "items";
+  readonly items: readonly ReportRestartTarget[];
+  readonly invalidCount: number;
+  readonly requestKey?: string | undefined;
+}
+
+export interface ParsedConversationActionHref {
+  readonly actionId: ActionId;
+  readonly reportReview: ReportRestartReviewIntent | null;
+}
+
+export interface ActiveReportRestartReview {
+  readonly review: ReportRestartReviewIntent;
+  readonly requestKey: string;
+}
+
+const MAX_RESTART_REVIEW_ITEMS = 256;
+let nextRestartReviewNonce = 0;
+
+function hasControlChars(value: string): boolean {
+  return /[\u0000-\u001f]/u.test(value);
+}
+
+/** Parse review-only restart query parameters. Never upgrades a malformed
+ * targeted selection (`item=...`) into selecting all stopped items. */
+export function parseReportRestartSearch(search: string): ReportRestartReviewIntent | null {
+  if (!search || hasControlChars(search)) return null;
+  const params = new URLSearchParams(search);
+  if (params.get("reportReview") !== "restart") return null;
+  const rawItems = params.getAll("item");
+  if (rawItems.length === 0) {
+    return { kind: "restart", scope: "all", items: [], invalidCount: 0 };
+  }
+  const items: ReportRestartTarget[] = [];
+  const seen = new Set<string>();
+  let invalidCount = 0;
+  for (const raw of rawItems) {
+    const parts = raw.split("/");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      invalidCount++;
+      continue;
+    }
+    let resultId: string;
+    let itemId: string;
+    try {
+      resultId = decodeURIComponent(parts[0]);
+      itemId = decodeURIComponent(parts[1]);
+    } catch {
+      invalidCount++;
+      continue;
+    }
+    if (!resultId || !itemId || hasControlChars(resultId) || hasControlChars(itemId)) {
+      invalidCount++;
+      continue;
+    }
+    const key = JSON.stringify([resultId, itemId]);
+    if (seen.has(key)) continue;
+    if (items.length >= MAX_RESTART_REVIEW_ITEMS) {
+      invalidCount++;
+      continue;
+    }
+    seen.add(key);
+    items.push({ resultId, itemId });
+  }
+  return { kind: "restart", scope: "items", items, invalidCount };
+}
+
+/** Parse canonical in-app Action links in conversation Markdown, including
+ * optional review-only restart deep links (`/echo/actions/<id>?reportReview=restart...`). */
+export function parseConversationActionHref(href: string): ParsedConversationActionHref | null {
+  if (!href || !/^\/echo\/(?:orbit\/)?actions\/[^/?#]+(?:[?#].*)?$/u.test(href)) return null;
+  if (/[\\\u0000-\u001f]/u.test(href)) return null;
+  let url: URL;
+  try {
+    url = new URL(href, "https://echo.invalid");
+  } catch {
+    return null;
+  }
+  const path = href.split(/[?#]/, 1)[0]!;
+  if (url.pathname !== path) return null;
+  const match = /^\/echo\/(?:orbit\/)?actions\/([^/]+)$/u.exec(path);
+  if (!match?.[1]) return null;
+  let actionId: ActionId;
+  try {
+    const decoded = decodeURIComponent(match[1]);
+    if (!decoded || hasControlChars(decoded)) return null;
+    actionId = decoded as ActionId;
+  } catch {
+    return null;
+  }
+  const reportReview = url.search ? parseReportRestartSearch(url.search) : null;
+  return { actionId, reportReview };
+}
+
+export function validReportRestartReview(
+  review: ReportRestartReviewIntent | undefined,
+): review is ReportRestartReviewIntent {
+  if (!review || review.kind !== "restart") return false;
+  if (review.scope !== "all" && review.scope !== "items") return false;
+  if (!Array.isArray(review.items) || review.items.length > MAX_RESTART_REVIEW_ITEMS) return false;
+  if (!Number.isSafeInteger(review.invalidCount) || review.invalidCount < 0) return false;
+  if (review.scope === "all" && review.items.length > 0) return false;
+  if (review.requestKey !== undefined && !id(review.requestKey)) return false;
+  for (const item of review.items) {
+    if (!item || !id(item.resultId) || !id(item.itemId)) return false;
+    if (hasControlChars(item.resultId) || hasControlChars(item.itemId)) return false;
+  }
+  return true;
+}
+
+export function stampReportRestartReview(
+  review: ReportRestartReviewIntent,
+): ReportRestartReviewIntent {
+  nextRestartReviewNonce += 1;
+  return {
+    ...review,
+    requestKey: `restart:${nextRestartReviewNonce}`,
+  };
+}
+
+export function createReportRestartReview(
+  items?: readonly ReportRestartTarget[],
+): ReportRestartReviewIntent {
+  if (!items) {
+    return stampReportRestartReview({ kind: "restart", scope: "all", items: [], invalidCount: 0 });
+  }
+  const deduped: ReportRestartTarget[] = [];
+  const seen = new Set<string>();
+  let invalidCount = 0;
+  for (const item of items) {
+    if (
+      !item ||
+      !id(item.resultId) ||
+      !id(item.itemId) ||
+      hasControlChars(item.resultId) ||
+      hasControlChars(item.itemId)
+    ) {
+      invalidCount++;
+      continue;
+    }
+    const key = JSON.stringify([item.resultId, item.itemId]);
+    if (seen.has(key)) continue;
+    if (deduped.length >= MAX_RESTART_REVIEW_ITEMS) {
+      invalidCount++;
+      continue;
+    }
+    seen.add(key);
+    deduped.push({ resultId: item.resultId, itemId: item.itemId });
+  }
+  return stampReportRestartReview({
+    kind: "restart",
+    scope: "items",
+    items: deduped,
+    invalidCount,
+  });
+}
+
+export function isEligibleReportRestartAction(action: Action): boolean {
+  return action.status === "resolved" && isReportDecision(action);
 }
 
 type Cluster = { readonly id: string; readonly name?: string; readonly spaces: readonly SpaceId[] };
@@ -222,11 +396,13 @@ export function selectActionQueue(
 export interface ActionEntry {
   readonly id: ActionId;
   readonly origin: ActionOrigin;
+  readonly reportReview?: ReportRestartReviewIntent | undefined;
 }
 
 type Entry = {
   readonly href: string;
   readonly pathname: string;
+  readonly searchStr?: string | undefined;
   readonly state: {
     readonly __TSR_key?: string | undefined;
     readonly __TSR_index: number;
@@ -248,7 +424,12 @@ try {
       for (const pair of records.slice(-60)) {
         if (!Array.isArray(pair)) continue;
         const [key, entry] = pair;
-        if (id(key) && id(entry?.id) && validActionOrigin(entry.origin))
+        if (
+          id(key) &&
+          id(entry?.id) &&
+          validActionOrigin(entry.origin) &&
+          (entry.reportReview === undefined || validReportRestartReview(entry.reportReview))
+        )
           modalEntries.set(key, entry);
       }
     }
@@ -269,10 +450,40 @@ export function readActionEntry(entry: Entry): ActionEntry | null {
     !("actionId" in route) ||
     route.actionId !== stored.id ||
     !validActionOrigin(stored.origin) ||
+    (stored.reportReview !== undefined && !validReportRestartReview(stored.reportReview)) ||
     stored.origin.presentation !== (route.kind === "orbit" ? "orbit" : "standard")
   )
     return null;
   return stored;
+}
+
+export function readActiveReportRestartReview(
+  location: Entry,
+  actionId: ActionId,
+  masterId: string | null,
+): ActiveReportRestartReview | null {
+  const entry = readActionEntry(location);
+  if (entry) {
+    if (entry.id !== actionId || entry.origin.masterId !== masterId || !entry.reportReview) {
+      return null;
+    }
+    const requestKey =
+      entry.reportReview.requestKey ??
+      location.state.__TSR_key ??
+      JSON.stringify([entry.id, entry.reportReview]);
+    return { review: entry.reportReview, requestKey };
+  }
+  const route = resolveEchoRouteTarget(location.pathname);
+  if (!route || !("actionId" in route) || route.actionId !== actionId) return null;
+  const search =
+    location.searchStr ??
+    (location.href.includes("?") ? location.href.slice(location.href.indexOf("?")) : "");
+  const review = search ? parseReportRestartSearch(search) : null;
+  if (!review) return null;
+  const requestKey = location.state.__TSR_key
+    ? `route:${location.state.__TSR_key}:${actionId}:${search}`
+    : `url:${actionId}:${search}`;
+  return { review, requestKey };
 }
 
 export function rememberActionNavigation(from: Entry | null | undefined, to: Entry) {
@@ -294,7 +505,9 @@ export function rememberActionNavigation(from: Entry | null | undefined, to: Ent
     route.actionId === entry.id &&
     !to.state.echoAction;
   if (!opening && !closing) return;
-  modalEntries.set(key, entry);
+  // Returning from Settings/Usage must not reopen a previously triggered restart review.
+  const retainedEntry: ActionEntry = { id: entry.id, origin: entry.origin };
+  modalEntries.set(key, retainedEntry);
   if (modalEntries.size > 60) modalEntries.delete(modalEntries.keys().next().value!);
   try {
     if (typeof sessionStorage !== "undefined")

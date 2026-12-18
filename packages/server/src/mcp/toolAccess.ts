@@ -9,6 +9,8 @@ const TOOL_SCOPES: Record<McpToolName, readonly OrchestratorTokenBinding["scope"
   echo_list_repositories: ["space"],
   echo_list_pull_requests: ["space"],
   echo_read_file: ["space"],
+  echo_read_public_github: ["space"],
+  echo_prepare_issue: ["space"],
   echo_get_context: ["root", "space", "widget"],
   echo_read_action: ["root", "space"],
   echo_read_worker_result: ["space"],

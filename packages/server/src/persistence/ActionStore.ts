@@ -6,6 +6,7 @@ import {
   formatProviderInputTitle,
   isPublicActionStep,
   isProjectPicker,
+  launchCheckOperation,
   needsDerivedProviderInputAsk,
 } from "@echo/contracts";
 import type {
@@ -263,6 +264,19 @@ export class ActionStore {
   }
 
   private saveActionRow(a: Action): void {
+    // Drop retained preflight input when the user closes the notice. A picker
+    // has its own lifecycle and its checked selection is retained separately.
+    const check = launchCheckOperation(a);
+    if (a.status !== "open" && a.status !== "snoozed" && check) {
+      // A user cancellation is terminal, even for deterministic task keys.
+      this.db
+        .prepare(`UPDATE worker_operation SET project_request_json=NULL,
+        response_json=CASE WHEN ?=1 THEN json_object('outcome','refused','operationId',id,
+          'blocker','cancelled','reason','The user closed the launch request. Nothing was launched. Do not retry.')
+          ELSE response_json END
+        WHERE id=? AND space_id=? AND state='refused' AND json_extract(response_json,'$.actionId')=?`)
+        .run(Number(a.resolvedBy === "user"), check, a.spaceId, a.id);
+    }
     this.db
       .prepare(
         `INSERT INTO action (
@@ -512,8 +526,29 @@ export class ActionStore {
       verb,
       "action",
       action.id,
-      { status: action.status },
+      {
+        status: action.status,
+        ...(verb === "action.launch_rechecked" && {
+          outcome: isProjectPicker(action) ? "needs_project" : action.sourceRef,
+        }),
+      },
       (emit) => {
+        if (verb === "action.launch_rechecked") {
+          const previous = this.getAction(action.id);
+          const operation = previous && launchCheckOperation(previous);
+          if (
+            !previous ||
+            !operation ||
+            previous.status !== "open" ||
+            previous.spaceId !== action.spaceId ||
+            (isProjectPicker(action) ? action.sourceRef : launchCheckOperation(action)) !==
+              operation
+          )
+            throw new Error("The launch request changed.");
+          this.db
+            .prepare("UPDATE action SET dedupe_key=? WHERE id=?")
+            .run(action.dedupeKey, action.id);
+        }
         const stored =
           action.createdRevision === undefined
             ? (this.db

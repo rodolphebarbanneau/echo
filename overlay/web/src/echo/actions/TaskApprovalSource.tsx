@@ -3,6 +3,7 @@ import { ECHO_RPC_METHODS, type Action, type WorkerApprovalSource } from "@echo/
 import { AuthOrchestrationReadScope } from "@t3tools/contracts";
 import { useEffect, useState } from "react";
 import { useEcho } from "../EchoProvider";
+import { taskApprovalHistory } from "../orchestrator/workerOperation";
 import { useRecoveryLanguage, useReportAccess } from "./recoverySubjects";
 
 // Only mounted in Action detail. A new host or access generation discards
@@ -64,12 +65,34 @@ function SourceDetails({ action, fr }: { action: Action; fr: boolean }) {
   const owner = selectThreadAssignment(state, source.environmentId, source.threadId);
   if (owner?.spaceId !== action.spaceId || owner?.revision !== source.assignmentRevision)
     return <SourceUnavailable fr={fr} />;
+  const { steps, note } = taskApprovalHistory(state, action, fr);
   return (
     <section className="my-3 space-y-1 text-sm wrap-anywhere">
       <h3 className="font-medium">
         {fr ? "Tâche d’origine" : "Original task"} · {source.title}
       </h3>
       <p>{source.task}</p>
+      <details className="text-xs">
+        <summary className="cursor-pointer py-1 font-medium hover:underline">
+          {fr ? "Historique de l’opération" : "Operation history"} · {steps.at(-1)?.label}
+        </summary>
+        <ol className="space-y-1 border-l border-border pl-3">
+          {steps.map(({ label, at }) => (
+            <li key={label} className="flex flex-wrap justify-between gap-x-3">
+              <span>{label}</span>
+              {at && (
+                <time dateTime={at} className="text-muted-foreground tabular-nums">
+                  {new Date(at).toLocaleString(fr ? "fr" : "en", {
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  })}
+                </time>
+              )}
+            </li>
+          ))}
+        </ol>
+        {note && <p className="mt-2 text-muted-foreground">{note}</p>}
+      </details>
       <details className="text-xs text-muted-foreground">
         <summary className="cursor-pointer hover:text-foreground">
           {fr ? "Rapport source" : "Source report"} · {source.runId}

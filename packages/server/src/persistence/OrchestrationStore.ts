@@ -6,6 +6,7 @@ import {
   DEFAULT_SPACE_BUDGETS,
   DEFAULT_PROTECTED_BRANCHES,
   EchoRpcError,
+  launchCheckOperation,
   scopedThreadIdentityKey,
   type ActionId,
   type BoardId,
@@ -86,6 +87,27 @@ export interface WakeAttempt {
   readonly receipts: readonly string[];
 }
 
+// A preflight refusal can survive changes to project membership, since the
+// user may be repairing those links. Its authority still belongs to exactly
+// one unsent operation and (for report launches) one task and assignment.
+const retainedLaunchChecks = `
+  SELECT a.*,o.id AS operation_id,o.item_id AS launch_item_id FROM worker_operation o
+  JOIN action a ON a.space_id=o.space_id AND a.id=CASE WHEN json_valid(o.response_json)
+    THEN json_extract(o.response_json,'$.actionId') END
+  WHERE o.state='refused' AND o.tool='echo_launch_thread' AND o.effect_id=o.id
+    AND o.project_request_json IS NOT NULL AND a.source='engine' AND a.status IN ('open','snoozed')
+    AND NOT EXISTS (SELECT 1 FROM effect_row e WHERE e.id=o.id)
+    AND NOT EXISTS (SELECT 1 FROM worker_command_receipt r WHERE r.effect_id=o.id)`;
+
+const supersededLaunchCheck = `EXISTS (
+  SELECT 1 FROM worker_operation other WHERE other.space_id=o.space_id AND other.result_id=o.result_id
+    AND other.item_id=o.item_id AND other.owner_revision=o.owner_revision AND other.id<>o.id
+    AND other.state NOT IN ('failed','refused','worker_failed')
+)`;
+
+const isCurrentLaunchCheck = (row: Record<string, unknown>) =>
+  launchCheckOperation(mapAction(row)) === row.operation_id;
+
 // Only the current assignment can link back to its supervised approval. A move
 // or re-adoption must never expose an earlier Space's decision to a new owner.
 const selectManagedThreads = `
@@ -141,6 +163,7 @@ export class OrchestrationStore extends StoreTransactions {
   constructor(database: OrchestrationDatabase, feed: ChangeFeed) {
     super(database, feed);
     this.boards.seedDefaults();
+    this.expireUnavailableLaunchChecks(null);
   }
 
   // ── Spaces & Policies ─────────────────────────────────────────────────────
@@ -343,6 +366,7 @@ export class OrchestrationStore extends StoreTransactions {
           updated.id,
         );
       emit({ kind: "space", value: updated });
+      if (updated.status === "archived") this.expireUnavailableLaunchChecks(id, emit);
       return updated;
     });
   }
@@ -529,9 +553,89 @@ export class OrchestrationStore extends StoreTransactions {
     return Number(res.changes) > 0;
   }
 
+  private expireLaunchChecks(
+    rows: Record<string, unknown>[],
+    emit?: (delta: EchoDeltaEntity) => void,
+  ) {
+    for (const row of rows) {
+      if (!isCurrentLaunchCheck(row)) continue;
+      const key = String(row.dedupe_key);
+      if (emit) this.actions.expireActionInTx(key, emit);
+      else
+        this.commit(
+          "system:worker_target",
+          "action.expired",
+          "action",
+          String(row.id),
+          { spaceId: row.space_id },
+          (publish) => this.actions.expireActionInTx(key, publish),
+        );
+    }
+  }
+
+  /** Only a live, recheckable request holds off recovery. A historical
+   * refusal or a different task's notice cannot stand in for a decision. */
+  pendingLaunchCheckItems(spaceId: SpaceId, resultId: string, ownerRevision: number, runId: RunId) {
+    return this.db
+      .prepare(`${retainedLaunchChecks}
+        AND o.space_id=? AND o.result_id=? AND o.owner_revision=? AND o.prior_run_id=?
+        AND CASE WHEN json_valid(o.project_request_json) AND json_valid(o.response_json)
+          THEN json_type(o.project_request_json,'$.request.launch.prompt')='text'
+            AND json_extract(o.response_json,'$.blocker')=a.source_ref END
+        AND NOT ${supersededLaunchCheck}`)
+      .all(spaceId, resultId, ownerRevision, runId)
+      .filter(isCurrentLaunchCheck)
+      .map((row) => String(row.launch_item_id));
+  }
+
+  /** Called after reserving a different operation on this exact task, in
+   * the reservation transaction. A rollback must restore the notice too. */
+  expireSupersededLaunchChecks(
+    spaceId: SpaceId,
+    resultId: string,
+    itemId: string,
+    ownerRevision: number,
+  ) {
+    const rows = this.db
+      .prepare(`${retainedLaunchChecks}
+      AND o.space_id=? AND o.result_id=? AND o.item_id=? AND o.owner_revision=?
+      AND ${supersededLaunchCheck}`)
+      .all(spaceId, resultId, itemId, ownerRevision);
+    this.expireLaunchChecks(rows);
+  }
+
+  /** Reconcile cold databases as well as live ownership and report changes.
+   * A temporary disconnection, deferral or missing project is repairable. */
+  expireUnavailableLaunchChecks(
+    spaceId: SpaceId | null,
+    emit?: (delta: EchoDeltaEntity) => void,
+    resultId: string | null = null,
+  ) {
+    const rows = this.db
+      .prepare(`${retainedLaunchChecks}
+      AND (? IS NULL OR o.space_id=?) AND (? IS NULL OR o.result_id=?)
+      AND (EXISTS (SELECT 1 FROM space s WHERE s.id=o.space_id AND s.status='archived')
+        OR (o.result_id IS NOT NULL AND (
+          NOT EXISTS (
+            SELECT 1 FROM worker_result r JOIN thread_assignment t
+              ON t.environment_id=r.environment_id AND t.thread_id=r.thread_id
+              JOIN json_each(r.items_json) item
+            WHERE r.id=o.result_id AND r.space_id=o.space_id AND r.run_id=o.prior_run_id
+              AND r.assignment_revision=o.owner_revision AND t.space_id=o.space_id
+              AND t.revision=o.owner_revision AND json_extract(item.value,'$.id')=o.item_id
+              AND json_extract(item.value,'$.kind')='task'
+              AND coalesce(json_extract(item.value,'$.disposition.kind'),'')
+                NOT IN ('stopped','extraction_error','handled','verification','delegated')
+          ) OR ${supersededLaunchCheck}
+        )))`)
+      .all(spaceId, spaceId, resultId, resultId);
+    this.expireLaunchChecks(rows, emit);
+  }
+
   /** Pickers are Space decisions, not thread actions. Their private launch
    * reservations identify the original task and the exact links offered. */
   private expireUnavailablePickers(spaceId: SpaceId, emit: (delta: EchoDeltaEntity) => void) {
+    this.expireUnavailableLaunchChecks(spaceId, emit);
     const obsolete = this.db
       .prepare(`SELECT o.id FROM worker_operation o
       WHERE o.space_id=? AND o.state='needs_project' AND (

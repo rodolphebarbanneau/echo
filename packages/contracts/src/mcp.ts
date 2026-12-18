@@ -1,3 +1,4 @@
+import { InspectionDiagnostic } from "./inspectionDiagnostic.ts";
 import * as Schema from "effect/Schema";
 import { ActionKind, ActionOption, ActionRecommendation, ActionStep } from "./action.ts";
 import { EvidenceReference } from "./evidence.ts";
@@ -282,6 +283,7 @@ export const McpEffectResult = Schema.Struct({
   ]),
   operationId: Schema.optionalKey(Schema.String),
   blocker: Schema.optionalKey(Schema.String),
+  diagnostic: Schema.optionalKey(InspectionDiagnostic),
   actionPath: Schema.optionalKey(Schema.String),
   effectId: Schema.optionalKey(Schema.String),
   actionId: Schema.optionalKey(ActionId),
@@ -297,6 +299,8 @@ export const ECHO_MCP_TOOL_NAMES = [
   "echo_list_repositories",
   "echo_list_pull_requests",
   "echo_read_file",
+  "echo_read_public_github",
+  "echo_prepare_issue",
   "echo_get_context",
   "echo_read_thread",
   "echo_read_worker_result",

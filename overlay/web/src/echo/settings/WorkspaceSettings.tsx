@@ -1,3 +1,5 @@
+import { WorkspaceDiagnostics } from "./WorkspaceDiagnostics";
+import { useRecoveryLanguage } from "../actions/recoverySubjects";
 import { ECHO_RPC_METHODS, type EnvironmentId } from "@echo/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { ChevronRightIcon, LayersIcon, PlusIcon } from "lucide-react";
@@ -37,6 +39,7 @@ function WorkspaceIcon({ entry }: { entry: Workspace }) {
 }
 
 export function WorkspaceSettings({ selectedId }: { selectedId?: string | undefined }) {
+  const diagnosticLocale = useRecoveryLanguage();
   const { profile, preferredHostEnvironmentId } = useWorkspaceStore();
   const [desktop, setDesktop] = useState(readHosts);
   const navigate = useNavigate();
@@ -150,6 +153,7 @@ export function WorkspaceSettings({ selectedId }: { selectedId?: string | undefi
           )}
         </div>
       )}
+      <WorkspaceDiagnostics fr={diagnosticLocale === "fr"} selectedId={selectedId} />
     </SettingsPageContainer>
   );
 }

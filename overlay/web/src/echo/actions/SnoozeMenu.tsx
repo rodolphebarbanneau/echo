@@ -1,6 +1,7 @@
 import type { Action, IsoDateTime } from "@echo/contracts";
 import { CalendarIcon, ClockIcon } from "lucide-react";
 import { useState, type ReactElement } from "react";
+import { useRecoveryLanguage } from "./recoverySubjects";
 import { useEcho } from "../EchoProvider";
 import {
   Button,
@@ -21,6 +22,7 @@ import {
   type T3SnoozePreset,
 } from "../t3";
 import {
+  actionChromeCopy,
   buildBeforeDueSnoozePreset,
   buildSnoozePresets,
   canSnoozeAction,
@@ -67,11 +69,14 @@ function SnoozeOptions({
   side = "top",
   align = "end",
   triggerRender,
-  triggerLabel = "Snooze",
+  triggerLabel,
   showShortcut = true,
   stopTriggerPropagation = false,
 }: SnoozeMenuProps) {
   const { activeHostEnvironmentId } = useEcho();
+  const locale = useRecoveryLanguage();
+  const fr = locale === "fr";
+  const label = triggerLabel ?? actionChromeCopy(locale).snooze;
   const primaryEnvId = usePrimaryEnvironmentId();
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
 
@@ -100,10 +105,14 @@ function SnoozeOptions({
       : [];
 
   const fallbackPresets =
-    effectiveOpen && t3Presets.length === 0 ? buildSnoozePresets(openedDate, { dueAt }) : [];
+    effectiveOpen && t3Presets.length === 0
+      ? buildSnoozePresets(openedDate, { dueAt, locale })
+      : [];
 
   const beforeDuePreset =
-    effectiveOpen && t3Presets.length > 0 ? buildBeforeDueSnoozePreset(openedDate, dueAt) : null;
+    effectiveOpen && t3Presets.length > 0
+      ? buildBeforeDueSnoozePreset(openedDate, dueAt, locale)
+      : null;
 
   const handlePickT3Preset = (preset: T3SnoozePreset) => {
     setOpen(false);
@@ -115,7 +124,7 @@ function SnoozeOptions({
       id: picked.id,
       label: picked.label,
       timeLabel: picked.whenLabel,
-      toastLabel: formatSnoozedUntilLabel(snoozedUntil) || picked.whenLabel,
+      toastLabel: formatSnoozedUntilLabel(snoozedUntil, undefined, locale) || picked.whenLabel,
       snoozedUntil,
     });
   };
@@ -125,12 +134,12 @@ function SnoozeOptions({
     const choice = await requestCustomSnooze();
     if (!choice) return;
     const snoozedUntil = choice.snoozedUntil as IsoDateTime;
-    const formatted = formatSnoozedUntilLabel(snoozedUntil);
+    const formatted = formatSnoozedUntilLabel(snoozedUntil, undefined, locale);
     onSelectPreset({
       id: "custom",
-      label: "Custom",
+      label: fr ? "Personnalisé" : "Custom",
       timeLabel: formatted,
-      toastLabel: formatted || "at custom time",
+      toastLabel: formatted || (fr ? "à l’heure choisie" : "at custom time"),
       snoozedUntil,
     });
   };
@@ -143,7 +152,7 @@ function SnoozeOptions({
         render={triggerRender ?? <Button variant="ghost-muted" size="xs" disabled={disabled} />}
       >
         <ClockIcon className="size-3.5 shrink-0" />
-        {triggerLabel && <span className="flex-1 text-left">{triggerLabel}</span>}
+        {label && <span className="flex-1 text-left">{label}</span>}
         {showShortcut ? <Kbd variant="outline">E</Kbd> : null}
       </MenuTrigger>
       <MenuPopup
@@ -154,7 +163,7 @@ function SnoozeOptions({
         onClick={stopTriggerPropagation ? (event) => event.stopPropagation() : undefined}
       >
         <MenuGroup>
-          <MenuGroupLabel>Snooze until</MenuGroupLabel>
+          <MenuGroupLabel>{fr ? "Reporter jusqu’à" : "Snooze until"}</MenuGroupLabel>
           {t3Presets.length > 0
             ? t3Presets.map((preset) => (
                 <MenuItem
@@ -202,11 +211,15 @@ function SnoozeOptions({
         <MenuSeparator />
         <MenuItem disabled={disabled} onClick={() => void handlePickCustom()}>
           <CalendarIcon className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">Custom date &amp; time…</span>
+          <span className="min-w-0 flex-1 truncate">
+            {fr ? "Choisir la date et l’heure…" : "Custom date & time…"}
+          </span>
         </MenuItem>
         <MenuSeparator />
         <p className="px-2.5 py-1.5 text-2xs leading-snug text-muted-foreground">
-          Wakes automatically if the thread changes
+          {fr
+            ? "L’action se réactive si le fil change."
+            : "Wakes automatically if the thread changes"}
         </p>
       </MenuPopup>
     </Menu>

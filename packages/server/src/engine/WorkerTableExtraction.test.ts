@@ -40,6 +40,11 @@ describe("Operational dates and evaluation headers (#53)", () => {
     ["Case | Status | Expected delivery", "Publication | Blocked | Friday"],
     ["Case | Status | Expected release", "Publication | Blocked | Friday"],
     ["Cas | État | Livraison attendue", "Publication | Bloquée | Vendredi"],
+    ["Cas | État | Lancement attendu", "Publication | Bloquée | Vendredi"],
+    ["Case | Status | Expected launch", "Publication | Blocked | Friday"],
+    ["Case | Status | Expected availability", "Publication | Blocked | Friday"],
+    ["Cas | État | Début attendu", "Publication | Bloquée | Vendredi"],
+    ["Cas | État | Date de lancement attendue", "Publication | Bloquée | Vendredi"],
     ["Test case | Status | Expected ship date", "Publication | Blocked | Friday"],
     ["Cas de test | Statut | Date de sortie attendue", "Publication | Bloquée | Vendredi"],
     ["Case | Status | Expected date", "Publication | Blocked | Friday"],
@@ -164,12 +169,70 @@ describe("Operational dates and evaluation headers (#53)", () => {
         table("Test case | Status | Expected delivery date | Score", row),
         table("Cas | État | Date de livraison attendue | Note /5", "Portail | Bloqué | Jeudi | 4"),
         table("Case | Status | Expected response | Date", "Portal | Blocked | Try again | Friday"),
+        table("Case | Status | Expected behavior", "Portal | Blocked | Try again"),
+        table("Cas | État | Résultat attendu", "Portail | Bloqué | Réessayer"),
         table("Cas | État | Réponse attendue | Date", "Portail | Bloqué | Réessayer | Jeudi"),
         "## Fictional scenarios",
         table("Case | Status | Expected delivery date", "Billing | Blocked | Friday"),
       ].join("\n\n"),
       [],
     );
+  });
+
+  it.each([
+    "Voici une grille d’évaluation fictive.",
+    "Voici une grille d’évaluation fictive :",
+    "An evaluation grid for a fictional scenario.",
+  ])("limits %s to the example table", async (intro) => {
+    const row = "Portail | Bloqué | Lundi";
+    await checkReport(
+      [
+        intro,
+        "",
+        table("Libellé | Lisibilité", "salle bloquée | 4/5"),
+        "",
+        table("Cas | État | Lancement attendu", row, "API | Prête | Bloqué"),
+      ].join("\n"),
+      [["blocker", row]],
+    );
+  });
+});
+
+describe("Incident history outside completed Markdown rows", () => {
+  it.each([
+    "Blocked last week; fixed today.",
+    "Blocked earlier this month by CI, resolved today.",
+    "Previously blocked by CI; fixed today.",
+    "The release was blocked last week; fixed today and ready for release.",
+    "Bloquée la semaine dernière ; résolue aujourd’hui.",
+    "La semaine dernière, la publication était bloquée. Résolue aujourd’hui.",
+    "Bloquée ce matin ; corrigée depuis.",
+    "Hier, bloqué par la CI ; résolu aujourd’hui.",
+    "Bloqué depuis hier ; corrigé ce matin.",
+  ])("does not revive %s or lose the next incident", async (history) => {
+    const active = "Blocked by the database.";
+    await checkReport(`${history} ${active}`, [["blocker", active]]);
+  });
+
+  it.each([
+    ["Blocked yesterday by CI; still blocked today.", "still blocked today."],
+    [
+      "Blocked yesterday by CI and still blocked today.",
+      "Blocked yesterday by CI and still blocked today.",
+    ],
+    ["Blocked yesterday; not fixed yet.", "Blocked yesterday; not fixed yet."],
+    [
+      "Blocked last week; fixed today, but now blocked by DNS.",
+      "fixed today, but now blocked by DNS.",
+    ],
+    ["Bloqué depuis hier.", "Bloqué depuis hier."],
+  ])("tracks one current incident in prose and plain tables for %s", async (details, current) => {
+    const question = "Which region should we use?";
+    for (const prefix of ["", "Module | Status | Details\nRelease | Ready | "])
+      await checkReport(`${prefix}${details} ${question}`, [
+        ["blocker", current],
+        ["decision", question],
+      ]);
   });
 });
 

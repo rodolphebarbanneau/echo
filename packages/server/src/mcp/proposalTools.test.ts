@@ -23,6 +23,48 @@ const changed = {
 };
 
 describe("echo_update_action", () => {
+  it("round-trips an ordinary report intent and rejects invented commands or protected forms", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "Guide", color: "#fff" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const options = (reportIntent: string) => [
+      {
+        id: "original",
+        label: "Resume publishing",
+        hint: "Review previously stopped items before resuming.",
+        reportIntent,
+      },
+    ];
+    const create = (details: Record<string, unknown>) =>
+      engine.mcpServer.callTool(binding, "echo_create_action", {
+        kind: "review",
+        ask: "What happens to our drafts?",
+        summary: "The draft articles are ready for a final check.",
+        options: options("restart"),
+        ...details,
+      });
+    await expect(create({ options: options("execute") })).rejects.toThrow(/reportIntent/);
+    await expect(create({ kind: "approval" })).rejects.toThrow(/reportIntent/);
+    await expect(create({ steps: changed.steps })).rejects.toThrow(/reportIntent/);
+    const { actionId } = (await create({})) as { actionId: ActionId };
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_read_action", { actionId }),
+    ).resolves.toMatchObject({ action: { options: options("restart") } });
+    const edit = (fields: Record<string, unknown>) =>
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId,
+        expectedReviewRevision: 0,
+        ...fields,
+      });
+    await expect(edit({ options: options("write") })).rejects.toThrow(/reportIntent/);
+    await expect(edit({ steps: changed.steps })).rejects.toThrow(/reportIntent/);
+    await expect(edit({ options: options("answer") })).resolves.toMatchObject({
+      reviewRevision: 1,
+    });
+    expect(engine.store.actions.getAction(actionId)?.options).toMatchObject(options("answer"));
+  });
+
   it("keeps duplicate creates from overwriting edits and protects snoozed choices with the same IDs", async () => {
     const { engine } = createMcpHarness();
     await engine.start();
@@ -91,12 +133,16 @@ describe("echo_update_action", () => {
     const original = engine.store.actions.getAction(actionId)!;
     const edit = (fields: Record<string, unknown>) =>
       engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ...fields });
-    await expect(edit({ ask: "  " })).rejects.toThrow(/ask/);
-    await expect(edit({ ask: original.summary })).rejects.toThrow(/summary/i);
-    await expect(edit({ ask: changed.options[0]!.hint })).rejects.toThrow(/hint/i);
+    await expect(edit({ expectedReviewRevision: 0, ask: "  " })).rejects.toThrow(/ask/);
+    await expect(edit({ expectedReviewRevision: 0, ask: original.summary })).rejects.toThrow(
+      /summary/i,
+    );
+    await expect(
+      edit({ expectedReviewRevision: 0, ask: changed.options[0]!.hint }),
+    ).rejects.toThrow(/hint/i);
     const ask = "Review four entries?";
     const summary = "Two more entries arrived before the final check.";
-    await edit({ ask, summary });
+    await edit({ expectedReviewRevision: 0, ask, summary });
     const current = engine.store.actions.getAction(actionId)!;
     expect(current).toMatchObject({
       ask,
@@ -107,7 +153,7 @@ describe("echo_update_action", () => {
       dedupeKey: original.dedupeKey,
     });
     expect(engine.store.actions.listActions().filter((a) => a.id === actionId)).toEqual([current]);
-    await edit({ ask, summary });
+    await edit({ expectedReviewRevision: 1, ask, summary });
     expect(engine.store.actions.getAction(actionId)?.reviewRevision).toBe(1);
     const resolve = (mutationId: string, fields: Record<string, unknown>) =>
       engine.handleRpc(
@@ -123,14 +169,24 @@ describe("echo_update_action", () => {
       resolve("old", { expectedDecision: reportDecisionContext(original) }),
     ).rejects.toMatchObject({ code: "conflict" });
     await expect(resolve("stale", {})).rejects.toMatchObject({ code: "conflict" });
-    await edit({ summary: "Four entries are ready after a final source check." });
+    await edit({
+      expectedReviewRevision: 1,
+      ask,
+      summary: "Four entries are ready after a final source check.",
+    });
     await expect(resolve("previous", { expectedReviewRevision: 1 })).rejects.toMatchObject({
       code: "conflict",
     });
     expect(engine.store.actions.getAction(actionId)?.status).toBe("open");
     await resolve("current", { expectedReviewRevision: 2 });
     expect(engine.store.actions.getAction(actionId)?.status).toBe("resolved");
-    await expect(edit({ ask: "Review five entries?" })).rejects.toThrow(/resolved/);
+    await expect(
+      edit({
+        expectedReviewRevision: 2,
+        ask: "Review five entries?",
+        summary: "Five entries ready.",
+      }),
+    ).rejects.toThrow(/resolved/);
   });
 
   it("keeps engine-owned review, pause and retry controls fixed while accepting context", async () => {
@@ -197,7 +253,11 @@ describe("echo_update_action", () => {
     await engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ...changed });
     expect(engine.store.actions.getAction(actionId)?.reviewRevision).toBe(1);
     await expect(
-      engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ask: "New question?" }),
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId,
+        expectedReviewRevision: 1,
+        ask: "New question?",
+      }),
     ).rejects.toThrow(/open Orchestrator review/);
     expect(engine.store.actions.getAction(actionId)).toMatchObject(changed);
   });
@@ -649,5 +709,180 @@ describe("echo_update_action", () => {
     await expect(pending).rejects.toThrow(/native request context/i);
     expect(read).toHaveBeenCalledOnce();
     expect(engine.store.actions.getAction(nativeInput.id)?.summary).toBe(latestSummary);
+  });
+
+  it("prevents stale scope and missing or stale revisions on authored updates", async () => {
+    const { engine } = createMcpHarness();
+    await engine.start();
+    const space = engine.store.createSpace({ actor: "test", name: "Audit", color: "#fff" });
+    const binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(space.id);
+    const { actionId } = (await engine.mcpServer.callTool(binding, "echo_create_action", {
+      kind: "review",
+      ask: "Examiner deux exemples ?",
+      summary: "Deux exemples de brouillon attendent votre décision.",
+      options: [
+        {
+          id: "keep",
+          label: "Garder les exemples",
+          hint: "Conserver la liste actuelle sans arrêter de suivi.",
+        },
+        {
+          id: "review",
+          label: "Demander une revue",
+          hint: "Laisser la revue ouverte pour une vérification complète.",
+        },
+      ],
+    })) as { actionId: ActionId };
+
+    const edit = (fields: Record<string, unknown>) =>
+      engine.mcpServer.callTool(binding, "echo_update_action", { actionId, ...fields });
+
+    // Revision safety: omitting or supplying an invalid/stale expectedReviewRevision is rejected.
+    await expect(
+      edit({
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples de brouillon attendent votre décision.",
+      }),
+    ).rejects.toThrow(/expectedReviewRevision/i);
+    await expect(
+      edit({
+        expectedReviewRevision: -1,
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples de brouillon attendent votre décision.",
+      }),
+    ).rejects.toThrow(/expectedReviewRevision/i);
+    await expect(
+      edit({
+        expectedReviewRevision: 1,
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples de brouillon attendent votre décision.",
+      }),
+    ).rejects.toThrow(/review changed/i);
+
+    // Stale scope: summary-only update, ask-only update, and contradicting ask/summary counts are rejected.
+    await expect(
+      edit({
+        expectedReviewRevision: 0,
+        summary: "Quatre exemples de brouillon attendent maintenant votre décision.",
+      }),
+    ).rejects.toThrow(/ask.*summary/i);
+    await expect(
+      edit({
+        expectedReviewRevision: 0,
+        ask: "Examiner quatre exemples ?",
+      }),
+    ).rejects.toThrow(/summary.*ask/i);
+    await expect(
+      edit({
+        expectedReviewRevision: 0,
+        ask: "Examiner deux exemples ?",
+        summary: "Quatre exemples de brouillon attendent maintenant votre décision.",
+      }),
+    ).rejects.toThrow(/scope mismatch/i);
+
+    // Action stays untouched after all rejected attempts.
+    expect(engine.store.actions.getAction(actionId)).toMatchObject({
+      ask: "Examiner deux exemples ?",
+      summary: "Deux exemples de brouillon attendent votre décision.",
+    });
+
+    // Updating ask and summary together with consistent counts succeeds (including container vs item nouns).
+    await expect(
+      edit({
+        expectedReviewRevision: 0,
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples de deux rapports attendent maintenant votre décision.",
+      }),
+    ).resolves.toMatchObject({ actionId, reviewRevision: 1 });
+
+    // Once revised, omitting expectedReviewRevision or reusing revision 0 is rejected.
+    await expect(
+      edit({
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples mis à jour après contrôle des sources.",
+      }),
+    ).rejects.toThrow(/expectedReviewRevision/i);
+    await expect(
+      edit({
+        expectedReviewRevision: 0,
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples mis à jour après contrôle des sources.",
+      }),
+    ).rejects.toThrow(/review changed/i);
+
+    // Replacing scope at the same count still advances reviewRevision and invalidates prior user submissions.
+    const rev1 = engine.store.actions.getAction(actionId)!;
+    await expect(
+      edit({
+        expectedReviewRevision: 1,
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples d'un autre module remplacent la liste initiale.",
+      }),
+    ).resolves.toMatchObject({ actionId, reviewRevision: 2 });
+
+    const user = {
+      sessionId: "test",
+      subject: "user",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    };
+    await expect(
+      engine.handleRpc(user, ECHO_RPC_METHODS.actionsResolve, {
+        mutationId: "stale-same-count",
+        actionId,
+        resolution: { optionId: "keep" },
+        expectedReviewRevision: 1,
+        expectedDecision: reportDecisionContext(rev1),
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    // Authored input also enforces scope consistency and revision safety once revised.
+    const { actionId: inputId } = (await engine.mcpServer.callTool(binding, "echo_create_action", {
+      kind: "input",
+      ask: "Validate two tasks?",
+      summary: "Two migration tasks await confirmation before scheduling.",
+      options: changed.options,
+    })) as { actionId: ActionId };
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId: inputId,
+        summary: "Four migration tasks now await confirmation before scheduling.",
+      }),
+    ).rejects.toThrow(/scope mismatch/i);
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId: inputId,
+        summary: "Two migration tasks are verified and ready for scheduling.",
+      }),
+    ).resolves.toMatchObject({ actionId: inputId, reviewRevision: 1 });
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId: inputId,
+        summary: "Two migration tasks passed a second check before scheduling.",
+      }),
+    ).rejects.toThrow(/expectedReviewRevision/i);
+    await expect(
+      engine.mcpServer.callTool(binding, "echo_update_action", {
+        actionId: inputId,
+        expectedReviewRevision: 1,
+        summary: "Two migration tasks passed a second check before scheduling.",
+      }),
+    ).resolves.toMatchObject({ actionId: inputId, reviewRevision: 2 });
+
+    // Concurrent revision while loading evidenceRefs is rejected atomically.
+    const concurrentSpy = vi.spyOn(engine.evidence, "resolve").mockImplementationOnce(async () => {
+      const current = engine.store.actions.getAction(actionId)!;
+      engine.store.actions.updateAction("test", { ...current, reviewRevision: 3 });
+      return [];
+    });
+    await expect(
+      edit({
+        expectedReviewRevision: 2,
+        ask: "Examiner quatre exemples ?",
+        summary: "Quatre exemples vérifiés avec preuve jointe.",
+        evidenceRefs: [],
+      }),
+    ).rejects.toThrow(/review changed/i);
+    expect(concurrentSpy).toHaveBeenCalledOnce();
+    expect(engine.store.actions.getAction(actionId)?.reviewRevision).toBe(3);
   });
 });

@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/global-timers -- Short foreground deadline for a durable operation.
 import type {
+  ActionId,
   EffectId,
   EnvironmentId,
   ProjectId,
@@ -8,6 +9,7 @@ import type {
   ThreadId,
   WakeId,
 } from "@echo/contracts";
+import { launchCheckOperation } from "@echo/contracts";
 import {
   legacyApprovalProblem,
   recoverDeclinedApprovals,
@@ -161,6 +163,14 @@ export class WorkerOperations {
     // Never infer that a command was unsent just because its receipt is absent.
     const db = this.store.database.db;
     return this.store.atomic(() => {
+      const refusal =
+        state === "refused"
+          ? db
+              .prepare(
+                "SELECT json_extract(response_json,'$.actionId') as guide FROM worker_operation WHERE id=? AND space_id=?",
+              )
+              .get(id, spaceId)
+          : null;
       const released = db
         .prepare(`DELETE FROM worker_operation
         WHERE id=? AND space_id=? AND state=? AND effect_id=id
@@ -177,6 +187,20 @@ export class WorkerOperations {
           AND NOT EXISTS (SELECT 1 FROM action WHERE dedupe_key='launch-picker:' || worker_operation.id)`)
         .run(id, spaceId, state);
       if (!released.changes) return false;
+      if (typeof refusal?.guide === "string") {
+        const guide = this.store.actions.getAction(refusal.guide as ActionId);
+        if (
+          guide &&
+          launchCheckOperation(guide) === id &&
+          (guide.status === "open" || guide.status === "snoozed")
+        ) {
+          this.store.actions.updateAction(
+            "system:worker_target",
+            { ...guide, status: "expired", resolvedAt: nowIso(), snoozedUntil: null },
+            "action.expired",
+          );
+        }
+      }
       db.prepare("DELETE FROM effect_row WHERE id=?").run(id);
       return true;
     });
@@ -232,10 +256,18 @@ export class WorkerOperations {
   ) {
     if (!this.store.database.db.isOpen) return;
     return this.store.atomic(() => {
-      // The picker and its receipt were committed together before this call.
+      // Pickers and recoverable preflight refusals commit their own receipts.
+      const refused =
+        state === "refused" &&
+        tool === "echo_launch_thread" &&
+        this.store.database.db
+          .prepare(`SELECT 1 FROM worker_operation WHERE id=? AND space_id=? AND state='refused'
+          AND project_request_json IS NOT NULL AND json_extract(response_json,'$.actionId')=?`)
+          .get(id, spaceId, (result as { actionId?: string })?.actionId ?? null);
       // Never overwrite a selection that arrived while the tool was returning.
       const finished =
         state === "needs_project" ||
+        refused ||
         this.store.database.db
           .prepare(
             `UPDATE worker_operation SET state=?,response_json=?,finished_at=? WHERE id=? AND finished_at IS NULL`,
@@ -380,6 +412,13 @@ export class WorkerOperations {
         source?.ownerRevision ?? null,
         source?.runId ?? null,
       );
+      if (source)
+        this.store.expireSupersededLaunchChecks(
+          spaceId,
+          source.resultId,
+          source.itemId,
+          source.ownerRevision,
+        );
       return null;
     });
     if (replay) return replay.value;

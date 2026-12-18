@@ -8,6 +8,10 @@ const accessHardBoundary =
 const accessSoftJoin = /(,\s*(?:(?:and|or|et|ou)\s+)?|\s+(?:and|or|et|ou)\s+)/iu;
 const accessSubject =
   /(?<![\p{L}\p{N}])(?:access|credentials?|permissions?|sign[ -]?in|tokens?|connexion|accès|autorisations?|authorizations?)(?![\p{L}\p{N}])/iu;
+// In combination these are setup credentials. Neither an ordinary key
+// (e.g. a sort key) nor a certificate on its own implies private access.
+const credentialPair =
+  /(?<![\p{L}\p{N}])(?:(?:clés?|clefs?)\s+(?:et|ainsi que)\s+(?:(?:les?|un|des)\s+)?certificats?|certificats?\s+(?:et|ainsi que)\s+(?:(?:la|les|une|des)\s+)?(?:clés?|clefs?))(?![\p{L}\p{N}])/giu;
 const accessFiniteVerb =
   /(?<![\p{L}\p{N}])(?:is|are|(?:isn|aren|hasn|haven|won)['’]t|was|were|be|been|being|i\s+am|has|have|had|do|does|did|can|could|will|would|shall|should|might|must|works?|worked|ran|passed|fails?|failed|exists?|existed|remains?|remained|needs?|requires?|awaits?|est|sont|sera|seront|était|étaient|être|été|suis|sommes|êtes|j['’]ai|tu\s+as|(?:il|elle|on|qui)\s+a|avons|avez|ont|avait|avaient|peut|peuvent|doit|doivent|faut|fonctionne(?:nt)?|marche(?:nt)?|passe(?:nt)?|échoue(?:nt)?|existe(?:nt)?|reste(?:nt)?|manque(?:nt)?|nécessite(?:nt)?|requier[et](?:nt)?|attend(?:ent)?|n['’](?:est|a|ont|ai|avons)|ne\s+(?:sont|peut|peuvent|doit|doivent|manque|manquent|fonctionne))(?![\p{L}\p{N}])/iu;
 const availableStatus =
@@ -16,15 +20,17 @@ const leadingNegativeNoun = /^(?:no|neither|ni|aucune?|pas\s+de|pas\s+d['’])(?
 const negativeDeterminer =
   /(?:^|[\s'’])(?:(?:no|neither|nor|ni|aucune?|pas de)\s+|pas d['’])(?:(?<change>new|additional|extra|further|other|nouvel(?:les?)?|nouveaux?|autres?)\s+)?(?:(?:[\p{L}\p{N}-]+\s+){0,2}(?:l['’])?|droits? d['’])$/iu;
 const negatedRequirement =
-  /\b(?:(?:not|no longer|isn['’]t|aren['’]t|won['’]t|pas|plus|non)\s+(?:be\s+)?(?:required|needed|necessary|missing|pending|requis(?:es?)?|nécessaires?|manquante?s?|en attente)|ne manque(?:nt)? (?:pas|plus))\b/iu;
+  /\b(?:(?:not|no longer|isn['’]t|aren['’]t|won['’]t|pas|plus|non)\s+(?:be\s+)?(?:required|needed|necessary|missing|pending|requis(?:es?)?|nécessaires?|indispensables?|manquante?s?|en attente)|ne manque(?:nt)? (?:pas|plus))\b/iu;
 const requirement =
-  /(?<![\p{L}\p{N}])(?:required|needed|necessary|nécessaires?|requis(?:es?)?)(?![\p{L}\p{N}])/iu;
+  /(?<![\p{L}\p{N}])(?:required|needed|necessary|nécessaires?|indispensables?|requis(?:es?)?)(?![\p{L}\p{N}])/iu;
 const accessObstacle =
   /(?<![\p{L}\p{N}])(?:missing|pending|denied|unavailable|(?:not|isn['’]t|aren['’]t|haven['’]t|hasn['’]t) (?:yet )?(?:been )?(?:available|granted)|must be granted|manqu(?:e|ent|ante?s?)|refusée?s?|indisponibles?|en attente|(?:pas|plus|non) (?:encore )?(?:été )?(?:disponibles?|accordée?s?|autorisée?s?)|(?:doit|doivent) être accordée?s?)(?![\p{L}\p{N}])/iu;
 const unavailableAccess =
   /(?<![\p{L}\p{N}])(?:available|granted|disponibles?|accordée?s?)(?![\p{L}\p{N}])|^(?:to|for|in|on|aux?|à|pour|en|sur)(?![\p{L}\p{N}])/iu;
 const requestBeforeSubject =
   /(?<![\p{L}\p{N}])(?:(?<negated>not|no longer|no|do(?:es)?n['’]t)\s+)?(?:requires?|needs?|missing|without|nécessite(?:nt)?|requiert|requièrent)\s+(?:[\p{L}\p{N}-]+\s+){0,4}(?:l['’])?$/iu;
+const frenchNeed =
+  /\bil (?:ne )?(?:(?:me|te|lui|nous|vous|leur) )?faut (?:(?<negated>pas|plus|aucune?) )?(?:(?:une?|des|du|de|le|la|les) |[dl]['’])?(?:(?:nouvel|nouveau|nouvelle) )?$/iu;
 
 function isBareSubject(text: string): boolean {
   // "Verified registry access" is a noun phrase. "Registry access
@@ -87,9 +93,11 @@ function splitSoftAccessClauses(segment: string): string[] {
   return clauses.concat(subjects);
 }
 
-function accessClauses(text: string) {
-  return text
-    .replaceAll("**", "")
+function accessClauses(text: string, subject = accessSubject) {
+  // Keep a key/certificate pair together before splitting on "et".
+  const plain = text.replaceAll("**", "").replace(credentialPair, "accès");
+  if (!subject.test(plain)) return [];
+  return plain
     .replace(/[^\S\r\n]+/gu, " ")
     .split(contrastiveClause)
     .flatMap((part) => part.split(accessHardBoundary))
@@ -100,7 +108,7 @@ function clauseDependency(clause: string, subject: RegExpExecArray) {
   const before = clause.slice(0, subject.index);
   const after = clause.slice(subject.index + subject[0].length).trim();
   const negative = negativeDeterminer.exec(before);
-  const request = requestBeforeSubject.exec(before);
+  const request = requestBeforeSubject.exec(before) ?? frenchNeed.exec(before);
   if (negative && /^to (?:the |a )?(?:required|necessary) \p{L}/iu.test(after)) return "blocked";
   if (
     request?.groups?.negated ||
@@ -125,7 +133,6 @@ function clauseDependency(clause: string, subject: RegExpExecArray) {
 }
 
 export function accessDependency(text: string): "blocked" | "clear" | undefined {
-  if (!accessSubject.test(text)) return;
   let clear = false;
   for (const clause of accessClauses(text)) {
     const subject = accessSubject.exec(clause);
@@ -138,15 +145,17 @@ export function accessDependency(text: string): "blocked" | "clear" | undefined 
 }
 
 export function isNegatedAccess(text: string): boolean {
-  if (!accessSubject.test(text)) return false;
   const clauses = accessClauses(text);
+  if (!clauses.length) return false;
   // An available status cannot cancel a task or a blocker conditional on
   // access. Only discount a separate noun requirement after that status.
   const [first, second] = clauses;
   if (first && second && clauses.length === 2) {
     const subject = accessSubject.exec(first);
     const predicate =
-      /\s+(?:are (?:required|needed|necessary)|sont (?:nécessaires|requis(?:es)?))$/iu.exec(second);
+      /\s+(?:are (?:required|needed|necessary)|sont (?:nécessaires|indispensables|requis(?:es)?))$/iu.exec(
+        second,
+      );
     if (
       subject &&
       clauseDependency(first, subject) === "available" &&
@@ -169,8 +178,7 @@ const privateSubject = /(?<![\p{L}\p{N}])(?:access|accès|sign[ -]?in|connexion)
 export function hasPrivateAccess(text: string): boolean {
   if (/\b(?:log[ -]?in|se connecter)\b|autorisation requise pour le registre/iu.test(text))
     return true;
-  if (!privateSubject.test(text)) return false;
-  return accessClauses(text).some((clause) => {
+  return accessClauses(text, privateSubject).some((clause) => {
     const subject = privateSubject.exec(clause);
     if (!subject) return false;
     const status = clauseDependency(clause, subject);

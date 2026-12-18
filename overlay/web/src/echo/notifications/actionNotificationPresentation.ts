@@ -3,6 +3,7 @@ import {
   collapseActionWhitespace,
   containsSensitiveCredential,
   deriveProviderInputAsk,
+  isIssueDraftAction,
   isManualSetupAction,
   isPrivateOrNativeAction,
   isPrivateSetup,
@@ -12,6 +13,7 @@ import {
   type Action,
   type ThreadId,
 } from "@echo/contracts";
+import { presentActionForDisplay } from "../actions/actionLocale";
 import { isHiddenNativeThread, type EchoVisibilityContext } from "./attentionLifecycle";
 
 export type ActionDesktopNotificationPreview = "minimal" | "preview";
@@ -180,6 +182,7 @@ export function nativeAttentionCopy(language?: string, explicitLocale?: string) 
 }
 
 export function isSensitiveNotificationAction(action: Action): boolean {
+  if (isIssueDraftAction(action)) return true;
   if (isPrivateOrNativeAction(action) || isManualSetupAction(action)) return true;
   if (isPrivateSetup(action.ask) || containsSensitiveCredential(action.ask)) return true;
   for (const step of action.steps) {
@@ -280,6 +283,7 @@ function stripLeadingSubject(text: string, subject: string | null): string {
 }
 
 function restrictedInAppCopy(action: Action, copy: NotificationStrings): string {
+  if (isIssueDraftAction(action)) return copy.minimalBody.review;
   const hasSecretOrPrivate =
     action.steps.some(
       (step) =>
@@ -297,11 +301,27 @@ function restrictedInAppCopy(action: Action, copy: NotificationStrings): string 
   return copy.minimalBody.input;
 }
 
+function notificationAskText(
+  state: EchoClientState,
+  action: Action,
+  locale: NotificationLocale,
+): string {
+  if (action.source === "engine") {
+    return presentActionForDisplay(action, {
+      state,
+      appLanguage: locale,
+    }).ask;
+  }
+  return deriveProviderInputAsk(action);
+}
+
 function safeDecisionSummary(
+  state: EchoClientState,
   action: Action,
   subject: string | null,
   title: string,
   copy: NotificationStrings,
+  locale: NotificationLocale,
 ): string {
   if (action.kind === "input" && action.steps.length > 1) {
     const remaining = action.steps.length - 1;
@@ -312,7 +332,7 @@ function safeDecisionSummary(
       });
       if (firstLabel) return `${firstLabel} ${more}`;
     }
-    const stripped = stripLeadingSubject(deriveProviderInputAsk(action), subject);
+    const stripped = stripLeadingSubject(notificationAskText(state, action, locale), subject);
     const bounded = truncateActionText(stripped, MAX_GROUP_FIRST_GRAPHEMES);
     if (bounded) {
       return /\+\s*\d+\s*(?:more|autres?)\s*$/iu.test(bounded) ? bounded : `${bounded} ${more}`;
@@ -320,7 +340,7 @@ function safeDecisionSummary(
     return copy.minimalBody.input;
   }
 
-  const base = stripLeadingSubject(deriveProviderInputAsk(action), subject);
+  const base = stripLeadingSubject(notificationAskText(state, action, locale), subject);
   const bounded = truncateActionText(base, MAX_DECISION_GRAPHEMES);
   if (!bounded || bounded.toLowerCase() === title.toLowerCase()) {
     return copy.minimalBody[action.kind];
@@ -350,7 +370,7 @@ export function composeActionNotification(input: {
   const inAppTitle = subject ?? copy.kindTitle[input.action.kind];
   const inAppDescription = sensitive
     ? restrictedInAppCopy(input.action, copy)
-    : safeDecisionSummary(input.action, subject, inAppTitle, copy);
+    : safeDecisionSummary(input.state, input.action, subject, inAppTitle, copy, locale);
 
   const previewMode = readDesktopNotificationPreview(input.desktopPreview);
   const richDesktop = previewMode === "preview" && !sensitive;
@@ -372,7 +392,9 @@ export function composeActionNotification(input: {
     input.action.checkId,
     // Render the question without the optional subject for change detection.
     // Hydration may strip a repeated title but must not consume the alert.
-    sensitive ? inAppDescription : safeDecisionSummary(input.action, null, "", copy),
+    sensitive
+      ? inAppDescription
+      : safeDecisionSummary(input.state, input.action, null, "", copy, locale),
   ]);
 
   return {

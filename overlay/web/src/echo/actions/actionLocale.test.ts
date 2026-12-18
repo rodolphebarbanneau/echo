@@ -14,6 +14,7 @@ import type {
 import {
   actionEffectCopy,
   actionImpactCopy,
+  actionOptionCopy,
   actionRecoveryCopy,
   assistanceNoticeCopy,
   decisionOptionHint,
@@ -23,6 +24,7 @@ import {
   detectSpaceConversationLocale,
   getObservedRecoveryLocale,
   presentActionForDisplay,
+  recoveryDecisionCopy,
   recoveryLocaleKey,
   reportChangeCopy,
   resolveClientActionLocale,
@@ -38,6 +40,7 @@ import {
   formatActionResolution,
   formatResolvedAnswers,
   missingActionContextNote,
+  optionDetailLines,
   resolvedOptionLabel,
 } from "./ActionView.logic";
 
@@ -473,5 +476,225 @@ describe("client decision locale resolution and fallback matrix", () => {
     );
     expect(saved.ask).toBe(project.ask);
     expect(saved.optionLabel(picker.options[1]!)).toBe("Annuler le lancement");
+  });
+
+  it("separates app UI chrome from decision copy across all four EN/FR language pairs", () => {
+    const frPref = makeAction({
+      proposal: { kind: "preference", text: "Privilégier les résumés courts." },
+      ask: "Save this Space preference?",
+      summary:
+        "Privilégier les résumés courts.\n\nThis guides the orchestrator. It cannot change permissions.",
+    });
+    const enPref = makeAction({
+      proposal: { kind: "preference", text: "Prefer short summaries." },
+      ask: "Save this Space preference?",
+      summary:
+        "Prefer short summaries.\n\nThis guides the orchestrator. It cannot change permissions.",
+    });
+
+    const cases = [
+      {
+        app: "en" as const,
+        action: enPref,
+        expectedDecision: "en" as const,
+        expectedKind: "Approval",
+        expectedHistory: "By you",
+        expectedAsk: "Save this Space preference?",
+      },
+      {
+        app: "en" as const,
+        action: frPref,
+        expectedDecision: "fr" as const,
+        expectedKind: "Approval",
+        expectedHistory: "By you",
+        expectedAsk: "Enregistrer cette préférence pour cet espace\u00a0?",
+      },
+      {
+        app: "fr" as const,
+        action: enPref,
+        expectedDecision: "en" as const,
+        expectedKind: "Approbation",
+        expectedHistory: "Par vous",
+        expectedAsk: "Save this Space preference?",
+      },
+      {
+        app: "fr" as const,
+        action: frPref,
+        expectedDecision: "fr" as const,
+        expectedKind: "Approbation",
+        expectedHistory: "Par vous",
+        expectedAsk: "Enregistrer cette préférence pour cet espace\u00a0?",
+      },
+    ];
+
+    for (const c of cases) {
+      const presented = presentActionForDisplay(c.action, { appLanguage: c.app });
+      expect(presented.locale).toBe(c.expectedDecision);
+      expect(presented.ask).toBe(c.expectedAsk);
+      // App chrome tracks app language independently of conversation locale
+      expect(actionKindLabel(c.action, c.app)).toBe(c.expectedKind);
+      expect(
+        decisionHistoryLabel({ ...c.action, status: "resolved", resolvedBy: "user" }, c.app),
+      ).toBe(c.expectedHistory);
+      // Recommendation framing tracks decision locale
+      expect(actionOptionCopy(presented.locale).recommended).toBe(
+        c.expectedDecision === "fr" ? "Recommandé" : "Recommended",
+      );
+    }
+
+    // Legacy closed worker recovery without a report list preserves stored English in a French app
+    const legacyEmptyRecovery = makeAction({
+      kind: "failed",
+      dedupeKey: "worker-recovery:legacy",
+      status: "resolved",
+      resolvedBy: "user",
+      ask: "Review unfinished worker reports?",
+      summary: "The Orchestrator left work unassigned after reviewing worker reports.",
+      options: [
+        { id: "retry", label: "Return for review" },
+        { id: "dismiss", label: "Close without another review" },
+      ],
+      resolution: { optionId: "dismiss" },
+    });
+    const emptyPage = makeRecoveryPage([]);
+    const legacyResolved = presentActionForDisplay(legacyEmptyRecovery, {
+      recoveryPage: { ...emptyPage, status: "resolved" },
+      appLanguage: "fr",
+    });
+    expect(legacyResolved.locale).toBe("en");
+    expect(legacyResolved.ask).toBe("Review unfinished worker reports?");
+    expect(legacyResolved.optionLabel(legacyEmptyRecovery.options[1]!)).toBe(
+      "Close without another review",
+    );
+  });
+
+  it("explains honest close vs review consequences, all answer_request effects, and recovery save toasts in EN/FR", () => {
+    const workerRec = makeAction({
+      kind: "failed",
+      dedupeKey: "worker-recovery:batch",
+      ask: "Review unfinished work from 2 reports?",
+      options: [
+        { id: "retry", label: "Return for review" },
+        { id: "dismiss", label: "Close without another review" },
+      ],
+    });
+    const routeRec = makeAction({
+      spaceId: null,
+      kind: "failed",
+      dedupeKey: "route-recovery:r1",
+      ask: "Review the response from Alpha",
+      options: [
+        { id: "retry", label: "Request a review" },
+        { id: "dismiss", label: "Close without another review" },
+      ],
+    });
+
+    expect(decisionOptionHint(workerRec, "recovery", "dismiss", "en")).toContain(
+      "cannot be reopened",
+    );
+    expect(decisionOptionHint(workerRec, "recovery", "dismiss", "en")).toContain(
+      "without marking work complete",
+    );
+    expect(decisionOptionHint(workerRec, "recovery", "dismiss", "fr")).toContain(
+      "ne pourra pas être rouverte",
+    );
+    expect(decisionOptionHint(workerRec, "recovery", "retry", "fr")).toContain(
+      "ne présume pas qu’une exécution a eu lieu ou non",
+    );
+    expect(decisionOptionHint(routeRec, "recovery", "dismiss", "en")).toContain(
+      "cannot be reopened",
+    );
+    expect(decisionOptionHint(routeRec, "recovery", "dismiss", "fr")).toContain(
+      "ne pourra pas être rouverte",
+    );
+
+    expect(recoveryDecisionCopy("fr").statusChanged("resolved")).toBe(
+      "Cette demande est désormais résolue.",
+    );
+    expect(recoveryDecisionCopy("en").statusChanged("resolved")).toBe(
+      "This request is now resolved.",
+    );
+
+    // Every answer_request decision produces a distinct honest effect in EN and FR
+    const baseReq = {
+      kind: "answer_request" as const,
+      environmentId: "env_1" as EnvironmentId,
+      threadId: "thr_1" as ThreadId,
+      requestId: "req_1",
+      source: "t3_request" as const,
+    };
+    expect(actionEffectCopy({ ...baseReq, decision: "cancel" }, "en")).toBe(
+      "Cancel the worker’s current task.",
+    );
+    expect(actionEffectCopy({ ...baseReq, decision: "cancel" }, "fr")).toBe(
+      "Annuler la tâche en cours du worker.",
+    );
+    expect(actionEffectCopy({ ...baseReq, decision: "acceptForSession" }, "en")).toContain(
+      "worker session",
+    );
+    expect(actionEffectCopy({ ...baseReq, decision: "acceptForSession" }, "fr")).toContain(
+      "session du worker",
+    );
+    expect(actionEffectCopy({ ...baseReq, decision: "acceptAlways" }, "en")).toContain(
+      "future sessions",
+    );
+    expect(actionEffectCopy({ ...baseReq, decision: "acceptAlways" }, "fr")).toContain(
+      "prochaines sessions",
+    );
+
+    // Option effect lines appear localized on options with typed effects
+    const publishOption = {
+      id: "publish",
+      label: "Publier maintenant",
+      effect: {
+        kind: "publish_branch" as const,
+        environmentId: "env_1" as EnvironmentId,
+        projectId: "prj_1" as ProjectId,
+        threadId: "thr_1" as ThreadId,
+        branch: "release/alpha20",
+        force: false,
+      },
+    };
+    expect(
+      optionDetailLines(makeAction({ options: [publishOption] }), publishOption, "fr"),
+    ).toEqual([{ kind: "consequence", text: "Publier release/alpha20." }]);
+
+    // Saved toasts for worker and route recovery report exact close vs review outcome
+    expect(
+      actionSavedToast(
+        { ...workerRec, status: "resolved", resolution: { optionId: "dismiss", locale: "fr" } },
+        workerRec.ask,
+        null,
+        "en",
+      ),
+    ).toMatchObject({
+      title: "Demande close sans nouvel examen",
+      description: expect.stringContaining("ne peut pas être rouverte"),
+      type: "success",
+    });
+    expect(
+      actionSavedToast(
+        { ...workerRec, status: "resolved", resolution: { optionId: "retry", locale: "en" } },
+        workerRec.ask,
+        null,
+        "fr",
+      ),
+    ).toMatchObject({
+      title: "Returned for review",
+      description: expect.stringContaining("Execution is tracked separately"),
+      type: "success",
+    });
+    expect(
+      actionSavedToast(
+        { ...routeRec, status: "resolved", resolution: { optionId: "dismiss", locale: "en" } },
+        routeRec.ask,
+        null,
+        "en",
+      ),
+    ).toMatchObject({
+      title: "Closed without another review",
+      description: expect.stringContaining("cannot be reopened"),
+      type: "success",
+    });
   });
 });

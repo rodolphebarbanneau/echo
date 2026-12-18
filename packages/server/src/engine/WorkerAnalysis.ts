@@ -273,7 +273,7 @@ function prepare(input: Input) {
   const evidence = redacted.slice(0, limit);
   const local: Excerpt[] = [];
   let incomplete = !!input.truncated || limit !== redacted.length;
-  for (const { line, offset, raw, todo, tableBlocker, postCompletion } of proseLines(
+  for (const { line, offset, raw, todo, explicitBlocker, postCompletion } of proseLines(
     evidence,
     () => {
       incomplete = true;
@@ -292,7 +292,7 @@ function prepare(input: Input) {
     const ask = postOffer ? undefined : decisionQuestion(line);
     const classified = ask
       ? "decision"
-      : tableBlocker
+      : explicitBlocker
         ? "blocker"
         : postOffer
           ? "uncertain"

@@ -3,6 +3,7 @@ import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3to
 import {
   ECHO_RPC_METHODS as rpc,
   type Action,
+  type ActionId,
   type EnvironmentId,
   type McpEffectResult,
   type ProjectId,
@@ -21,50 +22,60 @@ const operator = {
 };
 const repository = "github.com/test/repo";
 
-async function setup() {
+async function setup(
+  github?: Parameters<typeof createMcpHarness>[2],
+  verify?: Parameters<typeof createMcpHarness>[3],
+  persistent = false,
+) {
   let root = "/work";
   let hasRemote = true;
   let readingRepository = true;
-  const { engine, executed, setShells } = createMcpHarness(undefined, async (_space, _env, id) => {
-    const path = root + "/" + id;
-    return {
-      project: {
-        name: "Library",
-        workspaceRoot: path,
-        repositoryIdentity: {
-          displayName: "test/repo",
-          canonicalKey: repository,
-          provider: "github",
-          owner: "test",
-          name: "repo",
-          rootPath: path,
-          locator: { remoteUrl: "https://user:secret@github.com/test/repo" },
-        },
-      },
-      createdAt: "2026-01-01T00:00:00.000Z",
-      checkFileSupport: async () => {},
-      ensureCurrent: () => {},
-      readThread: async () => null,
-      readFile: async () => {
-        throw new Error("Unexpected file read");
-      },
-      rpc: async <T>() => {
-        if (!readingRepository) throw new Error("Snapshot timed out");
-        return {
-          _tag: "snapshot",
-          local: {
-            isRepo: true,
-            hasPrimaryRemote: hasRemote,
-            isDefaultRef: true,
-            refName: "main",
-            hasWorkingTreeChanges: false,
-            workingTree: { rootPath: path, files: [], insertions: 0, deletions: 0 },
+  const { engine, executed, setShells, restart } = createMcpHarness(
+    undefined,
+    async (_space, _env, id) => {
+      const path = root + "/" + id;
+      return {
+        project: {
+          name: "Library",
+          workspaceRoot: path,
+          repositoryIdentity: {
+            displayName: "test/repo",
+            canonicalKey: repository,
+            provider: "github",
+            owner: "test",
+            name: "repo",
+            rootPath: path,
+            locator: { remoteUrl: "https://user:secret@github.com/test/repo" },
           },
-          remote: null,
-        } as T;
-      },
-    };
-  });
+        },
+        createdAt: "2026-01-01T00:00:00.000Z",
+        checkFileSupport: async () => {},
+        ensureCurrent: () => {},
+        readThread: async () => null,
+        readFile: async () => {
+          throw new Error("Unexpected file read");
+        },
+        rpc: async <T>() => {
+          if (!readingRepository) throw new Error("Snapshot timed out");
+          return {
+            _tag: "snapshot",
+            local: {
+              isRepo: true,
+              hasPrimaryRemote: hasRemote,
+              isDefaultRef: true,
+              refName: "main",
+              hasWorkingTreeChanges: false,
+              workingTree: { rootPath: path, files: [], insertions: 0, deletions: 0 },
+            },
+            remote: null,
+          } as T;
+        },
+      };
+    },
+    github,
+    verify,
+    persistent,
+  );
   await engine.start();
   const { store, mcpServer } = engine;
   const spaceId = store.createSpace({ actor: "test", name: "Example", color: "#222" }).id;
@@ -109,6 +120,7 @@ async function setup() {
     store,
     executed,
     setShells,
+    restart,
     spaceId,
     binding,
     connect,
@@ -129,6 +141,278 @@ async function setup() {
 }
 
 describe("worker Project selection", () => {
+  it("can inspect public B and reconcile a manual issue after a failed launch on A and a lost acknowledgement", async () => {
+    const fetch = vi.fn(async () =>
+      Response.json({
+        full_name: "test/other",
+        private: false,
+        visibility: "public",
+        default_branch: "main",
+      }),
+    );
+    const verify = vi.fn(async () => ({
+      status: "unverified" as const,
+      reason: "rate_limited" as const,
+      checkedAt: nowIso(),
+    }));
+    const h = await setup({ fetch }, verify, true);
+    h.link();
+    h.repositoryReads(false);
+    const repository = "github.com/test/other";
+    const receipt = await h.launch({ repository });
+    expect(receipt).toMatchObject({ outcome: "refused", blocker: "unverified" });
+    await expect(
+      h.engine.mcpServer.callTool(h.binding, "echo_read_public_github", {
+        owner: "test",
+        repo: "other",
+        resource: "repository",
+      }),
+    ).resolves.toMatchObject({
+      status: "available",
+      permissions: { credentialsUsed: false, writeRights: "unverified" },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    let { engine, binding } = h;
+    const prepare = () =>
+      engine.mcpServer.callTool(binding, "echo_prepare_issue", {
+        repository,
+        title: "Contrôle du projet",
+        body: "La lecture du dépôt a échoué.",
+        idempotencyKey: "report-once",
+      });
+    const draft = (await prepare()) as { actionId: ActionId };
+    expect(draft).toMatchObject({ outcome: "needs_user_publication", posted: false });
+    expect(draft.actionId).not.toBe(receipt.actionId);
+    const url = "https://github.com/test/other/issues/11";
+    const confirm = () =>
+      engine.handleRpc(operator, rpc.actionsResolve, {
+        actionId: draft.actionId,
+        mutationId: "confirm-once",
+        resolution: { optionId: "confirm_published", note: url, locale: "fr" },
+      });
+    await confirm();
+    // Simulate loss of the acknowledgement followed by a fresh host process.
+    engine = await h.restart();
+    binding = await engine.orchestratorThreads.ensureOrchestratorWorkspace(h.spaceId);
+    await expect(confirm()).resolves.toMatchObject({ status: "resolved", id: draft.actionId });
+    await expect(
+      engine.handleRpc(operator, rpc.actionsResolve, {
+        actionId: draft.actionId,
+        mutationId: "confirm-once",
+        resolution: { optionId: "confirm_published", note: url + "2", locale: "fr" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(verify).toHaveBeenCalledTimes(1);
+    await expect(prepare()).resolves.toMatchObject({
+      actionId: draft.actionId,
+      publishedIssueUrl: url,
+      verification: "unverified",
+    });
+    expect(engine.store.actions.getAction(receipt.actionId!)?.status).toBe("open");
+    h.repositoryReads(true);
+    await expect(
+      engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+        actionId: receipt.actionId,
+        mutationId: "after-restart",
+      }),
+    ).resolves.toEqual({ ready: false });
+    expect(engine.store.actions.getAction(receipt.actionId!)?.sourceRef).toBe("repository");
+    expect(h.executed).toEqual([]);
+  });
+
+  it("rechecks the machine and link before showing a saved checkout name", async () => {
+    const h = await setup();
+    h.link();
+    h.repositoryReads(false);
+    const { actionId } = await h.launch({ repository });
+    const info = () => h.engine.handleRpc(operator, rpc.actionsLaunchCheck, { actionId });
+    await expect(info()).resolves.toMatchObject({ projects: ["Library"] });
+    h.store.removeSpaceProject("test", h.spaceId, master, project);
+    h.link();
+    h.link(master, "echo_helper_hidden" as ProjectId);
+    await expect(info()).resolves.toMatchObject({ projects: [], candidateCount: 1 });
+    await h.engine.handleRpc(operator, rpc.actionsDismiss, {
+      actionId,
+      mutationId: "dismiss-guide",
+    });
+    expect(await h.launch({ repository })).toMatchObject({ blocker: "cancelled" });
+  });
+
+  it("keeps each failed request distinct, and a recheck only offers a verified selection", async () => {
+    const h = await setup();
+    h.link();
+    h.store.updatePolicy("test", h.spaceId, { handleSmallThings: false });
+    h.repositoryReads(false);
+    const one = await h.launch({ repository, title: "Check release" });
+    const two = await h.launch({ repository, title: "Report a problem", idempotencyKey: "report" });
+    expect(one).toMatchObject({ blocker: "unverified", outcome: "refused" });
+    expect(one.actionId).not.toBe(two.actionId);
+    const actionId = one.actionId!;
+    const info = () => h.engine.handleRpc(operator, rpc.actionsLaunchCheck, { actionId });
+    const recheck = (mutationId: string) =>
+      h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, { actionId, mutationId });
+    await expect(info()).resolves.toMatchObject({
+      request: "Check release",
+      durationMs: expect.any(Number),
+      repository,
+      projects: ["Library"],
+    });
+    await expect(
+      h.engine.handleRpc(
+        { ...operator, scopes: [AuthOrchestrationReadScope] },
+        rpc.actionsRecheckLaunch,
+        { actionId, mutationId: "invalid" },
+      ),
+    ).rejects.toThrow();
+    await expect(
+      h.engine.handleRpc(
+        { ...operator, scopes: [AuthOrchestrationOperateScope] },
+        rpc.actionsLaunchCheck,
+        { actionId },
+      ),
+    ).rejects.toThrow();
+    expect(await recheck("attempt-1")).toEqual({ ready: false });
+    await expect(info()).resolves.toMatchObject({ durationMs: expect.any(Number) });
+    const stillBlocked = h.store.actions.getAction(actionId);
+    expect(stillBlocked).toMatchObject({ id: actionId, kind: "failed", status: "open" });
+    h.repositoryReads(true);
+    expect(await recheck("attempt-2")).toEqual({ ready: true });
+    const picker = h.store.actions.getAction(actionId)!;
+    expect(picker).toMatchObject({
+      id: actionId,
+      kind: "input",
+      status: "open",
+      sourceRef: one.operationId,
+    });
+    expect(await recheck("attempt-2")).toEqual({ ready: true });
+    await expect(
+      h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+        actionId: two.actionId,
+        mutationId: "attempt-2",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      h.engine.handleRpc(operator, rpc.actionsDismiss, {
+        actionId,
+        mutationId: "stale-guide-dismiss",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(recheck("stale")).rejects.toThrow();
+    expect(h.executed).toHaveLength(0);
+    expect(await h.launch({ repository, title: "Check release" })).toMatchObject({
+      outcome: "needs_project",
+      actionId,
+    });
+    expect(h.store.actions.getAction(two.actionId!)?.kind).toBe("failed");
+    await h.choose(picker, picker.options[0]!.id);
+    await expect
+      .poll(() => h.launch({ repository, title: "Check release" }))
+      .toMatchObject({ outcome: "needs_approval" });
+    expect(h.executed).toHaveLength(0);
+    const approval = h.store.actions.getAction(
+      (await h.launch({ repository, title: "Check release" })).actionId!,
+    )!;
+    await h.choose(approval, "approve", "approve-recovered");
+    await expect.poll(() => h.executed.length).toBe(1);
+    expect(h.executed[0]).toMatchObject({ projectId: project });
+  });
+
+  it("keeps the original target when a lock clears, distinguishing mismatch from failed inspection", async () => {
+    const h = await setup();
+    h.link();
+    const open = h.engine.gateway.openInspection!.bind(h.engine.gateway);
+    vi.spyOn(h.engine.gateway, "openInspection").mockImplementationOnce(async (...args) => {
+      const source = await open(...args);
+      return {
+        ...source,
+        rpc: async () => {
+          throw new Error("private-path", {
+            cause: [
+              {
+                _tag: "Fail",
+                error: {
+                  _tag: "GitCommandError",
+                  operation: "GitVcsDriver.statusDetails.indexPath",
+                  detail: "Git index is locked. Status will resume when the index lock is removed.",
+                },
+              },
+            ],
+          });
+        },
+      };
+    });
+    const args = {
+      repository: "github.com/test/other",
+      prompt: "Vérifie le dépôt et explique les changements.",
+    };
+    const blocked = await h.launch(args);
+    expect(blocked).toMatchObject({ diagnostic: "git_index_locked", blocker: "unverified" });
+    expect(JSON.stringify(blocked)).not.toContain("private-path");
+    const actionId = blocked.actionId!;
+    await h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+      actionId,
+      mutationId: "retry-mismatch",
+    });
+    const mismatch = h.store.actions.getAction(actionId)!;
+    expect(mismatch.sourceRef).toBe("repository");
+    expect(await h.launch(args)).toMatchObject({ actionId, blocker: "repository" });
+    await h.choose(mismatch, "dismiss");
+    expect(await h.launch(args)).toMatchObject({ blocker: "cancelled" });
+    expect(
+      h.store.database.db
+        .prepare("select project_request_json from worker_operation where id=?")
+        .get(blocked.operationId!),
+    ).toMatchObject({ project_request_json: null });
+    await expect(
+      h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+        actionId,
+        mutationId: "after-dismiss",
+      }),
+    ).rejects.toThrow();
+    expect(h.executed).toHaveLength(0);
+  });
+
+  it("never revives a dismissed refusal after an asynchronous inspection", async () => {
+    const h = await setup();
+    h.link();
+    h.repositoryReads(false);
+    const { actionId } = await h.launch({ repository });
+    h.repositoryReads(true);
+    const gate = Promise.withResolvers<void>();
+    const open = h.engine.gateway.openInspection!.bind(h.engine.gateway);
+    const pending = vi
+      .spyOn(h.engine.gateway, "openInspection")
+      .mockImplementationOnce(async (...args) => {
+        await gate.promise;
+        return open(...args);
+      });
+    const result = h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+      actionId,
+      mutationId: "racing-check",
+    });
+    await expect.poll(() => pending.mock.calls.length).toBe(1);
+    await expect(
+      h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, {
+        actionId,
+        mutationId: "racing-check-2",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      h.engine.handleRpc(operator, rpc.actionsDismiss, { actionId, mutationId: "dismiss-guide" }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(pending).toHaveBeenCalledTimes(1);
+    // A second host or the source lifecycle can retire the Action during inspection.
+    h.store.actions.updateAction("system:test", {
+      ...h.store.actions.getAction(actionId!)!,
+      status: "dismissed",
+      resolvedBy: "user",
+    });
+    gate.resolve();
+    await expect(result).rejects.toThrow();
+    expect(h.store.actions.getAction(actionId!)?.status).toBe("dismissed");
+    expect(h.executed).toHaveLength(0);
+  });
+
   it("keeps the language used to cancel Project selection in saved decisions", async () => {
     const h = await setup();
     h.two();
@@ -185,6 +469,85 @@ describe("worker Project selection", () => {
     h.two();
     vi.spyOn(h.engine.gateway, "openInspection").mockRejectedValueOnce(new Error("offline"));
     expect(await h.launch()).toMatchObject({ outcome: "refused", blocker: "unverified" });
+    expect(h.executed).toHaveLength(0);
+  });
+
+  it("does not launch a sibling when file access changes during Git inspection", async () => {
+    const h = await setup();
+    h.two();
+    const open = h.engine.gateway.openInspection!.bind(h.engine.gateway);
+    vi.spyOn(h.engine.gateway, "openInspection").mockImplementationOnce(async (...args) => {
+      const source = await open(...args);
+      return {
+        ...source,
+        rpc: async <T>(...call: Parameters<typeof source.rpc>) => {
+          h.store.setFileAccess(
+            "test",
+            h.spaceId,
+            master,
+            project,
+            h.store.getFileAccess(h.spaceId, master, project)!.revision,
+            null,
+            null,
+            { wholeProject: false, locations: [] },
+          );
+          return source.rpc<T>(...call);
+        },
+      };
+    });
+    expect(await h.launch()).toMatchObject({ outcome: "refused", blocker: "unverified" });
+    expect(h.executed).toHaveLength(0);
+  });
+
+  it("rechecks a new link before offering the original checkout", async () => {
+    const h = await setup();
+    h.link();
+    h.repositoryReads(false);
+    const { actionId } = await h.launch({ repository });
+    h.repositoryReads(true);
+    const open = h.engine.gateway.openInspection!.bind(h.engine.gateway);
+    vi.spyOn(h.engine.gateway, "openInspection").mockImplementationOnce(async (...args) => {
+      h.link(master, "second" as ProjectId);
+      return open(...args);
+    });
+    const recheck = (mutationId: string) =>
+      h.engine.handleRpc(operator, rpc.actionsRecheckLaunch, { actionId, mutationId });
+    await expect(recheck("changed")).resolves.toEqual({ ready: false });
+    expect(h.store.actions.getAction(actionId!)?.kind).toBe("failed");
+    await expect(recheck("stable")).resolves.toEqual({ ready: true });
+    expect(h.store.actions.getAction(actionId!)?.options).toHaveLength(3);
+    expect(h.executed).toHaveLength(0);
+  });
+
+  it("invalidates a completed mismatch when that machine loses access during a sibling read", async () => {
+    const h = await setup();
+    h.two();
+    const open = h.engine.gateway.openInspection!.bind(h.engine.gateway);
+    const checked = vi.fn();
+    const pending = Promise.withResolvers<void>();
+    vi.spyOn(h.engine.gateway, "openInspection").mockImplementation(async (...args) => {
+      const source = await open(...args);
+      if (args[1] === master) {
+        await pending.promise;
+        return source;
+      }
+      return {
+        ...source,
+        ensureCurrent: checked,
+        project: {
+          ...source.project,
+          repositoryIdentity: {
+            ...(source.project.repositoryIdentity as object),
+            canonicalKey: "github.com/test/other",
+          },
+        },
+      };
+    });
+    const launch = h.launch({ repository });
+    await expect.poll(() => checked.mock.calls.length).toBe(2);
+    h.connect("read");
+    pending.resolve();
+    await expect(launch).resolves.toMatchObject({ outcome: "refused", blocker: "unverified" });
     expect(h.executed).toHaveLength(0);
   });
 

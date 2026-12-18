@@ -15,6 +15,8 @@ import {
   type ThreadId,
 } from "@echo/contracts";
 import { createMcpHarness } from "./mcp.fixture.ts";
+import { dropReply, RpcFailure, startMockT3Server } from "../fleet/loopbackT3.fixture.ts";
+import { T3GatewayLive } from "../fleet/T3GatewayLive.ts";
 import { InspectionError, type InspectionPage } from "../inspection/types.ts";
 import { toolAnnotationsFor } from "./toolCatalog.ts";
 import { isToolAllowedForScope, clarificationTool } from "./toolAccess.ts";
@@ -138,6 +140,143 @@ async function setup() {
 }
 
 describe("Space inspection", () => {
+  it("distinguishes a Windows Git index lock from an interrupted socket and a rejected ticket", async () => {
+    const h = await setup();
+    const root = "C:\\work\\private-checkout";
+    let ticketStatus = 200;
+    let drop = false;
+    let missing = false;
+    const { baseUrl } = await startMockT3Server(
+      (request, response) => {
+        if (request.url === "/api/auth/websocket-ticket") {
+          response.statusCode = ticketStatus;
+          response.end(JSON.stringify({ ticket: "secret-ticket" }));
+          return;
+        }
+        expect(request.url).toBe("/api/orchestration/shell");
+        response.end(
+          JSON.stringify({
+            projects: missing
+              ? []
+              : [
+                  {
+                    id: projectId,
+                    title: "Windows",
+                    workspaceRoot: root,
+                    scripts: [],
+                    defaultModelSelection: null,
+                    createdAt: "2026-01-01T00:00:00Z",
+                    updatedAt: "2026-01-01T00:00:00Z",
+                  },
+                ],
+          }),
+        );
+      },
+      (tag, payload) => {
+        expect(tag).toBe(WS_METHODS.subscribeVcsStatus);
+        expect(payload).toEqual({ cwd: root, includeRemote: false, omitWorkingTreeFiles: true });
+        return drop
+          ? dropReply
+          : new RpcFailure({
+              _tag: "GitCommandError",
+              operation: "GitVcsDriver.statusDetails.indexPath",
+              detail: "Git index is locked. Status will resume when the index lock is removed.",
+              command: "secret-command",
+              cwd: root,
+            });
+      },
+    );
+    const gateway = new T3GatewayLive(
+      { ...h.engine.host, masterLoopbackUrl: baseUrl },
+      h.engine.store,
+    );
+    Object.assign(h.engine.gateway, { openInspection: gateway.openInspection.bind(gateway) });
+    const inventory = () => h.call("echo_list_repositories", ids);
+    expect(await h.call("echo_list_projects", ids)).toMatchObject({
+      items: [{ status: "available" }],
+    });
+    const locked = await inventory();
+    expect(locked).toMatchObject({
+      status: "unverifiable",
+      diagnostic: "git_index_locked",
+      items: [{ role: "root", status: "unverifiable", diagnostic: "git_index_locked" }],
+    });
+    expect(JSON.stringify(locked)).not.toMatch(/secret|private-checkout|127\.0\.0\.1|connection/);
+    drop = true;
+    expect(await inventory()).toMatchObject({ status: "unverifiable", diagnostic: "transport" });
+    ticketStatus = 403;
+    expect(await inventory()).toMatchObject({
+      status: "inaccessible",
+      diagnostic: "access_denied",
+      items: [],
+    });
+    missing = true;
+    expect(await inventory()).toMatchObject({
+      status: "absent",
+      diagnostic: "project_missing",
+      items: [],
+    });
+    expect(h.executed).toEqual([]);
+  });
+
+  it("drops all repository rows when access is denied or the Project is relinked during a failed read", async () => {
+    const h = await setup();
+    const open = h.engine.gateway.openInspection!;
+    let mode: "failure" | "denied" | "relink" = "failure";
+    vi.spyOn(h.engine.gateway, "openInspection").mockImplementation(async (...args) => {
+      const source = await open(...args);
+      return {
+        ...source,
+        project: { ...source.project, trackedFolders: [{ path: "/tracked" }] },
+        rpc: async <T>(_method: string, payload: unknown) => {
+          if ((payload as { cwd: string }).cwd === "/tracked") {
+            if (mode === "denied")
+              throw new Error("secret", {
+                cause: [{ error: { _tag: "EnvironmentAuthorizationError" } }],
+              });
+            if (mode === "relink") {
+              h.engine.store.removeSpaceProject("test", h.spaceId, environmentId, projectId);
+              h.link(projectId);
+            }
+            throw new Error("secret");
+          }
+          return {
+            _tag: "snapshot",
+            local: {
+              isRepo: true,
+              hasPrimaryRemote: false,
+              isDefaultRef: true,
+              refName: "main",
+              hasWorkingTreeChanges: false,
+              workingTree: { files: [], insertions: 0, deletions: 0 },
+            },
+            remote: null,
+          } as T;
+        },
+      };
+    });
+    const inventory = () => h.call("echo_list_repositories", ids);
+    const partial = await inventory();
+    expect(partial).toMatchObject({
+      status: "available",
+      partial: true,
+      items: [
+        { role: "root", branch: "main" },
+        { role: "tracked_folder", status: "unverifiable" },
+      ],
+    });
+    expect(JSON.stringify(partial)).not.toContain("secret");
+    for (mode of ["denied", "relink"] as const) {
+      const discarded = await inventory();
+      expect(discarded).toMatchObject({
+        status: "inaccessible",
+        diagnostic: "access_denied",
+        items: [],
+      });
+      expect(JSON.stringify(discarded)).not.toMatch(/main|secret|tracked/);
+    }
+  });
+
   it("exposes the six read tools only to the Space coordinator", async () => {
     const h = await setup();
     for (const name of [

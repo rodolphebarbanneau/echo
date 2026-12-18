@@ -41,13 +41,13 @@ import {
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
 import { useEcho } from "../EchoProvider";
 import {
+  actionChromeCopy,
   actionKindBadgeVariant,
   actionKindLabel,
   actionTitleLookup,
   actionDetailSummary,
   actionSavedToast,
   formatActionResolution,
-  formatSnoozedUntilLabel,
   canSnoozeAction,
   acceptsActionReply,
   actionDecision,
@@ -60,7 +60,11 @@ import {
 } from "../actions/ActionView.logic";
 import { AskFirst, explainActionQuestion, useActionSideChat } from "../actions/AskFirst";
 import { ActionDecisionPanel } from "../actions/ActionDecisionPanel";
-import { actionHistoryLabels, presentActionForDisplay } from "../actions/actionLocale";
+import {
+  actionHistoryLabels,
+  actionOptionCopy,
+  presentActionForDisplay,
+} from "../actions/actionLocale";
 import { useRecoveryLanguage } from "../actions/recoverySubjects";
 import { useActionDecisionLocale } from "../actions/useActionDecisionLocale";
 import { useActionPermissions } from "../actions/useActionPermissions";
@@ -183,8 +187,11 @@ function OrbitActionStageContent({
 }: OrbitActionStageProps) {
   const { state, mutate } = useEcho();
   const appLanguage = useRecoveryLanguage();
+  const chrome = actionChromeCopy(appLanguage);
+  const fr = appLanguage === "fr";
   const { locale: decisionLocale, confirmedConversationLocale } = useActionDecisionLocale(action);
   const historyLabels = actionHistoryLabels(decisionLocale);
+  const optionCopy = actionOptionCopy(decisionLocale);
   const t3Threads = useT3ThreadShells();
   const titleFor = actionTitleLookup(t3Threads);
   const displayTitleFor = (item: Action) =>
@@ -247,7 +254,7 @@ function OrbitActionStageContent({
     (item) =>
       item.environmentId === threadShell?.environmentId && item.id === threadShell?.projectId,
   );
-  const threadTitle = workerThreadTitle(threadShell?.title, threadId) ?? "Open thread";
+  const threadTitle = workerThreadTitle(threadShell?.title, threadId) ?? chrome.openThread;
   const environment = environmentId ? (state.environments.get(environmentId) ?? null) : null;
 
   const isOpenAction = action !== null && action.status === "open";
@@ -354,7 +361,7 @@ function OrbitActionStageContent({
       return true;
     } catch (err) {
       toastManager.add({
-        title: "Couldn't save change",
+        title: historyLabels.saveErrorToastTitle,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -420,10 +427,9 @@ function OrbitActionStageContent({
       if (!queue.isCurrent()) return;
 
       const toastId = toastManager.add({
-        title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
-        description: `Returns ${preset.toastLabel}.`,
+        ...chrome.snoozeToast(preset, wasSnoozed),
         actionProps: {
-          children: wasSnoozed ? "Wake now" : "Undo",
+          children: wasSnoozed ? chrome.wakeNow : chrome.undo,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, {
@@ -432,13 +438,13 @@ function OrbitActionStageContent({
               .then(() => {
                 queue.go(targetAction.id);
                 toastManager.add({
-                  title: "Action back in inbox",
-                  description: titleFor(targetAction),
+                  title: chrome.backInInbox,
+                  description: displayTitleFor(targetAction),
                 });
               })
               .catch((undoErr) => {
                 toastManager.add({
-                  title: "Couldn't wake action",
+                  title: chrome.wakeError,
                   description: undoErr instanceof Error ? undoErr.message : String(undoErr),
                   type: "error",
                 });
@@ -452,7 +458,7 @@ function OrbitActionStageContent({
       }
     } catch (err) {
       toastManager.add({
-        title: "Couldn't snooze action",
+        title: chrome.snoozeError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -470,13 +476,13 @@ function OrbitActionStageContent({
       await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: targetAction.id });
       if (!queue.isCurrent()) return;
       toastManager.add({
-        title: "Action back in inbox",
-        description: titleFor(targetAction),
+        title: chrome.backInInbox,
+        description: displayTitleFor(targetAction),
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't wake action",
+        title: chrome.wakeError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -491,19 +497,24 @@ function OrbitActionStageContent({
     if (!queue.begin(targetAction)) return;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: targetAction.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, {
+        actionId: targetAction.id,
+        ...(targetAction.dedupeKey.startsWith("launch-picker:") && {
+          expectedLaunchKey: targetAction.dedupeKey,
+        }),
+      });
       actionSession.sideChat.clearAttached();
       if (!queue.isCurrent()) return;
       if (!canReopenAction({ ...targetAction, status: "dismissed" })) {
-        toastManager.add({ title: "Action dismissed", description: titleFor(targetAction) });
+        toastManager.add({ title: chrome.dismissed, description: displayTitleFor(targetAction) });
         queue.advance();
         return;
       }
       const toastId = toastManager.add({
-        title: "Action dismissed",
-        description: titleFor(targetAction),
+        title: chrome.dismissed,
+        description: displayTitleFor(targetAction),
         actionProps: {
-          children: "Undo",
+          children: chrome.undo,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
@@ -512,11 +523,14 @@ function OrbitActionStageContent({
             })
               .then(() => {
                 queue.go(targetAction.id);
-                toastManager.add({ title: "Action reopened", description: titleFor(targetAction) });
+                toastManager.add({
+                  title: chrome.reopen,
+                  description: displayTitleFor(targetAction),
+                });
               })
               .catch((undoErr) => {
                 toastManager.add({
-                  title: "Couldn't reopen action",
+                  title: chrome.reopenError,
                   description: undoErr instanceof Error ? undoErr.message : String(undoErr),
                   type: "error",
                 });
@@ -527,7 +541,7 @@ function OrbitActionStageContent({
       queue.advance();
     } catch (err) {
       toastManager.add({
-        title: "Couldn't dismiss action",
+        title: chrome.dismissError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -705,22 +719,26 @@ function OrbitActionStageContent({
       >
         <Empty className="max-w-md">
           <EmptyHeader>
-            <EmptyTitle>{nextOpen ? "Action not found" : "All clear"}</EmptyTitle>
+            <EmptyTitle>{nextOpen ? chrome.notFound : chrome.allClear}</EmptyTitle>
             <EmptyDescription>
               {nextOpen
-                ? "This Action may have expired or already been resolved."
-                : "No open Actions need your call right now."}
+                ? fr
+                  ? "Cette action a peut-être expiré ou déjà été résolue."
+                  : "This Action may have expired or already been resolved."
+                : fr
+                  ? "Aucune action ne requiert votre attention."
+                  : "No open Actions need your call right now."}
             </EmptyDescription>
           </EmptyHeader>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {nextOpen ? (
               <Button size="sm" onClick={() => queue.go(nextOpen.id)}>
-                <span>Next open Action</span>
+                <span>{fr ? "Action ouverte suivante" : "Next open Action"}</span>
                 <ArrowRightIcon className="size-3.5" />
               </Button>
             ) : null}
             <Button variant="outline" size="sm" onClick={queue.leave}>
-              <span>Return to Overview</span>
+              <span>{fr ? "Retour à la vue d’ensemble" : "Return to Overview"}</span>
             </Button>
           </div>
         </Empty>
@@ -771,7 +789,7 @@ function OrbitActionStageContent({
       className="w-full justify-start gap-2.5"
     >
       <ExternalLinkIcon className="size-3.5 shrink-0" />
-      <span className="flex-1 text-left">Open thread</span>
+      <span className="flex-1 text-left">{chrome.openThread}</span>
       <Kbd variant="outline">O</Kbd>
     </Button>
   ) : null;
@@ -864,7 +882,7 @@ function OrbitActionStageContent({
                           }
                         >
                           {isNow
-                            ? actionKindLabel(action)
+                            ? actionKindLabel(action, appLanguage)
                             : spineCheckStateLabel(chk.tone, chk.met)}
                         </small>
                       </button>
@@ -907,7 +925,7 @@ function OrbitActionStageContent({
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
                 <Badge variant={actionKindBadgeVariant(action.kind)}>
                   <ActionKindGlyph kind={action.kind} className="size-3" />
-                  <span>{actionKindLabel(action)}</span>
+                  <span>{actionKindLabel(action, appLanguage)}</span>
                 </Badge>
 
                 {action.status !== "open" ? (
@@ -921,15 +939,7 @@ function OrbitActionStageContent({
                     }
                     size="sm"
                   >
-                    {action.status === "resolved"
-                      ? action.resolvedBy === "echo"
-                        ? "Handled for you"
-                        : "Resolved"
-                      : action.status === "snoozed"
-                        ? "Snoozed"
-                        : action.status === "dismissed"
-                          ? "Dismissed"
-                          : "Expired"}
+                    {chrome.badge(action)}
                   </Badge>
                 ) : null}
 
@@ -982,17 +992,7 @@ function OrbitActionStageContent({
                 <span className="inline-flex items-center gap-1 tabular-nums">
                   <ClockIcon className="size-3 shrink-0" />
                   <span>
-                    {action.status === "open"
-                      ? shortAge(action.createdAt) || "now"
-                      : action.status === "snoozed"
-                        ? action.snoozedUntil
-                          ? `Returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
-                          : "Snoozed"
-                        : action.status === "resolved"
-                          ? `${action.resolvedBy === "echo" ? "Handled" : "Resolved"} ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`
-                          : action.status === "dismissed"
-                            ? `Dismissed ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`
-                            : `Expired ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`}
+                    {chrome.timing(action, shortAge(action.resolvedAt ?? action.createdAt), true)}
                   </span>
                 </span>
               </div>
@@ -1051,14 +1051,21 @@ function OrbitActionStageContent({
               </Button>
             )}
             {/* Real Verified EvidenceBlocks */}
-            {!reports.showingRecovery && action.evidence.length > 0 ? (
+            {!reports.showingRecovery &&
+            action.evidence.length > 0 &&
+            !(isOpenAction && decision === "issue_draft") ? (
               <div className="pt-1">
-                <EvidenceBlocks blocks={action.evidence} onOpenThread={openThread} />
+                <EvidenceBlocks
+                  blocks={action.evidence}
+                  issueDraft={decision === "issue_draft"}
+                  onOpenThread={openThread}
+                />
               </div>
             ) : null}
 
             {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for audit) */}
             {decision !== "manual" &&
+              decision !== "issue_draft" &&
               (!stacked ||
                 asking ||
                 actionSession.sideChat.history.length > 0 ||
@@ -1176,18 +1183,18 @@ function OrbitActionStageContent({
                               style={{ color: ORBIT_TONE_INK_VARS["ok"] }}
                             >
                               <SparklesIcon className="size-3" />
-                              <span>Recommended</span>
+                              <span>{optionCopy.recommended}</span>
                             </span>
                           ) : null}
 
-                          {optionDetailLines(action, opt).map((line) => (
+                          {optionDetailLines(action, opt, decisionLocale).map((line) => (
                             <span
                               key={`${line.kind}:${line.text}`}
                               className="block text-xs leading-relaxed wrap-anywhere text-muted-foreground"
                             >
                               {line.kind === "recommendation" ? (
                                 <span className="font-medium text-foreground/80">
-                                  Why recommended:{" "}
+                                  {optionCopy.whyRecommendedPrefix}
                                 </span>
                               ) : null}
                               {line.text}
@@ -1295,7 +1302,7 @@ function OrbitActionStageContent({
                   onSelectPreset={(preset) => void snoozeAction(action, preset)}
                 />
 
-                {!isRecoveryChoice(action) && (
+                {decision !== "issue_draft" && !isRecoveryChoice(action) && (
                   <Button
                     variant="ghost-muted"
                     size="sm"
@@ -1304,7 +1311,7 @@ function OrbitActionStageContent({
                     className="w-full justify-start gap-2.5"
                   >
                     <XIcon className="size-3.5 shrink-0" />
-                    <span className="flex-1 text-left">Dismiss</span>
+                    <span className="flex-1 text-left">{chrome.dismiss}</span>
                   </Button>
                 )}
 
@@ -1327,26 +1334,22 @@ function OrbitActionStageContent({
                   <div className="min-w-0 flex-1 space-y-1">
                     <p className="text-sm font-semibold wrap-anywhere text-foreground">
                       {action.status === "snoozed"
-                        ? `Snoozed${
-                            action.snoozedUntil
-                              ? ` · returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
-                              : ""
-                          }`
+                        ? chrome.returns(action.snoozedUntil)
                         : action.status === "resolved"
                           ? resolved.headline
                           : action.status === "dismissed"
-                            ? "Action dismissed"
-                            : "Action expired"}
+                            ? chrome.dismissed
+                            : chrome.expired}
                     </p>
                     {action.status !== "resolved" || resolved.rationale ? (
                       <p className="text-xs leading-relaxed text-muted-foreground">
                         {action.status === "snoozed"
-                          ? "Wakes automatically if the thread changes, or wake it now to decide."
+                          ? chrome.wakeHint
                           : action.status === "resolved"
                             ? resolved.rationale
                             : action.status === "dismissed"
-                              ? "This Action was dismissed without sending an answer."
-                              : "This Action is no longer active."}
+                              ? chrome.dismissedHint
+                              : chrome.expiredHint}
                       </p>
                     ) : null}
                   </div>
@@ -1409,7 +1412,7 @@ function OrbitActionStageContent({
                         disabled={controlsDisabled}
                         onClick={() => void wakeAction(action)}
                       >
-                        <span>Wake now</span>
+                        <span>{chrome.wakeNow}</span>
                       </Button>
                       <SnoozeMenu
                         open={resnoozeOpen}
@@ -1419,7 +1422,7 @@ function OrbitActionStageContent({
                         action={action}
                         side="top"
                         align="start"
-                        triggerLabel="Change time"
+                        triggerLabel={chrome.changeTime}
                         triggerRender={
                           <Button variant="outline" size="sm" disabled={controlsDisabled} />
                         }

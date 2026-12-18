@@ -1,5 +1,12 @@
-import type { EnvironmentId, ProjectId, SpaceId } from "@echo/contracts";
+import {
+  InspectionDiagnostic,
+  type EnvironmentId,
+  type ProjectId,
+  type SpaceId,
+} from "@echo/contracts";
 import * as Schema from "effect/Schema";
+
+export type { InspectionDiagnostic };
 
 export type InspectionStatus =
   | "available"
@@ -13,6 +20,8 @@ export interface InspectionPage {
   readonly items: readonly unknown[];
   readonly nextCursor?: string;
   readonly reason?: string;
+  readonly diagnostic?: InspectionDiagnostic;
+  readonly partial?: boolean;
 }
 
 export interface InspectionProject {
@@ -56,9 +65,14 @@ export interface InspectionSource {
 export class InspectionError extends Schema.TaggedError<InspectionError>()("InspectionError", {
   status: Schema.Literals(["absent", "not_associated", "inaccessible", "unverifiable"]),
   message: Schema.String,
+  diagnostic: Schema.optionalKey(InspectionDiagnostic),
 }) {
-  static fromStatus(status: Exclude<InspectionStatus, "available">, message: string) {
-    return new InspectionError({ status, message });
+  static fromStatus(
+    status: Exclude<InspectionStatus, "available">,
+    message: string,
+    diagnostic?: InspectionDiagnostic,
+  ) {
+    return new InspectionError({ status, message, ...(diagnostic && { diagnostic }) });
   }
 }
 

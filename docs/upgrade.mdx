@@ -22,6 +22,19 @@ If automatic updates are unavailable, [download and verify the installer](/docs/
 
 For a service, update the server build and launcher together. Preserve the original volume, host identity and native data path. Start only one host against that installation. Then update the paired desktop clients and reload browser tabs. If Echo reports incompatible versions, bring the host and clients to matching releases.
 
+## Upgrading to Alpha 21
+
+Alpha 21 keeps the database at schema 23. Back up your workspace and update the host and clients together. Reload open browser tabs so the controls for project checks and decisions match the host.
+
+Existing decisions and stops remain in place. A launch that was refused before this update might have no saved request to recheck. Confirm what happened before requesting work again. To correct an old example that was treated as work, [review its original excerpt](/docs/actions#correct-an-extracted-item).
+
+### Check the workspace after updating
+
+1. Open **Settings → Workspaces → Diagnostics**. Check the current connection and permissions. If a machine is disconnected, restore its connection before checking a checkout.
+2. In a Space, open **Work** and compare a familiar report with its original worker thread. Check that the selected Project, any stopped items and their prerequisites still match.
+3. For an unfinished launch, use **Check again** if offered. Review the verified checkout before continuing. For an older request without this control, inspect the existing run and its result before requesting work again.
+4. For a publication with an uncertain outcome, look for the existing issue or pull request first. Use its URL to confirm a matching issue draft. If something is missing, [copy a local diagnostic](/docs/troubleshooting) before retrying.
+
 ## Upgrading to Alpha 20
 
 Alpha 20 upgrades the host database to schema 23. Back up the workspace first. Update the host and clients together, then reload browser tabs before answering edited reviews or choosing a Project.

@@ -2,12 +2,14 @@ import { boundedWorkerRead } from "./WorkerOperations.ts";
 import {
   ActionStep,
   EvidenceReference,
+  ReportIntent,
   ReportItemSelection,
   actionSummaryContext,
   isRepeatedDecisionText,
   isReportDecision,
   isProjectPicker,
   isTargetGuidance,
+  isIssueDraftAction,
   isManualSetupAction,
   VerifierConfig,
   type Action,
@@ -49,6 +51,8 @@ import {
   type ToolHandlers,
 } from "./tools.ts";
 
+const isReportIntent = Schema.is(ReportIntent);
+
 /**
  * Validates orchestrator-supplied ActionOption entries, requiring a distinct consequence hint for
  * each option and stripping any `effect` payload so an orchestrator can never smuggle un-gated
@@ -89,12 +93,17 @@ function readOrchestratorOptions(raw: unknown, ask: string): Array<ActionOption>
         'Each option "hint" must explain what choosing that option changes rather than repeating its label or the question.',
       );
     }
+    const reportIntent = obj.reportIntent;
+    if (reportIntent !== undefined && !isReportIntent(reportIntent)) {
+      throw new Error('Expected "reportIntent" to be answer, stop, restart or suppress_reminders.');
+    }
     seenIds.add(id);
     seenLabels.add(normalizedLabel);
     out.push({
       id,
       label,
       hint,
+      ...(reportIntent === undefined ? {} : { reportIntent }),
       ...(typeof obj.recommended === "boolean" ? { recommended: obj.recommended } : {}),
       ...(typeof obj.replyTemplate === "string" ? { replyTemplate: obj.replyTemplate } : {}),
     });
@@ -125,6 +134,198 @@ function evidenceSummaryTexts(blocks: ReadonlyArray<EvidenceBlock>): string[] {
     }
   }
   return texts;
+}
+
+const SCOPE_CARDINALS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  deux: 2,
+  trois: 3,
+  quatre: 4,
+  cinq: 5,
+  sept: 7,
+  huit: 8,
+  neuf: 9,
+  dix: 10,
+  onze: 11,
+  douze: 12,
+};
+
+const SCOPE_NOUN_FAMILY: Record<string, string> = {
+  entry: "item",
+  entries: "item",
+  entrée: "item",
+  entrées: "item",
+  item: "item",
+  items: "item",
+  élément: "item",
+  éléments: "item",
+  example: "item",
+  examples: "item",
+  exemple: "item",
+  exemples: "item",
+  extract: "item",
+  extracts: "item",
+  extrait: "item",
+  extraits: "item",
+  report: "report",
+  reports: "report",
+  rapport: "report",
+  rapports: "report",
+  task: "task",
+  tasks: "task",
+  tâche: "task",
+  tâches: "task",
+  blocker: "blocker",
+  blockers: "blocker",
+  blocage: "blocker",
+  blocages: "blocker",
+  decision: "decision",
+  decisions: "decision",
+  décision: "decision",
+  décisions: "decision",
+  question: "decision",
+  questions: "decision",
+  file: "file",
+  files: "file",
+  fichier: "file",
+  fichiers: "file",
+  issue: "issue",
+  issues: "issue",
+  ticket: "issue",
+  tickets: "issue",
+  change: "change",
+  changes: "change",
+  modification: "change",
+  modifications: "change",
+  check: "check",
+  checks: "check",
+  vérification: "check",
+  vérifications: "check",
+  contrôle: "check",
+  contrôles: "check",
+  branch: "branch",
+  branches: "branch",
+  branche: "branch",
+};
+
+const SCOPE_PREFIX_EXCLUDED =
+  /(?:^|[\s([{"'«“])(?:only|at\s+least|at\s+most|up\s+to|over|under|nearly|about|around|another|extra|additional|other|more|plus|first|last|next|previous|prior|already|among|seulement|au\s+moins|au\s+plus|jusqu['’]à|environ|autre|autres|encore|déjà|sur|parmi|premier|premiers|première|premières|dernier|derniers|dernière|dernières|prochain|prochains|prochaine|prochaines)\s*$/iu;
+
+const SCOPE_DELTA_OR_BREAK_WORD =
+  /^(?:more|additional|extra|other|further|new|added|newly|supplémentaires?|autres?|nouveau|nouveaux|nouvelles?|ajoutée?s?|of|out|sur|parmi|des|to|à|in|dans|on|from|de|for|pour|with|avec|without|sans|and|et|or|ou)$/iu;
+
+const SCOPE_AFTER_EXCLUDED =
+  /^\s+(?:more|additional|extra|supplémentaires?|de\s+plus|en\s+plus|ajoutée?s?|of(?:\s+the)?|out\s+of|sur|parmi|des)\b/iu;
+
+function extractScopeCounts(text: string): Map<string, Set<number>> {
+  const counts = new Map<string, Set<number>>();
+  const pattern =
+    /(?<![\p{L}\p{N}.-])(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|deux|trois|quatre|cinq|sept|huit|neuf|dix|onze|douze)\b((?:\s+[\p{L}\p{N}'’-]+){1,3})/giu;
+  for (const match of text.matchAll(pattern)) {
+    const rawNumber = match[1]!.toLowerCase();
+    const count = /^\d+$/u.test(rawNumber)
+      ? Number.parseInt(rawNumber, 10)
+      : SCOPE_CARDINALS[rawNumber];
+    if (!count || count < 1) continue;
+    const prefix = text.slice(0, match.index);
+    if (SCOPE_PREFIX_EXCLUDED.test(prefix)) continue;
+
+    const tail = match[2]!;
+    const wordMatches = [...tail.matchAll(/[\p{L}\p{N}'’-]+/gu)];
+    for (const token of wordMatches) {
+      const normalized = token[0]!.toLowerCase().replace(/^['’-]+|['’-]+$/gu, "");
+      const family = SCOPE_NOUN_FAMILY[normalized];
+      if (family) {
+        const nounEnd = match.index + match[1]!.length + token.index + token[0]!.length;
+        if (!SCOPE_AFTER_EXCLUDED.test(text.slice(nounEnd))) {
+          let set = counts.get(family);
+          if (!set) {
+            set = new Set<number>();
+            counts.set(family, set);
+          }
+          set.add(count);
+        }
+        break;
+      }
+      if (SCOPE_DELTA_OR_BREAK_WORD.test(normalized)) break;
+    }
+  }
+  return counts;
+}
+
+function assertConsistentScope(ask: string, summary: string): void {
+  const askCounts = extractScopeCounts(ask);
+  if (askCounts.size === 0) return;
+  const summaryCounts = extractScopeCounts(summary);
+  for (const [family, expected] of askCounts) {
+    if (expected.size !== 1) continue;
+    const observed = summaryCounts.get(family);
+    if (!observed || observed.size !== 1) continue;
+    const askCount = expected.values().next().value;
+    const summaryCount = observed.values().next().value;
+    if (askCount !== summaryCount) {
+      throw new Error(
+        'Scope mismatch: "ask" and "summary" state different counts for the same scope. Update ask, summary, and options together so they match.',
+      );
+    }
+  }
+}
+
+function isEditableAuthoredOptions(existing: Action): boolean {
+  return (
+    existing.source === "orchestrator" &&
+    existing.effect === null &&
+    !existing.options.some((option) => option.effect !== undefined) &&
+    !existing.sourceRef?.startsWith("goal_proposal:") &&
+    !existing.sourceRef?.startsWith("verifier:")
+  );
+}
+
+function isEditableOpenReview(existing: Action): boolean {
+  return (
+    isEditableAuthoredOptions(existing) &&
+    existing.kind === "review" &&
+    existing.status === "open" &&
+    !existing.deliveryId &&
+    !existing.dedupeKey.startsWith("goal_proposal:")
+  );
+}
+
+function assertReviewRevision(existing: Action, rawExpected: unknown): void {
+  const currentRevision = existing.reviewRevision ?? 0;
+  if (rawExpected !== undefined) {
+    if (typeof rawExpected !== "number" || !Number.isInteger(rawExpected) || rawExpected < 0) {
+      throw new Error(
+        'Invalid argument "expectedReviewRevision" (expected a non-negative integer from echo_read_action).',
+      );
+    }
+    if (rawExpected !== currentRevision) {
+      throw new Error("The review changed. Read the latest Action before editing.");
+    }
+    return;
+  }
+  const editableOptions = isEditableAuthoredOptions(existing);
+  const authoredReview =
+    editableOptions &&
+    existing.kind === "review" &&
+    !existing.deliveryId &&
+    !existing.dedupeKey.startsWith("goal_proposal:");
+  if (authoredReview || (editableOptions && currentRevision > 0)) {
+    throw new Error(
+      'Pass "expectedReviewRevision" from echo_read_action when editing an authored review or revised decision.',
+    );
+  }
 }
 
 function validateActionSummary(
@@ -307,6 +508,7 @@ export function createProposalTools({
       action.proposal ||
       isProjectPicker(action) ||
       isTargetGuidance(action) ||
+      isIssueDraftAction(action) ||
       isManualSetupAction(action) ||
       (action.source === "orchestrator" &&
         (action.kind === "approval" ||
@@ -467,6 +669,12 @@ export function createProposalTools({
       }
       const options = readOrchestratorOptions(args.options, ask);
       const steps = readActionSteps(args.steps, ask, rawSummary);
+      if (
+        options.some((option) => option.reportIntent) &&
+        ((kind !== "review" && kind !== "input") || steps.length)
+      ) {
+        throw new Error("Use reportIntent only for an ordinary review or input without steps.");
+      }
       const recommendation = readActionRecommendation(args.recommendation, options, ask);
       validateActionSummary(rawSummary, { ask, options, steps, evidence: [] });
       const { refs, assertCurrent } = readEvidenceRefs(scopeId, args.evidenceRefs, binding.token);
@@ -600,21 +808,16 @@ export function createProposalTools({
         // Only authored choices are editable. A native prompt or engine decision
         // may carry authority through its option IDs alone.
         const authored = existing.source === "orchestrator";
-        const editableOptions =
-          authored &&
-          existing.effect === null &&
-          !existing.options.some((option) => option.effect !== undefined) &&
-          !existing.sourceRef?.startsWith("goal_proposal:") &&
-          !existing.sourceRef?.startsWith("verifier:");
-        const review =
-          editableOptions &&
-          existing.kind === "review" &&
-          existing.status === "open" &&
-          !existing.deliveryId &&
-          !existing.dedupeKey.startsWith("goal_proposal:");
+        const editableOptions = isEditableAuthoredOptions(existing);
+        const review = isEditableOpenReview(existing);
         if (args.ask !== undefined && !review) {
           throw new Error(
             "Only an open Orchestrator review without an operation can change its question.",
+          );
+        }
+        if (review && rawSummary !== undefined && args.ask === undefined) {
+          throw new Error(
+            'Provide "ask" together with "summary" when updating an open review so the title stays aligned with the updated scope.',
           );
         }
         const ask = args.ask === undefined ? existing.ask : requireNonEmptyString(args, "ask");
@@ -646,6 +849,14 @@ export function createProposalTools({
                 evidence: mergedEvidence,
               })
             : existing.summary;
+        if (review && ask !== existing.ask && rawSummary === undefined) {
+          throw new Error(
+            'Provide "summary" together with "ask" when changing an open review question so title and context stay aligned.',
+          );
+        }
+        if (authored) {
+          assertConsistentScope(ask, summary);
+        }
         const recommendation =
           args.recommendation !== undefined || editableOptions
             ? readActionRecommendation(
@@ -663,6 +874,9 @@ export function createProposalTools({
           recommendation,
           evidence: mergedEvidence,
         };
+        if (options.some((option) => option.reportIntent) && !isReportDecision(updated)) {
+          throw new Error("Use reportIntent only for an ordinary review or input without steps.");
+        }
         if (authored) assertNoViewerDiagnostics(scopeId, updated, { actionId: existing.id });
         if (
           isReportDecision(existing) &&
@@ -683,12 +897,7 @@ export function createProposalTools({
 
       let extraEvidence: ReadonlyArray<EvidenceBlock> | undefined;
       const original = requireEditableAction(scopeId, actionId);
-      if (
-        args.expectedReviewRevision !== undefined &&
-        args.expectedReviewRevision !== (original.reviewRevision ?? 0)
-      ) {
-        throw new Error("The review changed. Read the latest Action before editing.");
-      }
+      assertReviewRevision(original, args.expectedReviewRevision);
       if (args.evidenceRefs !== undefined) {
         // Reject malformed edits before requesting remote evidence. Nothing
         // read here can authorize a write after an asynchronous boundary.
@@ -699,6 +908,7 @@ export function createProposalTools({
       }
       return commit(() => {
         const current = requireEditableAction(scopeId, actionId);
+        assertReviewRevision(current, args.expectedReviewRevision);
         const merged = mergeUpdate(current, extraEvidence);
         // Native and legacy decisions may change without a review revision.
         if (canonicalJson(current) !== canonicalJson(original)) {

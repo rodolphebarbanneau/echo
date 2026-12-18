@@ -1,7 +1,17 @@
 import type { EnvironmentId, ProjectId, SpaceId } from "@echo/contracts";
 import { WS_METHODS } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
-import { inspectPullRequests, inspectRepositories, repositoryAssociation } from "./repositories.ts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import {
+  classifyInspectionError,
+  inspectionDiagnostic,
+  INSPECTION_READ_TIMEOUT_MS,
+} from "./diagnostics.ts";
+import {
+  inspectCheckoutRepository,
+  inspectPullRequests,
+  inspectRepositories,
+  repositoryAssociation,
+} from "./repositories.ts";
 import type { InspectionContext } from "./types.ts";
 
 const projectId = "project" as ProjectId;
@@ -100,6 +110,108 @@ function context(results: readonly unknown[], extra: Partial<InspectionContext> 
 }
 
 describe("Repository inventory", () => {
+  it("uses only recognized T3 causes and gives a denied read priority over a checkout error", () => {
+    const lock = {
+      _tag: "GitCommandError",
+      operation: "GitVcsDriver.statusDetails.indexPath",
+      detail: "Git index is locked. Status will resume when the index lock is removed.",
+      cwd: "/secret/work",
+    };
+    const wrapped = (failure: unknown) => new Error("secret", { cause: [{ failure }] });
+    for (const [error, diagnostic] of [
+      [wrapped(lock), "git_index_locked"],
+      [wrapped({ ...lock, detail: "Failed to check the Git index lock." }), "vcs_error"],
+      [wrapped({ ...lock, operation: "other" }), "vcs_error"],
+      [wrapped({ ...lock, detail: "Git command timed out." }), "vcs_timeout"],
+      [wrapped({ _tag: "VcsProcessTimeoutError" }), "vcs_timeout"],
+      [wrapped({ _tag: "GitManagerError", detail: "secret" }), "vcs_error"],
+      [new Error(lock.detail), "unverified"],
+      [wrapped({ code: "ECONNREFUSED" }), "transport"],
+      [wrapped({ code: "ETIMEDOUT" }), "timeout"],
+      [
+        wrapped({ _tag: "InspectionError", message: "secret", diagnostic: "transport" }),
+        "unverified",
+      ],
+      [wrapped([lock, { _tag: "EnvironmentAuthorizationError" }]), "access_denied"],
+    ] as const) {
+      expect(inspectionDiagnostic(error)).toBe(diagnostic);
+      const safe = classifyInspectionError(error);
+      expect(safe.diagnostic).toBe(diagnostic);
+      expect(safe.status).toBe(diagnostic === "access_denied" ? "inaccessible" : "unverifiable");
+      expect(JSON.stringify(safe)).not.toContain("secret");
+    }
+  });
+
+  it("keeps verified siblings, counts failed folders in the cursor and never adopts one as the root", async () => {
+    const failure = new Error("token=secret");
+    const { ctx, calls } = context([snapshot, failure, snapshot, failure, snapshot, failure], {
+      project: { ...project, trackedFolders: [{ path: "/bad" }, { path: "/last" }] },
+      limit: 2,
+    });
+    const first = await inspectRepositories(ctx);
+    expect(first).toMatchObject({
+      status: "available",
+      partial: true,
+      items: [
+        { role: "root", association: { canonicalKey: "example.org/team/repo" } },
+        { role: "tracked_folder", status: "unverifiable", diagnostic: "unverified" },
+      ],
+    });
+    expect(JSON.stringify(first)).not.toContain("secret");
+    const last = await inspectRepositories({ ...ctx, cursor: first.nextCursor! });
+    expect(last.items).toMatchObject([{ workspaceRoot: "/last" }]);
+    expect(last.nextCursor).toBeUndefined();
+    const rootFailed = await inspectRepositories(ctx);
+    expect(rootFailed).toMatchObject({
+      status: "unverifiable",
+      partial: true,
+      items: [
+        { role: "root", status: "unverifiable" },
+        { role: "tracked_folder", status: "available" },
+      ],
+    });
+    expect(rootFailed.items[0]).not.toHaveProperty("association");
+    await expect(inspectCheckoutRepository(ctx)).rejects.toMatchObject({
+      status: "unverifiable",
+      diagnostic: "unverified",
+    });
+    expect(calls).toHaveLength(6);
+  });
+
+  it("accepts a slow first snapshot on both paths and bounds a stalled page with a continuation", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = Promise.withResolvers<typeof snapshot>();
+      const { ctx, calls } = context(
+        [pending.promise, pending.promise, new Promise(() => {}), snapshot],
+        {
+          project: { ...project, trackedFolders: [{ path: "/later" }] },
+        },
+      );
+      const checkout = inspectCheckoutRepository(ctx);
+      const page = inspectRepositories({ ...ctx, limit: 1 });
+      await vi.advanceTimersByTimeAsync(5550);
+      pending.resolve(snapshot);
+      await expect(checkout).resolves.toBe("example.org/team/repo");
+      await expect(page).resolves.toMatchObject({ status: "available" });
+      const stalled = inspectRepositories(ctx);
+      await vi.advanceTimersByTimeAsync(INSPECTION_READ_TIMEOUT_MS);
+      const timeout = await stalled;
+      expect(timeout).toMatchObject({
+        status: "unverifiable",
+        diagnostic: "timeout",
+        items: [{ role: "root", diagnostic: "timeout" }],
+      });
+      expect(calls).toHaveLength(3);
+      expect(
+        (await inspectRepositories({ ...ctx, cursor: timeout.nextCursor! })).items,
+      ).toMatchObject([{ workspaceRoot: "/later" }]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses only native associations and omits remote credentials", () => {
     expect(repositoryAssociation(project)).toEqual({
       status: "available",
@@ -179,8 +291,14 @@ describe("Repository inventory", () => {
       (await inspectRepositories({ ...ctx, project: { ...project, repositoryIdentity: null } }))
         .status,
     ).toBe("absent");
-    expect((await inspectRepositories(ctx)).status).toBe("unverifiable");
-    expect((await inspectRepositories(ctx)).status).toBe("unverifiable");
+    expect(await inspectRepositories(ctx)).toMatchObject({
+      status: "unverifiable",
+      diagnostic: "association_unknown",
+    });
+    expect(await inspectRepositories(ctx)).toMatchObject({
+      status: "unverifiable",
+      diagnostic: "invalid_snapshot",
+    });
   });
 
   it("matches Windows drive roots across separator orientations for root and nested projects while preserving raw paths", async () => {

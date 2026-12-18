@@ -223,6 +223,15 @@ export interface OrchestratorWakeNotification {
   readonly detail?: string;
 }
 
+/** Transport failure before a typed T3 result. Keep RPC exit causes separate. */
+export class MachineRequestError extends Schema.TaggedError<MachineRequestError>()(
+  "MachineRequestError",
+  {
+    reason: Schema.Literals(["access_denied", "timeout", "transport"]),
+    message: Schema.String,
+  },
+) {}
+
 /**
  * Raised by `sendMasterOrchestratorWake` only when the prompt provably never reached the
  * orchestrator thread. Any other failure leaves delivery unknown, and an unknown delivery is

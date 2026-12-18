@@ -37,11 +37,21 @@ export type ActionStatus = typeof ActionStatus.Type;
 export const ActionResolver = Schema.Literals(["user", "echo", "external"]);
 export type ActionResolver = typeof ActionResolver.Type;
 
+/** An authored description of the choice, never permission to act on a report. */
+export const ReportIntent = Schema.Literals(["answer", "stop", "restart", "suppress_reminders"]);
+export type ReportIntent = typeof ReportIntent.Type;
+
+/** Unclassified choices may only stop work through a separate explicit confirmation. */
+export function allowsReportStop(intent: ReportIntent | undefined): boolean {
+  return intent === undefined || intent === "stop" || intent === "suppress_reminders";
+}
+
 export const ActionOption = Schema.Struct({
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   hint: Schema.optionalKey(Schema.String),
   recommended: Schema.optionalKey(Schema.Boolean),
+  reportIntent: Schema.optionalKey(ReportIntent),
   effect: Schema.optionalKey(EffectPayload),
   replyTemplate: Schema.optionalKey(Schema.String),
 });

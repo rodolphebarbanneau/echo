@@ -6,6 +6,8 @@ import {
   isTargetGuidance,
   isWorkerRecovery,
 } from "./action.ts";
+import { InspectionDiagnostic } from "./inspectionDiagnostic.ts";
+import { launchCheckOperation, inspectionRemedy } from "./launchCheck.ts";
 import type { GoalCheck } from "./goal.ts";
 import { isManualSetupAction } from "./privateSetup.ts";
 
@@ -1135,15 +1137,38 @@ export function manualHandoffCopy(taskSummary: string, locale: ActionLocale) {
   };
 }
 
-export function workerRecoveryCopy(count: number, locale: ActionLocale) {
+const WORKER_RECOVERY_SUMMARY: Record<ActionLocale, string> = {
+  en: "Some reported items still need review after two Orchestrator passes left them unassigned. Returning asks the Orchestrator to review them again without repeating commands automatically. Closing removes them from the pending review queue without marking work complete or confirming whether anything already ran, and cannot be reopened.",
+  fr: "Des éléments signalés restent à vérifier après deux examens de l’orchestrateur sans attribution. Demander un nouvel examen renvoie ces rapports à l’orchestrateur sans relancer de commande automatiquement. Clore retire ces éléments de la file d’examen en attente sans marquer le travail comme terminé ni confirmer si une exécution a déjà eu lieu, et cette demande ne peut pas être rouverte.",
+};
+
+export function workerRecoveryCountTitle(
+  itemCount: number,
+  reportCount: number,
+  locale: ActionLocale,
+): string {
+  if (locale === "fr") {
+    const items = itemCount === 1 ? "1 élément" : `${itemCount} éléments`;
+    const reports = reportCount === 1 ? "d’un rapport" : `de ${reportCount} rapports`;
+    const verb = itemCount === 1 ? "reste" : "restent";
+    return `${items} ${reports} ${verb} à vérifier`;
+  }
+  const items = itemCount === 1 ? "1 item" : `${itemCount} items`;
+  const reports = reportCount === 1 ? "1 report" : `${reportCount} reports`;
+  const verb = itemCount === 1 ? "still needs" : "still need";
+  return `${items} from ${reports} ${verb} review`;
+}
+
+export function workerRecoveryCopy(count: number, locale: ActionLocale, itemCount?: number | null) {
+  const hasItems = typeof itemCount === "number" && itemCount > 0;
   if (locale === "fr") {
     return {
-      ask:
-        count === 1
+      ask: hasItems
+        ? workerRecoveryCountTitle(itemCount, count, "fr")
+        : count === 1
           ? "Réexaminer les tâches en attente d’un rapport\u00a0?"
           : `Réexaminer les tâches en attente de ${count} rapports\u00a0?`,
-      summary:
-        "Après deux examens, l’orchestrateur n’a toujours pas attribué certaines tâches. Choisissez si vous souhaitez les renvoyer pour un nouvel examen.",
+      summary: WORKER_RECOVERY_SUMMARY.fr,
       options: [
         { id: "retry", label: "Demander un nouvel examen" },
         { id: "dismiss", label: "Clore sans nouvel examen" },
@@ -1151,9 +1176,10 @@ export function workerRecoveryCopy(count: number, locale: ActionLocale) {
     };
   }
   return {
-    ask: `Review unfinished work from ${count === 1 ? "one report" : `${count} reports`}?`,
-    summary:
-      "After two reviews, the Orchestrator still has unassigned work. Choose whether to return it for another review.",
+    ask: hasItems
+      ? workerRecoveryCountTitle(itemCount, count, "en")
+      : `Review unfinished work from ${count === 1 ? "one report" : `${count} reports`}?`,
+    summary: WORKER_RECOVERY_SUMMARY.en,
     options: [
       { id: "retry", label: "Return for review" },
       { id: "dismiss", label: "Close without another review" },
@@ -1161,12 +1187,16 @@ export function workerRecoveryCopy(count: number, locale: ActionLocale) {
   };
 }
 
-export function workerRecoveryFallbackCopy(locale: ActionLocale, count?: number | null) {
-  if (count && count > 0) return workerRecoveryCopy(count, locale);
+export function workerRecoveryFallbackCopy(
+  locale: ActionLocale,
+  count?: number | null,
+  itemCount?: number | null,
+) {
+  if (count && count > 0) return workerRecoveryCopy(count, locale, itemCount);
   if (locale === "fr") {
     return {
       ask: "Réexaminer les tâches en attente\u00a0?",
-      summary: "Après deux examens, l’orchestrateur n’a toujours pas attribué certaines tâches.",
+      summary: WORKER_RECOVERY_SUMMARY.fr,
       options: [
         { id: "retry", label: "Demander un nouvel examen" },
         { id: "dismiss", label: "Clore sans nouvel examen" },
@@ -1175,7 +1205,7 @@ export function workerRecoveryFallbackCopy(locale: ActionLocale, count?: number 
   }
   return {
     ask: "Review unfinished worker reports?",
-    summary: "The Orchestrator left work unassigned after reviewing worker reports.",
+    summary: WORKER_RECOVERY_SUMMARY.en,
     options: [
       { id: "retry", label: "Return for review" },
       { id: "dismiss", label: "Close without another review" },
@@ -1213,7 +1243,7 @@ export function routeRecoveryCopy(spaceName: string | null, outcome: string, loc
         ? `Examiner la réponse de ${quoteForLocale(spaceName, "fr")}`
         : "Examiner la réponse d’un espace",
       summary:
-        "L’orchestrateur racine n’a pas encore pris en compte cette réponse. Un nouvel examen lui demande uniquement de relire la réponse enregistrée.\n\n" +
+        "L’orchestrateur racine n’a pas encore pris en compte cette réponse. Un nouvel examen lui demande uniquement de relire la réponse enregistrée, sans répéter le travail de l’espace. Clore ferme cette demande sans nouvel examen et ne peut pas être rouvert.\n\n" +
         outcome,
       options: [
         { id: "retry", label: "Demander un nouvel examen" },
@@ -1224,11 +1254,11 @@ export function routeRecoveryCopy(spaceName: string | null, outcome: string, loc
   return {
     ask: "Review the response from " + (spaceName ?? "a Space"),
     summary:
-      "The Root Orchestrator has not acknowledged this response. Retrying only asks it to review the saved response.\n\n" +
+      "The Root Orchestrator has not acknowledged this response. Returning it only asks Root to review the saved response without repeating the Space’s work. Closing ends this request without another review and cannot be reopened.\n\n" +
       outcome,
     options: [
       { id: "retry", label: "Request a review" },
-      { id: "dismiss", label: "Leave it here" },
+      { id: "dismiss", label: "Close without another review" },
     ] as ActionOption[],
   };
 }
@@ -1639,6 +1669,27 @@ const targetProblems = {
 
 export type TargetProblem = keyof typeof targetProblems;
 
+export function isTargetProblem(value: string): value is TargetProblem {
+  return Object.hasOwn(targetProblems, value);
+}
+
+export function launchCheckSummary(
+  problem: TargetProblem,
+  locale: ActionLocale,
+  diagnostic?: InspectionDiagnostic,
+) {
+  const fr = locale === "fr";
+  const explanation = diagnostic
+    ? inspectionRemedy(diagnostic, fr)
+    : launchGuidanceCopy(problem, locale).detail;
+  return (
+    explanation +
+    (fr
+      ? " Aucun agent n’a démarré. Vérifier à nouveau ne lance aucun travail."
+      : " No worker started. Checking again won’t start work.")
+  );
+}
+
 const frenchProblems: Record<TargetProblem, readonly [string, string]> = {
   no_member: [
     "Lier un projet à cet espace",
@@ -1714,6 +1765,7 @@ const STORED_FR_SYSTEM_ASKS: readonly RegExp[] = [
   /^Ouvrir un navigateur supervisé sur [\s\S]+\s*\?$/u,
   /^L’étape manuelle est-elle terminée\s*\?$/u,
   /^Réexaminer les tâches (?:en attente(?: (?:d’un rapport|de \d+ rapports))?|de [\s\S]+)\s*\?$/u,
+  /^\d+ éléments? (?:d’un rapport|de \d+ rapports) reste(?:nt)? à vérifier$/u,
   /^Examiner la réponse d(?:e «\s*[\s\S]+\s*»|’un espace)$/u,
   /^Vérifier votre réponse à «\s*[\s\S]+\s*»$/u,
   /^Relancer «\s*[\s\S]+\s*» ou le mettre en pause\s*\?$/u,
@@ -1733,6 +1785,7 @@ const STORED_EN_SYSTEM_ASKS: readonly RegExp[] = [
   /^Open a supervised browser on [\s\S]+\?$/u,
   /^Is the manual step complete\?$/u,
   /^Review unfinished (?:work(?: from (?:one report|\d+ reports|[\s\S]+))?|worker reports)\?$/u,
+  /^\d+ items? from \d+ reports? still needs? review$/u,
   /^Review the response from [\s\S]+$/u,
   /^Check your answer to “[\s\S]+”$/u,
   /^Retry “[\s\S]+” or pause it\?$/u,
@@ -2017,19 +2070,38 @@ export function detectActionConversationLocale(
   return detectConversationLocale(combined);
 }
 
-/** Extract the report count embedded in a stored worker-recovery ask if present. */
-export function extractWorkerRecoveryCount(ask: string): number | null {
+/** Extract report (and optional item) counts embedded in a stored worker-recovery ask if present. */
+export function extractWorkerRecoveryCounts(
+  ask: string,
+): { readonly reportCount: number; readonly itemCount?: number } | null {
+  const enItems = /^(\d+) items? from (\d+) reports? still needs? review$/u.exec(ask);
+  if (enItems?.[1] && enItems[2]) {
+    return { itemCount: Number(enItems[1]), reportCount: Number(enItems[2]) };
+  }
+  const frItemsSingle = /^(\d+) éléments? d’un rapport reste(?:nt)? à vérifier$/u.exec(ask);
+  if (frItemsSingle?.[1]) {
+    return { itemCount: Number(frItemsSingle[1]), reportCount: 1 };
+  }
+  const frItemsPlural = /^(\d+) éléments? de (\d+) rapports reste(?:nt)? à vérifier$/u.exec(ask);
+  if (frItemsPlural?.[1] && frItemsPlural[2]) {
+    return { itemCount: Number(frItemsPlural[1]), reportCount: Number(frItemsPlural[2]) };
+  }
   if (
     /^Review unfinished work from one report\?$/u.test(ask) ||
     /^Réexaminer les tâches en attente d’un rapport\s*\?$/u.test(ask)
   ) {
-    return 1;
+    return { reportCount: 1 };
   }
   const en = /^Review unfinished work from (\d+) reports\?$/u.exec(ask);
-  if (en?.[1]) return Number(en[1]);
+  if (en?.[1]) return { reportCount: Number(en[1]) };
   const fr = /^Réexaminer les tâches en attente de (\d+) rapports\s*\?$/u.exec(ask);
-  if (fr?.[1]) return Number(fr[1]);
+  if (fr?.[1]) return { reportCount: Number(fr[1]) };
   return null;
+}
+
+/** Extract the report count embedded in a stored worker-recovery ask if present. */
+export function extractWorkerRecoveryCount(ask: string): number | null {
+  return extractWorkerRecoveryCounts(ask)?.reportCount ?? null;
 }
 
 const KNOWN_SYSTEM_OPTION_LABELS: Readonly<
@@ -2109,7 +2181,7 @@ const KNOWN_SYSTEM_OPTION_LABELS: Readonly<
     fr: ["Demander un nouvel examen"],
   },
   "route-recovery:dismiss": {
-    en: ["Leave it here"],
+    en: ["Close without another review", "Leave it here"],
     fr: ["Clore sans nouvel examen"],
   },
   // Delivery attention
@@ -2203,7 +2275,7 @@ export function localizeSystemOptionLabel(
   action: Action,
   option: Pick<ActionOption, "id" | "label">,
   locale: ActionLocale,
-  _options?: { readonly confirmedConversationLocale?: ActionLocale | null | undefined },
+  options?: { readonly confirmedConversationLocale?: ActionLocale | null | undefined },
 ): string {
   if (action.source !== "engine") return option.label;
   const pinned = pinnedResolutionLocale(action);
@@ -2212,11 +2284,14 @@ export function localizeSystemOptionLabel(
     action.status === "resolved" || action.status === "dismissed" || action.status === "expired";
   // Preserve historical choice wording on closed Actions:
   // - If a resolution locale was pinned at answer time, render in that pinned locale.
-  // - Otherwise, preserve stored wording verbatim for legacy closed non-recovery Actions
+  // - Otherwise, preserve stored wording verbatim for legacy closed Actions (unless a legacy
+  //   English worker recovery has a confirmed conversation locale from its hydrated reports)
   //   so switching app language never re-translates an old answer.
   if (closed && !pinned) {
     const stored = storedSystemActionLocale(action);
-    if (stored === "fr" || !isWorkerRecovery(action)) return option.label;
+    if (stored === "fr" || !isWorkerRecovery(action) || !options?.confirmedConversationLocale) {
+      return option.label;
+    }
   }
   const key = optionTemplateKey(action, option.id);
   if (!key) return option.label;
@@ -2257,7 +2332,11 @@ export function presentSystemActionCopy(
   if (stored === effectiveLocale) {
     return { ask: action.ask, summary: action.summary, optionLabel };
   }
-  if (closed && !pinned && (stored === "fr" || !isWorkerRecovery(action))) {
+  if (
+    closed &&
+    !pinned &&
+    (stored === "fr" || !isWorkerRecovery(action) || !options?.confirmedConversationLocale)
+  ) {
     return { ask: action.ask, summary: action.summary, optionLabel };
   }
   if (stored === null) {
@@ -2281,6 +2360,17 @@ export function presentSystemActionCopy(
     const problem = action.sourceRef as TargetProblem;
     const copy = launchGuidanceCopy(problem, effectiveLocale);
     const original = launchGuidanceCopy(problem, stored);
+    if (launchCheckOperation(action)) {
+      // Only localize exact generated copy. Preserve any custom instructions.
+      for (const diagnostic of [undefined, ...InspectionDiagnostic.literals]) {
+        if (action.summary === launchCheckSummary(problem, stored, diagnostic))
+          return {
+            ask: copy.ask,
+            summary: launchCheckSummary(problem, effectiveLocale, diagnostic),
+            optionLabel,
+          };
+      }
+    }
     return {
       ask: copy.ask,
       summary: action.summary === original.summary ? copy.summary : action.summary,
@@ -2353,11 +2443,15 @@ export function presentSystemActionCopy(
   }
 
   if (isWorkerRecovery(action)) {
-    const count = extractWorkerRecoveryCount(action.ask);
-    const copy = workerRecoveryFallbackCopy(effectiveLocale, count);
+    const counts = extractWorkerRecoveryCounts(action.ask);
+    const copy = workerRecoveryFallbackCopy(
+      effectiveLocale,
+      counts?.reportCount,
+      counts?.itemCount,
+    );
     // Preserve hydrated subject titles when already localized on the client.
     const isGeneric =
-      count !== null ||
+      counts !== null ||
       /^Review unfinished (?:work|worker reports)\?$/u.test(action.ask) ||
       /^Réexaminer les tâches en attente\s*\?$/u.test(action.ask);
     return {
@@ -2376,7 +2470,7 @@ export function presentSystemActionCopy(
       /^Examiner la réponse de «([\s\S]+)»$/u,
     ]);
     const spaceName = enSpace && enSpace !== "a Space" ? enSpace : frSpace ? frSpace : null;
-    if (outcome) {
+    if (split !== -1) {
       const copy = routeRecoveryCopy(spaceName, outcome, effectiveLocale);
       return { ask: copy.ask, summary: copy.summary, optionLabel };
     }

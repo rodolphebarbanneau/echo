@@ -180,6 +180,10 @@ it("keeps every report item unchecked until the person selects its exact row", a
   await expect.element(dialog.getByRole("checkbox", { name: /Check access/ })).not.toBeChecked();
   expect(submit).not.toHaveBeenCalled();
   await dialog.getByRole("button", { name: "Review stops (1)" }).click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("checkbox", { name: /I want to stop/ })
+    .click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Save and stop 1 item" }).click();
   expect(submit).toHaveBeenCalledExactlyOnceWith([
     { resultId: "report", revision: 3, itemIds: ["1"] },

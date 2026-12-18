@@ -2,6 +2,8 @@ import {
   ECHO_RPC_METHODS,
   EchoRpcError,
   isProjectPicker,
+  launchCheckOperation,
+  type LaunchCheck,
   projectPickerAsk,
   workerThreadTitle,
   type Action,
@@ -15,9 +17,11 @@ import {
   type ThreadId,
   type WakeId,
 } from "@echo/contracts";
+import * as Schema from "effect/Schema";
 import { shortWorkerName } from "../engine/actionTitles.ts";
 import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
 import { readWorkerOverride } from "../fleet/workerModel.ts";
+import { machineAccess } from "../inspection/access.ts";
 import { canonicalJson } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 import { nowIso } from "../time.ts";
@@ -26,9 +30,11 @@ import {
   checkLaunchSource,
   inspectLaunchTarget,
   machineProblem,
+  memberVersion,
   projectOptions,
   targetGuidance,
   unavailableTarget,
+  type LaunchProblem,
   type LaunchTarget,
   type TargetProblem,
 } from "./launchTargets.ts";
@@ -42,6 +48,8 @@ import {
   type ToolServices,
 } from "./tools.ts";
 import type { WorkerOperations } from "./WorkerOperations.ts";
+
+const isRpcError = Schema.is(EchoRpcError);
 
 type Services = Pick<
   ToolServices,
@@ -192,6 +200,7 @@ function proposal(
 
 type PendingLaunch = {
   request: Request;
+  fromCheck?: boolean;
   targets: Array<Target & { id: string; linkRevision: string | null }>;
 };
 
@@ -201,6 +210,7 @@ function openPicker(
   operationId: EffectId,
   request: Request,
   choices: LaunchTarget[],
+  update?: { prior: Action; actor: string },
 ): McpEffectResult {
   const { store } = services;
   return store.atomic(() => {
@@ -212,15 +222,15 @@ function openPicker(
       preferLiveConversation: true,
     });
     const subject = title && shortWorkerName(redactCredentials(title));
-    const action = store.actions.upsertAction("system:worker_target", {
+    const content = {
       spaceId,
       environmentId: null,
       threadId: null,
       checkId: request.launch.checkId ?? null,
-      source: "engine",
+      source: "engine" as const,
       sourceRef: operationId,
       dedupeKey: `launch-picker:${operationId}`,
-      kind: "input",
+      kind: "input" as const,
       rank: 15,
       ask: projectPickerAsk(subject, locale),
       summary: promptPreview(request.launch.prompt),
@@ -232,14 +242,22 @@ function openPicker(
       recommendation: null,
       evidence: [],
       effect: null,
-      status: "open",
+      status: "open" as const,
       snoozedUntil: null,
       resolvedBy: null,
       resolution: null,
       undo: null,
       resolvedAt: null,
-    });
+    };
+    const action = update
+      ? store.actions.updateAction(
+          update.actor,
+          { ...update.prior, ...content },
+          "action.launch_rechecked",
+        )
+      : store.actions.upsertAction("system:worker_target", content);
     const pending: PendingLaunch = {
+      ...(update && { fromCheck: true }),
       request,
       targets: choices.map(({ id, projectId, environmentId }) => ({
         id,
@@ -291,14 +309,43 @@ export async function launchWorker(services: Services, call: ToolCall) {
     if (store.listSpaceProjects(spaceId).length) throw stale();
     return proposal(services, spaceId, operationId, wakeId, request, target, true)();
   }
-  const matches = members.filter(
-    ({ project }) =>
-      !/^echo_(internal|helper)_/u.test(project.projectId) &&
-      (!request.projectId || request.projectId === project.projectId) &&
-      (!request.environmentId || request.environmentId === project.environmentId),
-  );
+  const started = performance.now();
+  const outcome = await inspectTargets(services, spaceId, wakeId, request, false);
+  if ("problem" in outcome)
+    return saveCheck(services, spaceId, operationId, request, outcome, started);
+  if ("direct" in outcome)
+    return proposal(services, spaceId, operationId, wakeId, request, outcome.direct)();
+  if (outcome.choices.length === 1)
+    return proposal(services, spaceId, operationId, wakeId, request, outcome.choices[0]!)();
+  return openPicker(services, spaceId, operationId, request, outcome.choices);
+}
+
+function candidateProjects(store: Services["store"], spaceId: SpaceId, request: Request) {
+  return store
+    .listSpaceProjects(spaceId)
+    .filter(
+      ({ project }) =>
+        !/^echo_(internal|helper)_/u.test(project.projectId) &&
+        (!request.projectId || request.projectId === project.projectId) &&
+        (!request.environmentId || request.environmentId === project.environmentId),
+    );
+}
+async function inspectTargets(
+  services: Services,
+  spaceId: SpaceId,
+  wakeId: WakeId | null,
+  request: Request,
+  recheck: boolean,
+) {
+  const { store } = services;
+  const members = store.listSpaceProjects(spaceId);
+  const guide = (problem: TargetProblem): LaunchProblem => ({
+    problem,
+    ...(problem === "access" && { diagnostic: "access_denied" as const }),
+  });
+  const matches = candidateProjects(store, spaceId, request);
   if (!matches.length) {
-    if (request.environmentId && request.projectId)
+    if (!recheck && request.environmentId && request.projectId)
       throw new Error(
         "Scope violation: Project is not a member of this Space. Check the linked Projects under Space settings.",
       );
@@ -310,50 +357,73 @@ export async function launchWorker(services: Services, call: ToolCall) {
     return guide("access");
   const available = matches.filter(({ project }) => !machineProblem(store, project.environmentId));
   if (!available.length) return guide("offline");
-  const grouped = request.groupWithThreadId
-    ? available.filter(({ project }) =>
-        groupForLaunch(
-          services,
-          spaceId,
-          project.environmentId,
-          project.projectId,
-          request.groupWithThreadId,
-        ),
-      )
-    : available;
+  const inGroup = ({ project }: (typeof matches)[number]) =>
+    !request.groupWithThreadId ||
+    !!groupForLaunch(
+      services,
+      spaceId,
+      project.environmentId,
+      project.projectId,
+      request.groupWithThreadId,
+    );
+  const grouped = available.filter(inGroup);
   if (!grouped.length)
     throw new Error(
       "Choose a managed thread with an available native group in this Space and environment.",
     );
-  if (grouped.length === 1 && !request.repository)
-    return proposal(services, spaceId, operationId, wakeId, request, grouped[0]!.project)();
+  if (!recheck && grouped.length === 1 && !request.repository)
+    return { direct: grouped[0]!.project };
 
   const beforeInspection = store.getPolicy(spaceId);
   if (!beforeInspection) throw new Error("The Space policy is unavailable.");
   if (services.executor.checkWakeBudget(spaceId, beforeInspection, wakeId)?.ok === false)
     return guide("limit");
+  // A new link or a changed candidate can invalidate uniqueness even when
+  // that candidate already returned a mismatch while another read was pending.
+  const inventory = (projects: typeof matches) =>
+    canonicalJson(
+      projects.map((member) => [
+        memberVersion(store, member),
+        machineProblem(store, member.project.environmentId),
+        machineAccess(store, { spaceId, ...member.project }).canInspect,
+        inGroup(member),
+      ]),
+    );
+  const before = inventory(matches);
   const inspection = {};
   const results = await Promise.all(
     grouped.map((member) => inspectLaunchTarget(services, member, request.repository, inspection)),
   );
   if (store.getSpace(spaceId)?.status !== "active" || store.automationPause)
     throw new Error("The Space is inactive or automation is paused.");
+  if (inventory(candidateProjects(store, spaceId, request)) !== before) return guide("unverified");
   const choices: LaunchTarget[] = [];
-  const problems = new Set<TargetProblem>();
+  const problems = new Map<TargetProblem, LaunchProblem>();
+  const failedProjects: NonNullable<SavedCheck["failedProjects"]> = [];
   for (const result of results) {
-    if ("problem" in result) problems.add(result.problem);
-    else {
+    if ("problem" in result) {
+      if (!problems.has(result.problem)) problems.set(result.problem, result);
+      if (result.member && result.projectName && result.version && failedProjects.length < 8)
+        failedProjects.push({
+          ...result.member.project,
+          name: promptPreview(result.projectName),
+          version: result.version,
+        });
+    } else {
       result.ensureCurrent();
       choices.push(result.target);
     }
   }
   // An incomplete inventory cannot disambiguate connected candidates. Only
   // exclude known non-members, disconnected machines and verified mismatches.
-  if (problems.has("access")) return guide("access");
-  if (problems.has("unverified")) return guide("unverified");
-  if (!choices.length) return guide(problems.has("repository") ? "repository" : "not_member");
-  if (choices.length === 1)
-    return proposal(services, spaceId, operationId, wakeId, request, choices[0]!)();
+  const failure =
+    problems.get("access") ??
+    problems.get("unverified") ??
+    (!choices.length
+      ? (problems.get("repository") ?? problems.get("not_member") ?? guide("not_member"))
+      : undefined);
+  if (failure) return { ...failure, failedProjects };
+
   const policy = store.getPolicy(spaceId);
   if (!policy) throw new Error("The Space policy is unavailable.");
   if (services.executor.checkWakeBudget(spaceId, policy, wakeId)?.ok === false)
@@ -363,7 +433,183 @@ export async function launchWorker(services: Services, call: ToolCall) {
     return index < 0 ? policy.machines.length : index;
   };
   choices.sort((a, b) => rank(a) - rank(b));
-  return openPicker(services, spaceId, operationId, request, choices);
+  return { choices };
+}
+
+// Only refused preflight operations retain a request. A recheck can create a
+// picker, never dispatch an effect. Selection still passes the normal gates.
+interface SavedCheck {
+  request: Request;
+  durationMs?: number;
+  diagnostic?: LaunchCheck["diagnostic"];
+  failedProjects?: Array<{
+    environmentId: EnvironmentId;
+    projectId: ProjectId;
+    name: string;
+    version: string;
+  }>;
+}
+
+function saveCheck(
+  services: Services,
+  spaceId: SpaceId,
+  id: EffectId,
+  request: Request,
+  failure: LaunchProblem & Pick<SavedCheck, "failedProjects">,
+  started: number,
+  update?: { prior: Action; actor: string },
+) {
+  const { store } = services;
+  const durationMs = Math.max(0, Math.round(performance.now() - started));
+  return store.atomic(() => {
+    checkSource(services, spaceId, id);
+    const locale = resolveServerActionLocale(store, {
+      spaceId,
+      primaryTexts: [request.launch.title, request.launch.prompt],
+      preferLiveConversation: true,
+    });
+    const { diagnostic, failedProjects, problem } = failure;
+    const receipt = targetGuidance(store, spaceId, problem, id, {
+      locale,
+      ...(update && { update }),
+      ...(diagnostic && { diagnostic }),
+    });
+    const pending: SavedCheck = {
+      request,
+      durationMs,
+      ...(diagnostic && { diagnostic }),
+      ...(failedProjects?.length && { failedProjects }),
+    };
+    const row = store.database.db
+      .prepare(`UPDATE worker_operation SET project_request_json=?,state='refused',response_json=?,finished_at=?
+      WHERE id=? AND space_id=? AND state='running' AND tool='echo_launch_thread' AND finished_at IS NULL`)
+      .run(JSON.stringify(pending), JSON.stringify(receipt), nowIso(), id, spaceId);
+    if (!row.changes) throw stale();
+    return receipt;
+  });
+}
+
+function readCheck(services: Services, action: Action) {
+  const { store } = services;
+  const id = launchCheckOperation(action) as EffectId | null;
+  const spaceId = action.spaceId;
+  if (!id || !spaceId || action.status !== "open" || store.getSpace(spaceId)?.status !== "active")
+    throw stale();
+  const row = store.database.db
+    .prepare(`SELECT o.project_request_json,o.wake_id,o.finished_at FROM worker_operation o
+    WHERE o.id=? AND o.space_id=? AND o.tool='echo_launch_thread' AND o.effect_id=o.id AND o.state='refused'
+    AND json_extract(o.response_json,'$.actionId')=? AND json_extract(o.response_json,'$.blocker')=?
+    AND NOT EXISTS (SELECT 1 FROM effect_row e WHERE e.id=o.id)
+    AND NOT EXISTS (SELECT 1 FROM worker_command_receipt r WHERE r.effect_id=o.id)
+    AND NOT EXISTS (SELECT 1 FROM worker_operation other WHERE other.space_id=o.space_id AND other.result_id=o.result_id
+      AND other.item_id=o.item_id AND other.owner_revision=o.owner_revision AND other.id<>o.id AND other.state NOT IN ('failed','refused','worker_failed'))`)
+    .get(id, spaceId, action.id, action.sourceRef);
+  if (!row || typeof row.project_request_json !== "string") throw stale();
+  checkSource(services, spaceId, id);
+  let check: SavedCheck;
+  try {
+    check = JSON.parse(row.project_request_json) as SavedCheck;
+    if (
+      check?.request?.launch?.kind !== "launch_thread" ||
+      typeof check.request.launch.prompt !== "string"
+    )
+      throw stale();
+  } catch {
+    throw stale();
+  }
+  return {
+    id,
+    spaceId,
+    check,
+    wakeId: row.wake_id as WakeId | null,
+    checkedAt: String(row.finished_at),
+  };
+}
+
+export function launchCheckInfo(services: Services, action: Action): LaunchCheck {
+  const { store } = services;
+  const { check, spaceId, checkedAt } = readCheck(services, action);
+  const { request, diagnostic, failedProjects } = check;
+  const matches = candidateProjects(store, spaceId, request);
+  const machines = new Set<string>();
+  const projects: string[] = [];
+  for (const member of matches.slice(0, 8)) {
+    const { project } = member;
+    const machine = store.fleet.getEnvironment(project.environmentId);
+    if (!machine || machine.status === "removed") continue;
+    machines.add(promptPreview(machine.name));
+    const failedProject = failedProjects?.find(
+      (candidate) =>
+        candidate.environmentId === project.environmentId &&
+        candidate.projectId === project.projectId,
+    );
+    if (
+      failedProject?.name &&
+      failedProject.version === memberVersion(store, member) &&
+      machineAccess(store, { spaceId, ...project }).canInspect &&
+      !machineProblem(store, project.environmentId)
+    )
+      projects.push(
+        machines.size > 1 || matches.length > 1
+          ? failedProject.name + " · " + promptPreview(machine.name)
+          : failedProject.name,
+      );
+  }
+  return {
+    checkedAt,
+    ...(check.durationMs !== undefined && { durationMs: check.durationMs }),
+    request: promptPreview(request.launch.title || request.launch.prompt),
+    ...(request.repository && { repository: promptPreview(request.repository) }),
+    machines: [...machines],
+    projects,
+    candidateCount: matches.length,
+    ...(diagnostic && { diagnostic }),
+  };
+}
+
+export async function recheckLaunch(
+  services: Services,
+  action: Action,
+  commit: <T>(write: () => T) => T,
+  actor: string,
+) {
+  const { store } = services;
+  const {
+    id,
+    spaceId,
+    check: { request },
+    wakeId,
+  } = readCheck(services, action);
+  if (store.automationPause) throw stale();
+  const started = performance.now();
+  let outcome;
+  try {
+    outcome = await inspectTargets(services, spaceId, wakeId, request, true);
+    if (request.launch.checkId) assertCheckInSpace(store, spaceId, request.launch.checkId);
+  } catch (error) {
+    if (isRpcError(error)) throw error;
+    throw stale();
+  }
+  return commit(() => {
+    const current = store.actions.getAction(action.id);
+    if (
+      !current ||
+      current.dedupeKey !== action.dedupeKey ||
+      store.automationPause ||
+      "direct" in outcome
+    )
+      throw stale();
+    readCheck(services, current);
+    store.database.db
+      .prepare("UPDATE worker_operation SET state='running',finished_at=NULL WHERE id=?")
+      .run(id);
+    if ("problem" in outcome)
+      saveCheck(services, spaceId, id, request, outcome, started, { prior: current, actor });
+    else openPicker(services, spaceId, id, request, outcome.choices, { prior: current, actor });
+    // Mutation replays can outlive access to the project. Keep the receipt
+    // free of names, paths and prompt text. Sync supplies the updated Action.
+    return { ready: "choices" in outcome };
+  });
 }
 
 function stale() {

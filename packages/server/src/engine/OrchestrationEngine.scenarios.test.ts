@@ -2209,6 +2209,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     siblings: string[] = [],
     link = true,
     originalLabel = "Keep the original",
+    reportIntent?: "answer" | "restart" | "stop" | "suppress_reminders",
   ) {
     const { h, space, shell, inbox, id, report } = await scenarioWorker(
       reportText(["Update the index", ...siblings]),
@@ -2228,6 +2229,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         {
           id: "original",
           label: originalLabel,
+          ...(reportIntent ? { reportIntent } : {}),
           hint: "Continue using the existing index format.",
         },
         {
@@ -2276,6 +2278,78 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       load,
     };
   }
+
+  it.each(["restart", "answer"] as const)(
+    "never stops tasks with a %s choice, even with a current selection",
+    async (reportIntent) => {
+      const { h, actionId, report, selection, load } = await pendingReportChoice(
+        "review",
+        [],
+        true,
+        "Reprendre les publications",
+        reportIntent,
+      );
+      const reportVersion = (await load()).reportVersion;
+      const stopItems = [selection()];
+      const resolve = (reportCommand?: string) =>
+        h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+          actionId,
+          reportCommand,
+          reportVersion,
+          resolution: { optionId: "original", stopItems },
+        });
+      for (const command of [undefined, "answer", "stop"])
+        await expect(resolve(command)).rejects.toMatchObject({ code: "invalid_input" });
+      expect(h.engine.store.actions.getAction(actionId)?.status).toBe("open");
+      expect(report().items[0]?.disposition?.kind).toBe("blocked");
+      expect(report().items[0]?.userDecisions).toBeUndefined();
+      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        reportCommand: "answer",
+        reportVersion,
+        resolution: { optionId: "original" },
+      });
+      expect(report().items[0]?.disposition).toBeUndefined();
+      expect(h.executedEffects).toEqual([]);
+    },
+  );
+
+  it.each(["stop", "suppress_reminders"] as const)(
+    "requires a current selection and a separate command for %s",
+    async (reportIntent) => {
+      const { h, actionId, report, selection, load } = await pendingReportChoice(
+        "review",
+        [],
+        true,
+        "Éviter les rappels pour ces exemples",
+        reportIntent,
+      );
+      const reportVersion = (await load()).reportVersion;
+      const stopItems = [selection()];
+      const resolution = { optionId: "original", stopItems };
+      for (const payload of [
+        { resolution: { optionId: "original" }, reportVersion },
+        { resolution, reportVersion },
+        { resolution, reportCommand: "answer", reportVersion },
+        { resolution, reportCommand: "stop" },
+      ])
+        await expect(
+          h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+            actionId,
+            ...payload,
+          }),
+        ).rejects.toMatchObject({ code: "invalid_input" });
+      expect(report().items[0]?.disposition?.kind).toBe("blocked");
+      await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        resolution,
+        reportVersion,
+        reportCommand: "stop",
+      });
+      expect(report().items[0]?.disposition?.kind).toBe("stopped");
+      expect(h.executedEffects).toEqual([]);
+    },
+  );
 
   it("releases a blocked item immediately when its coordinator review is dismissed", async () => {
     const { h, actionId, report } = await pendingReportChoice("review");
@@ -2329,6 +2403,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
         actionId,
         resolution: { optionId, stopItems: [selection()] },
+        reportCommand: "stop",
         reportVersion: snoozed.reportVersion,
       });
       expect(report().items[0]?.disposition?.kind).toBe("stopped");
@@ -2557,9 +2632,19 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     const { mcpServer, store, wakeDispatcher } = h.engine;
     const optionId = "original";
     const stopItems = [selection()];
+    // Historical options have no authored intent. An old client cannot combine
+    // an ambiguous answer with a stop without the new explicit command.
+    await expect(
+      h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+        actionId,
+        resolution: { optionId, stopItems },
+        reportVersion: (await load()).reportVersion,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution: { optionId, stopItems },
+      reportCommand: "stop",
       reportVersion: (await load()).reportVersion,
     });
     const dispatch = (idempotencyKey: string) =>
@@ -2637,6 +2722,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution: { optionId, stopItems: [selection()] },
+      reportCommand: "stop",
       reportVersion: (await load()).reportVersion,
     });
     const restart = {
@@ -2727,6 +2813,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution: { optionId, stopItems },
+      reportCommand: "stop",
       reportVersion: (await load()).reportVersion,
     });
     const first = { resultId: id, revision: report().revision, itemIds: tasks.slice(0, 2) };
@@ -3000,6 +3087,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
         h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
           actionId,
           resolution: choice,
+          reportCommand: "stopItems" in choice ? "stop" : "answer",
           reportVersion: first.reportVersion,
         }),
       ).rejects.toMatchObject({ code: "conflict" });
@@ -3010,6 +3098,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution,
+      reportCommand: "stop",
       reportVersion: latest.reportVersion,
     });
     expect(report().items[0]?.disposition?.kind).toBe("stopped");
@@ -3132,7 +3221,7 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
   });
 
   it("wakes the coordinator with the stopped item ID even when no work remains", async () => {
-    const { h, actionId, itemId, report, selection, decisionWake } =
+    const { h, actionId, itemId, report, selection, decisionWake, load } =
       await pendingReportChoice("input");
     const resolution = {
       optionId: "original",
@@ -3143,6 +3232,8 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
         actionId,
         resolution,
+        reportCommand: "stop",
+        reportVersion: (await load()).reportVersion,
       }),
     ).resolves.toMatchObject({ resolution });
     expect(report().handledAt).toBeTruthy();
@@ -3150,13 +3241,15 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
   });
 
   it("offers only unlinked pending siblings in a report with a restarted item", async () => {
-    const { h, spaceId, actionId, report, selection } = await pendingReportChoice("review", [
+    const { h, spaceId, actionId, report, selection, load } = await pendingReportChoice("review", [
       "Review the changelog",
     ]);
     const optionId = "original";
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution: { optionId, stopItems: [selection()] },
+      reportCommand: "stop",
+      reportVersion: (await load()).reportVersion,
     });
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
       spaceId,
@@ -3182,6 +3275,8 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     await h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId,
       resolution: { optionId, stopItems: [selection()] },
+      reportCommand: "stop",
+      reportVersion: (await load()).reportVersion,
     });
     expect(report().items[0]?.userDecisions).toMatchObject([
       { actionId, optionId, operation: "stop", phase: "initial" },
@@ -3416,10 +3511,14 @@ describe("OrchestrationEngine End-to-End Scenarios", () => {
     });
     const linked = { resultId: blockedId, revision: blocked().revision, itemIds: [blockerId] };
     const older = { resultId: id, revision: report().revision, itemIds: [first!, second!] };
-    const resolve = (stopItems: (typeof linked)[]) =>
+    const resolve = async (stopItems: (typeof linked)[]) =>
       h.engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
         actionId,
         resolution: { optionId, stopItems },
+        reportCommand: "stop",
+        reportVersion: (
+          (await h.engine.handleRpc(ADMIN_USER, work, { spaceId, actionId })) as OrchestratorWork
+        ).reportVersion,
       });
     // A proposed link must still match. An unlinked sibling invalidates the entire resolution.
     await expect(resolve([linked, older])).rejects.toMatchObject({ code: "conflict" });

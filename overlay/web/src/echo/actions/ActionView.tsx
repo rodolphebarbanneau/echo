@@ -77,13 +77,13 @@ import {
   useT3ThreadShells,
 } from "../t3";
 import {
+  actionChromeCopy,
   actionKindBadgeVariant,
   actionKindLabel,
   actionTitleLookup,
   actionDetailSummary,
   actionSavedToast,
   formatActionResolution,
-  formatSnoozedUntilLabel,
   canSnoozeAction,
   acceptsActionReply,
   actionDecision,
@@ -98,7 +98,7 @@ import { AskFirst, explainActionQuestion, useActionSideChat } from "./AskFirst";
 import { EvidenceBlocks } from "./EvidenceBlocks";
 import { SnoozeMenu } from "./SnoozeMenu";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
-import { actionHistoryLabels, presentActionForDisplay } from "./actionLocale";
+import { actionHistoryLabels, actionOptionCopy, presentActionForDisplay } from "./actionLocale";
 import { useRecoveryLanguage } from "./recoverySubjects";
 import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { useActionPermissions } from "./useActionPermissions";
@@ -168,7 +168,8 @@ function PagerPreviewCard({
   readonly action: Action;
   readonly space: Space | null;
 }) {
-  const age = shortAge(action.createdAt);
+  const appLanguage = useRecoveryLanguage();
+  const age = actionChromeCopy(appLanguage).age(shortAge(action.createdAt));
   return (
     <div className="space-y-2 p-1">
       <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
@@ -179,7 +180,7 @@ function PagerPreviewCard({
         <div className="flex items-center gap-1.5">
           <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
             <ActionKindIcon kind={action.kind} className="size-3" />
-            <span>{actionKindLabel(action)}</span>
+            <span>{actionKindLabel(action, appLanguage)}</span>
           </Badge>
           {space ? (
             <span className="inline-flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
@@ -214,6 +215,10 @@ function ActionPager({
   readonly spaces: ReadonlyMap<SpaceId, Space>;
   readonly onNavigateAction: (actionId: ActionId) => void;
 }) {
+  const fr = useRecoveryLanguage() === "fr";
+  const previous = fr ? "Action précédente" : "Previous action";
+  const next = fr ? "Action suivante" : "Next action";
+  const of = fr ? "sur" : "of";
   const prevAction = activeIndex > 0 ? (openActions[activeIndex - 1] ?? null) : null;
   const nextAction =
     activeIndex >= 0 && activeIndex < openActions.length - 1
@@ -226,7 +231,7 @@ function ActionPager({
   return (
     <div
       role="group"
-      aria-label={`Action ${activeIndex + 1} of ${openActions.length} · ${queueLabel}`}
+      aria-label={`Action ${activeIndex + 1} ${of} ${openActions.length} · ${queueLabel}`}
       className="inline-flex items-center gap-0.5"
     >
       <Tooltip disabled={!prevAction}>
@@ -236,7 +241,7 @@ function ActionPager({
               variant="ghost-muted"
               size="icon-sm"
               disabled={!prevAction}
-              aria-label={prevAction ? `Previous action: ${prevAction.ask}` : "Previous action"}
+              aria-label={prevAction ? `${previous}: ${prevAction.ask}` : previous}
               aria-keyshortcuts="K"
               onClick={() => {
                 if (prevAction) onNavigateAction(prevAction.id);
@@ -249,7 +254,7 @@ function ActionPager({
         {prevAction ? (
           <TooltipPopup side="bottom" align="end" sideOffset={8} className="w-[280px]">
             <PagerPreviewCard
-              directionLabel={`Previous · ${queueLabel}`}
+              directionLabel={`${fr ? "Précédente" : "Previous"} · ${queueLabel}`}
               shortcutKey="K"
               action={prevAction}
               space={prevSpace}
@@ -259,7 +264,7 @@ function ActionPager({
       </Tooltip>
 
       <span className="px-1 text-xs text-muted-foreground tabular-nums select-none">
-        <strong className="font-medium text-foreground">{activeIndex + 1}</strong> of{" "}
+        <strong className="font-medium text-foreground">{activeIndex + 1}</strong> {of}{" "}
         {openActions.length}
       </span>
 
@@ -270,7 +275,7 @@ function ActionPager({
               variant="ghost-muted"
               size="icon-sm"
               disabled={!nextAction}
-              aria-label={nextAction ? `Next action: ${nextAction.ask}` : "Next action"}
+              aria-label={nextAction ? `${next}: ${nextAction.ask}` : next}
               aria-keyshortcuts="J"
               onClick={() => {
                 if (nextAction) onNavigateAction(nextAction.id);
@@ -283,7 +288,7 @@ function ActionPager({
         {nextAction ? (
           <TooltipPopup side="bottom" align="end" sideOffset={8} className="w-[280px]">
             <PagerPreviewCard
-              directionLabel={`Next · ${queueLabel}`}
+              directionLabel={`${fr ? "Suivante" : "Next"} · ${queueLabel}`}
               shortcutKey="J"
               action={nextAction}
               space={nextSpace}
@@ -375,9 +380,12 @@ function ActionViewContent({
   const isOpenAction = activeAction !== null && activeAction.status === "open";
   const decision = actionDecision(activeAction);
   const appLanguage = useRecoveryLanguage();
+  const chrome = actionChromeCopy(appLanguage);
+  const fr = appLanguage === "fr";
   const { locale: decisionLocale, confirmedConversationLocale } =
     useActionDecisionLocale(activeAction);
   const historyLabels = actionHistoryLabels(decisionLocale);
+  const optionCopy = actionOptionCopy(decisionLocale);
   const displayTitleFor = (item: Action) =>
     item.source === "engine"
       ? presentActionForDisplay(item, {
@@ -562,7 +570,7 @@ function ActionViewContent({
       return true;
     } catch (err) {
       toastManager.add({
-        title: "Couldn't save change",
+        title: historyLabels.saveErrorToastTitle,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -617,20 +625,22 @@ function ActionViewContent({
       });
       if (!queue.isCurrent()) return;
       const toastId = toastManager.add({
-        title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
-        description: `Returns ${preset.toastLabel}.`,
+        ...chrome.snoozeToast(preset, wasSnoozed),
         actionProps: {
-          children: wasSnoozed ? "Wake now" : "Undo",
+          children: wasSnoozed ? chrome.wakeNow : chrome.undo,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id })
               .then(() => {
                 queue.go(action.id);
-                toastManager.add({ title: "Action back in inbox", description: titleFor(action) });
+                toastManager.add({
+                  title: chrome.backInInbox,
+                  description: displayTitleFor(action),
+                });
               })
               .catch((undoErr) => {
                 toastManager.add({
-                  title: "Couldn't save change",
+                  title: actionHistoryLabels(appLanguage).saveErrorToastTitle,
                   description: undoErr instanceof Error ? undoErr.message : String(undoErr),
                   type: "error",
                 });
@@ -643,7 +653,7 @@ function ActionViewContent({
       }
     } catch (err) {
       toastManager.add({
-        title: "Couldn't save change",
+        title: actionHistoryLabels(appLanguage).saveErrorToastTitle,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -663,13 +673,13 @@ function ActionViewContent({
       await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
       if (!queue.isCurrent()) return;
       toastManager.add({
-        title: "Action back in inbox",
-        description: titleFor(action),
+        title: chrome.backInInbox,
+        description: displayTitleFor(action),
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't save change",
+        title: actionHistoryLabels(appLanguage).saveErrorToastTitle,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -684,19 +694,24 @@ function ActionViewContent({
     if (!queue.begin(action)) return;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, {
+        actionId: action.id,
+        ...(action.dedupeKey.startsWith("launch-picker:") && {
+          expectedLaunchKey: action.dedupeKey,
+        }),
+      });
       sideChat.clearAttached();
       if (!queue.isCurrent()) return;
       if (!canReopenAction({ ...action, status: "dismissed" })) {
-        toastManager.add({ title: "Action dismissed", description: titleFor(action) });
+        toastManager.add({ title: chrome.dismissed, description: displayTitleFor(action) });
         queue.advance();
         return;
       }
       const toastId = toastManager.add({
-        title: "Action dismissed",
-        description: titleFor(action),
+        title: chrome.dismissed,
+        description: displayTitleFor(action),
         actionProps: {
-          children: "Undo",
+          children: chrome.undo,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsReopen, {
@@ -705,11 +720,11 @@ function ActionViewContent({
             })
               .then(() => {
                 queue.go(action.id);
-                toastManager.add({ title: "Action reopened", description: titleFor(action) });
+                toastManager.add({ title: chrome.reopen, description: displayTitleFor(action) });
               })
               .catch((undoErr) => {
                 toastManager.add({
-                  title: "Couldn't save change",
+                  title: actionHistoryLabels(appLanguage).saveErrorToastTitle,
                   description: undoErr instanceof Error ? undoErr.message : String(undoErr),
                   type: "error",
                 });
@@ -720,7 +735,7 @@ function ActionViewContent({
       queue.advance();
     } catch (err) {
       toastManager.add({
-        title: "Couldn't save change",
+        title: actionHistoryLabels(appLanguage).saveErrorToastTitle,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -813,9 +828,9 @@ function ActionViewContent({
 
   const breadcrumbLeft = (
     <Breadcrumb
-      ariaLabel="Action path"
+      ariaLabel={fr ? "Chemin de l’action" : "Action path"}
       space={activeSpace ?? (activeAction?.spaceId ? undefined : null)}
-      label={activeTitle ?? (missingSelectedAction ? "Not found" : "Actions")}
+      label={activeTitle ?? (missingSelectedAction ? chrome.notFound : "Actions")}
       icon={<InboxIcon />}
       current={
         activeAction && (
@@ -875,17 +890,19 @@ function ActionViewContent({
                   {isRecommended ? (
                     <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
                       <SparklesIcon className="size-3" />
-                      <span>Recommended</span>
+                      <span>{optionCopy.recommended}</span>
                     </span>
                   ) : null}
                 </span>
-                {optionDetailLines(activeAction, opt).map((line) => (
+                {optionDetailLines(activeAction, opt, decisionLocale).map((line) => (
                   <span
                     key={`${line.kind}:${line.text}`}
                     className="text-2xs leading-relaxed text-pretty wrap-anywhere text-muted-foreground"
                   >
                     {line.kind === "recommendation" ? (
-                      <span className="font-medium text-foreground/80">Why recommended: </span>
+                      <span className="font-medium text-foreground/80">
+                        {optionCopy.whyRecommendedPrefix}
+                      </span>
                     ) : null}
                     {line.text}
                   </span>
@@ -914,18 +931,30 @@ function ActionViewContent({
             <div className="flex min-h-[60vh] items-center justify-center px-6">
               <Empty>
                 <EmptyHeader>
-                  <EmptyTitle>Action not found</EmptyTitle>
-                  <EmptyDescription>This Action may have expired or been removed.</EmptyDescription>
+                  <EmptyTitle>{chrome.notFound}</EmptyTitle>
+                  <EmptyDescription>
+                    {fr
+                      ? "Cette action a peut-être expiré ou été supprimée."
+                      : "This Action may have expired or been removed."}
+                  </EmptyDescription>
                 </EmptyHeader>
                 <div className="flex items-center gap-2">
                   {openActions[0] ? (
                     <Button size="sm" onClick={() => queue.go(openActions[0]!.id)}>
-                      Open next Action
+                      {fr ? "Ouvrir l’action suivante" : "Open next Action"}
                     </Button>
                   ) : null}
                   <Button variant="outline" size="sm" onClick={openBoard}>
                     <LayoutDashboardIcon className="size-3.5" />
-                    <span>{queue.available ? "Return" : "Return to Root"}</span>
+                    <span>
+                      {queue.available
+                        ? fr
+                          ? "Retour"
+                          : "Return"
+                        : fr
+                          ? "Retour à Root"
+                          : "Return to Root"}
+                    </span>
                   </Button>
                 </div>
               </Empty>
@@ -944,15 +973,24 @@ function ActionViewContent({
                     <CheckCircle2Icon className="size-5" />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <h1 className="text-sm font-semibold text-foreground">All clear</h1>
+                    <h1 className="text-sm font-semibold text-foreground">{chrome.allClear}</h1>
                     <p className="mt-0.5 text-sm leading-relaxed text-pretty text-muted-foreground">
-                      No open Actions need your call right now. Echo watches your threads and brings
-                      approvals, questions, reviews, and failures here automatically.
+                      {fr
+                        ? "Aucune action ne requiert votre attention. Echo surveille vos fils et signale ici les demandes d’approbation, questions, examens et échecs."
+                        : "No open Actions need your call right now. Echo watches your threads and brings approvals, questions, reviews, and failures here automatically."}
                     </p>
                   </div>
                   <Button variant="outline" size="sm" onClick={openBoard}>
                     <LayoutDashboardIcon className="size-3.5" />
-                    <span>{queue.available ? "Return" : "Return to Root"}</span>
+                    <span>
+                      {queue.available
+                        ? fr
+                          ? "Retour"
+                          : "Return"
+                        : fr
+                          ? "Retour à Root"
+                          : "Return to Root"}
+                    </span>
                     <Kbd variant="outline">B</Kbd>
                   </Button>
                 </div>
@@ -962,37 +1000,21 @@ function ActionViewContent({
                   <div className="mb-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
                     <Badge variant={actionKindBadgeVariant(activeAction.kind)}>
                       <ActionKindIcon kind={activeAction.kind} className="size-3" />
-                      <span>{actionKindLabel(activeAction)}</span>
+                      <span>{actionKindLabel(activeAction, appLanguage)}</span>
                     </Badge>
 
-                    {activeAction.status === "snoozed" ? (
-                      <Badge variant="secondary">Snoozed</Badge>
-                    ) : activeAction.status !== "open" ? (
+                    {activeAction.status !== "open" && (
                       <Badge variant={activeAction.status === "resolved" ? "success" : "secondary"}>
-                        {activeAction.status === "resolved"
-                          ? activeAction.resolvedBy === "echo"
-                            ? "Handled for you"
-                            : "Resolved"
-                          : activeAction.status === "dismissed"
-                            ? "Dismissed"
-                            : "Expired"}
+                        {chrome.badge(activeAction)}
                       </Badge>
-                    ) : null}
-
+                    )}
                     <span className="inline-flex items-center gap-1 tabular-nums">
                       <ClockIcon className="size-3.5 shrink-0" />
                       <span>
-                        {activeAction.status === "open"
-                          ? `Waiting ${shortAge(activeAction.createdAt) || "now"}`
-                          : activeAction.status === "snoozed"
-                            ? activeAction.snoozedUntil
-                              ? `Returns ${formatSnoozedUntilLabel(activeAction.snoozedUntil)}`
-                              : "Snoozed"
-                            : activeAction.status === "resolved"
-                              ? `${activeAction.resolvedBy === "echo" ? "Handled" : "Resolved"} ${shortAge(activeAction.resolvedAt ?? activeAction.createdAt) || "just now"}`
-                              : activeAction.status === "dismissed"
-                                ? `Dismissed ${shortAge(activeAction.resolvedAt ?? activeAction.createdAt) || "just now"}`
-                                : `Expired ${shortAge(activeAction.resolvedAt ?? activeAction.createdAt) || "just now"}`}
+                        {chrome.timing(
+                          activeAction,
+                          shortAge(activeAction.resolvedAt ?? activeAction.createdAt),
+                        )}
                       </span>
                     </span>
 
@@ -1032,14 +1054,16 @@ function ActionViewContent({
                         variant="ghost-muted"
                         size="xs"
                         title={
-                          workerThreadTitle(thread?.title, activeAction.threadId) ?? "Open thread"
+                          workerThreadTitle(thread?.title, activeAction.threadId) ??
+                          chrome.openThread
                         }
                         className="min-w-0 max-w-full"
                         onClick={() => openThreadForAction(activeAction)}
                       >
                         <ExternalLinkIcon className="size-3.5" />
                         <span className="max-w-[40ch] truncate">
-                          {workerThreadTitle(thread?.title, activeAction.threadId) ?? "Open thread"}
+                          {workerThreadTitle(thread?.title, activeAction.threadId) ??
+                            chrome.openThread}
                         </span>
                         <Kbd variant="outline">O</Kbd>
                       </Button>
@@ -1094,13 +1118,10 @@ function ActionViewContent({
                         <ClockIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0">
                           <p className="font-medium text-foreground">
-                            Action snoozed
-                            {activeAction.snoozedUntil
-                              ? ` · returns ${formatSnoozedUntilLabel(activeAction.snoozedUntil)}`
-                              : ""}
+                            {chrome.returns(activeAction.snoozedUntil)}
                           </p>
                           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                            Wakes automatically if the thread changes, or wake it now to answer.
+                            {chrome.wakeHint}
                           </p>
                         </div>
                       </div>
@@ -1110,7 +1131,7 @@ function ActionViewContent({
                           disabled={controlsDisabled}
                           onClick={() => void wakeAction(activeAction)}
                         >
-                          Wake now
+                          {chrome.wakeNow}
                         </Button>
                         <SnoozeMenu
                           open={resnoozeOpen}
@@ -1120,7 +1141,7 @@ function ActionViewContent({
                           action={activeAction}
                           side="bottom"
                           align="end"
-                          triggerLabel="Change time"
+                          triggerLabel={chrome.changeTime}
                           triggerRender={
                             <Button variant="outline" size="xs" disabled={controlsDisabled} />
                           }
@@ -1138,13 +1159,13 @@ function ActionViewContent({
                         <div className="min-w-0">
                           <p className="font-medium text-foreground">
                             {activeAction.status === "dismissed"
-                              ? "Action dismissed"
-                              : "Action expired"}
+                              ? chrome.dismissed
+                              : chrome.expired}
                           </p>
                           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                             {activeAction.status === "dismissed"
-                              ? "This Action was dismissed without sending an answer."
-                              : "This Action is no longer active."}
+                              ? chrome.dismissedHint
+                              : chrome.expiredHint}
                           </p>
                         </div>
                       </div>
@@ -1304,7 +1325,7 @@ function ActionViewContent({
                   {/* Evidence Section — sits cleanly in the scrollable reading stage above docked options */}
                   {!reports.showingRecovery &&
                   activeAction.evidence.length > 0 &&
-                  !(isOpenAction && decision === "permission") ? (
+                  !(isOpenAction && (decision === "permission" || decision === "issue_draft")) ? (
                     <section className="mt-7">
                       <div className="mb-2.5 flex items-center justify-between gap-2">
                         <h2 className="text-xs font-medium text-muted-foreground">
@@ -1324,6 +1345,7 @@ function ActionViewContent({
                       {showEvidence ? (
                         <EvidenceBlocks
                           blocks={activeAction.evidence}
+                          issueDraft={decision === "issue_draft"}
                           onOpenThread={
                             canOpenThread ? () => openThreadForAction(activeAction) : undefined
                           }
@@ -1333,7 +1355,7 @@ function ActionViewContent({
                   ) : null}
 
                   {/* Inline "Before you answer" side-chat thread (also visible read-only on past Actions for full audit) */}
-                  {decision !== "manual" && (
+                  {decision !== "manual" && decision !== "issue_draft" && (
                     <fieldset className="contents" disabled={controlsDisabled}>
                       <AskFirst
                         sideChat={sideChat}
@@ -1377,7 +1399,7 @@ function ActionViewContent({
                               >
                                 <ComposerBanner.Content>
                                   <span className="shrink-0 font-medium text-foreground">
-                                    {actionKindLabel(activeAction)}
+                                    {actionKindLabel(activeAction, appLanguage)}
                                   </span>
                                   <ComposerBanner.Separator />
                                   <span className="min-w-0 flex-1 truncate text-muted-foreground">
@@ -1508,7 +1530,7 @@ function ActionViewContent({
                         onSelectPreset={(preset) => void snoozeAction(activeAction, preset)}
                       />
 
-                      {!isRecoveryChoice(activeAction) && (
+                      {decision !== "issue_draft" && !isRecoveryChoice(activeAction) && (
                         <Button
                           variant="ghost-muted"
                           size="xs"
@@ -1516,7 +1538,7 @@ function ActionViewContent({
                           onClick={() => void dismissAction(activeAction)}
                         >
                           <XIcon className="size-3.5" />
-                          <span>Dismiss</span>
+                          <span>{chrome.dismiss}</span>
                         </Button>
                       )}
                     </div>

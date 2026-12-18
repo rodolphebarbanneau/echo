@@ -553,7 +553,7 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
       "alpha-widget" as WidgetSlug,
     );
 
-    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(36);
+    expect(ECHO_MCP_TOOL_NAMES).toHaveLength(38);
     expect(Object.keys(TOOL_INPUT_SCHEMAS).sort()).toEqual([...ECHO_MCP_TOOL_NAMES].sort());
     for (const name of ECHO_MCP_TOOL_NAMES) {
       const schema = TOOL_INPUT_SCHEMAS[name];
@@ -576,9 +576,10 @@ describe("OrchestrationMcpServer protocol, schemas, validation, and scope isolat
     });
     expect(projList.status).toBe(200);
     const projTools = (projList.response?.result as ToolListResult | undefined)?.tools ?? [];
-    expect(projTools).toHaveLength(31);
+    expect(projTools).toHaveLength(33);
     const projNames = projTools.map((t) => t.name);
     expect(projNames).toContain("echo_read_action");
+    expect(projNames).toContain("echo_read_public_github");
     expect(projNames).toContain("echo_build_widget");
     expect(projNames).not.toContain("echo_route");
     expect(projNames).not.toContain("echo_read_widget");

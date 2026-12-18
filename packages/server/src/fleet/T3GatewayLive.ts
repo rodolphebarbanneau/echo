@@ -14,7 +14,7 @@ import {
   type AssistanceBrowserStatus,
   type AssistanceViewState,
 } from "../engine/assistanceDiagnostics.ts";
-import { nowIso } from "../time.ts";
+import { epochMillis, nowIso } from "../time.ts";
 import * as NodeCrypto from "node:crypto";
 import { runCommandVerifier } from "../proof/runCommandVerifier.ts";
 import { redactCredentials } from "../redaction.ts";
@@ -65,6 +65,7 @@ import type {
   ThreadId,
 } from "@echo/contracts";
 import { InspectionError, type InspectionSource } from "../inspection/types.ts";
+import { INSPECTION_READ_TIMEOUT_MS } from "../inspection/diagnostics.ts";
 import { isVerifiedPullRequestMiss } from "../inspection/repositories.ts";
 import { MAX_INSPECTION_FILE_BYTES, type VerifiedProjectFile } from "../inspection/projectFile.ts";
 import { workerDeletions, type WorkerSnapshot } from "./workerDeletions.ts";
@@ -75,7 +76,7 @@ import {
   WorkerModelConfigurationError,
 } from "./workerModel.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
-import { WakeNotDeliveredError } from "./T3Gateway.ts";
+import { MachineRequestError, WakeNotDeliveredError } from "./T3Gateway.ts";
 import type {
   CheckoutGuard,
   GatewayDeletionProbe,
@@ -502,7 +503,10 @@ export class T3GatewayLive implements T3Gateway {
     if (!response.ok) {
       // Proxy and OAuth errors can echo the original credentials.
       await response.body?.cancel();
-      throw new Error(`T3 server ${path} returned ${response.status}.`);
+      throw new MachineRequestError({
+        reason: response.status === 401 || response.status === 403 ? "access_denied" : "transport",
+        message: `T3 server ${path} returned ${response.status}.`,
+      });
     }
     return (await response.json()) as T;
   }
@@ -526,6 +530,12 @@ export class T3GatewayLive implements T3Gateway {
     },
   ): Promise<T> {
     options?.ensureCurrent?.();
+    // The passive status deadline includes ticket acquisition. Do not retain
+    // a subscription after the inventory or launch check has stopped waiting.
+    const statusDeadline =
+      tag === WS_METHODS.subscribeVcsStatus
+        ? epochMillis() + INSPECTION_READ_TIMEOUT_MS
+        : undefined;
     const ticketRes = await this.fetchJson<{ readonly ticket: string }>(
       endpointUrl,
       "/api/auth/websocket-ticket",
@@ -550,7 +560,15 @@ export class T3GatewayLive implements T3Gateway {
     }
 
     const requestId = `echo_${NodeCrypto.randomUUID()}`;
-    const timeoutMs = options?.timeoutMs ?? WS_RPC_TIMEOUT_MS;
+    const timeoutMs = Math.min(
+      options?.timeoutMs ?? WS_RPC_TIMEOUT_MS,
+      statusDeadline === undefined ? Infinity : statusDeadline - epochMillis(),
+    );
+    if (timeoutMs <= 0)
+      throw new MachineRequestError({
+        reason: "timeout",
+        message: "The WebSocket ticket arrived too late.",
+      });
 
     return new Promise<T>((resolve, reject) => {
       let settled = false;
@@ -570,7 +588,14 @@ export class T3GatewayLive implements T3Gateway {
       };
 
       const timer = setTimeout(() => {
-        finish(() => reject(new Error(`WebSocket RPC "${tag}" timed out after ${timeoutMs}ms`)));
+        finish(() =>
+          reject(
+            new MachineRequestError({
+              reason: "timeout",
+              message: `WebSocket RPC "${tag}" timed out after ${timeoutMs}ms`,
+            }),
+          ),
+        );
       }, timeoutMs);
 
       ws.addEventListener("open", () => {
@@ -687,14 +712,24 @@ export class T3GatewayLive implements T3Gateway {
 
       ws.addEventListener("error", () => {
         finish(() =>
-          reject(new Error(`WebSocket RPC "${tag}" connection error on ${endpointUrl}`)),
+          reject(
+            new MachineRequestError({
+              reason: "transport",
+              message: `WebSocket RPC "${tag}" connection error on ${endpointUrl}`,
+            }),
+          ),
         );
       });
 
       ws.addEventListener("close", (ev) => {
         if (!settled) {
           finish(() =>
-            reject(new Error(`WebSocket RPC "${tag}" closed prematurely (code ${ev.code})`)),
+            reject(
+              new MachineRequestError({
+                reason: "transport",
+                message: `WebSocket RPC "${tag}" closed prematurely (code ${ev.code})`,
+              }),
+            ),
           );
         }
       });
@@ -714,11 +749,21 @@ export class T3GatewayLive implements T3Gateway {
     projectId: ProjectId,
     request: object = {},
   ): Promise<InspectionSource> {
-    const ensureCurrent = this.guardTarget(
+    const guardInspection = this.guardTarget(
       { environmentId, projectId },
       AuthOrchestrationReadScope,
       spaceId,
     );
+    const ensureCurrent = () => {
+      try {
+        guardInspection();
+      } catch {
+        throw InspectionError.fromStatus(
+          "inaccessible",
+          "The Project or machine changed during this inspection.",
+        );
+      }
+    };
     const { endpointUrl, token } = await this.resolveEndpoint(environmentId);
     ensureCurrent();
     const cache =
@@ -740,7 +785,11 @@ export class T3GatewayLive implements T3Gateway {
     const matches = snap.projects.filter((project) => project.id === projectId);
     const row: unknown = matches[0];
     if (!matches.length)
-      throw InspectionError.fromStatus("absent", "The linked Project is missing on its machine.");
+      throw InspectionError.fromStatus(
+        "absent",
+        "The linked Project is missing on its machine.",
+        "project_missing",
+      );
     if (matches.length !== 1 || !is(OrchestrationProjectShell)(row))
       throw InspectionError.fromStatus("unverifiable", "The Project record could not be verified.");
     const { workspaceRoot, trackedFolders } = row;

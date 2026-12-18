@@ -40,6 +40,7 @@ import {
   canReopenAction,
   canBeginAction,
   actionKindBadgeVariant,
+  actionChromeCopy,
   actionKindLabel,
   actionDetailSummary,
   actionSavedToast,
@@ -849,6 +850,30 @@ describe("ActionView.logic", () => {
   });
 
   describe("formatSnoozedUntilLabel", () => {
+    it("keeps app controls and wake times in the app language across a language switch", () => {
+      const now = new Date(2026, 4, 11, 10);
+      const preset = buildSnoozePresets(now, { locale: "en" }).find(
+        (option) => option.id === "tomorrow_morning",
+      )!;
+      const en = actionChromeCopy("en");
+      const fr = actionChromeCopy("fr");
+      const action = makeAction("approval", { ask: "Check my release?", status: "snoozed" });
+      expect(fr.badge(action)).toBe("Reportée");
+      expect(fr.wakeNow).toBe("Réactiver maintenant");
+      expect(fr.snoozeToast(preset, false, now)).toEqual({
+        title: "Action reportée",
+        description: "Retour demain à 09:00.",
+      });
+      expect(en.returns(preset.snoozedUntil, now)).toBe("Returns tomorrow at 09:00");
+      expect(fr.returns("9999-12-31T23:59:59.000Z" as IsoDateTime, now)).toBe(
+        "Reportée indéfiniment",
+      );
+      expect(fr.timing({ ...action, status: "open" }, "2d")).toBe("En attente depuis 2 j");
+      expect(fr.timing({ ...action, status: "resolved", resolvedBy: "echo" }, "now")).toBe(
+        "Traitée à l’instant",
+      );
+    });
+
     it("formats same-day, tomorrow, and later dates cleanly", () => {
       const now = new Date(2026, 4, 11, 10, 0, 0, 0);
       const sameDay = new Date(2026, 4, 11, 14, 5, 0, 0);
@@ -1106,6 +1131,25 @@ describe("ActionView.logic", () => {
     expect(
       optionDetailLines(action, { ...action.options[0]!, hint: " The release   is ready." }),
     ).toEqual([{ kind: "consequence", text: "The release   is ready." }]);
+    const withEffect = {
+      id: "send",
+      label: "Continue worker",
+      effect: {
+        kind: "send_message" as const,
+        environmentId: "env" as EnvironmentId,
+        threadId: "thread" as ThreadId,
+        message: "secret internal prompt",
+      },
+    };
+    expect(optionDetailLines(action, withEffect, "en")).toEqual([
+      { kind: "consequence", text: "Send a message to the worker." },
+    ]);
+    expect(optionDetailLines(action, withEffect, "fr")).toEqual([
+      { kind: "consequence", text: "Envoyer un message au worker." },
+    ]);
+    expect(optionDescription(action, withEffect, "en").join(" ")).not.toContain(
+      "secret internal prompt",
+    );
     expect(keyboardDefault(action)).toBeNull();
     const input = { ...action, kind: "input" as const };
     expect(keyboardDefault(input)).toBe("go");
@@ -1226,6 +1270,28 @@ describe("ActionView.logic", () => {
       expect(actionKindPillClass("input")).toContain("text-info-foreground");
       expect(actionKindPillClass("review")).toContain("text-success-foreground");
       expect(actionKindPillClass("failed")).toContain("text-error-foreground");
+
+      expect(actionKindLabel(makeAction("a1", { kind: "approval" }), "fr")).toBe("Approbation");
+      expect(actionKindLabel(makeAction("a2", { kind: "input" }), "fr")).toBe("Réponse requise");
+      expect(actionKindLabel(makeAction("a3", { kind: "review" }), "fr")).toBe("Examen");
+      expect(actionKindLabel(makeAction("a4", { kind: "failed" }), "fr")).toBe("Échec");
+      expect(
+        decisionHistoryLabel(makeAction("a5", { status: "resolved", resolvedBy: "user" }), "fr"),
+      ).toBe("Par vous");
+      expect(
+        decisionHistoryLabel(makeAction("a6", { status: "resolved", resolvedBy: "echo" }), "fr"),
+      ).toBe("Par Echo");
+      const now = new Date(2026, 4, 11, 10, 15, 0, 0);
+      const frPresets = buildSnoozePresets(now, { locale: "fr" });
+      expect(frPresets.find((p) => p.id === "30m")?.label).toBe("Dans 30 minutes");
+      expect(frPresets.find((p) => p.id === "tomorrow_morning")?.label).toBe("Demain matin");
+      expect(
+        formatSnoozedUntilLabel(
+          new Date(2026, 4, 11, 14, 5, 0, 0).toISOString() as IsoDateTime,
+          now,
+          "fr",
+        ),
+      ).toBe("aujourd’hui à 14:05");
     });
   });
 

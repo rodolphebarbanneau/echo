@@ -24,6 +24,7 @@ import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { EvidenceResolver } from "../evidence/EvidenceResolver.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import type { PublicGitHubReaderOptions } from "../inspection/publicGitHub.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { WidgetRepository } from "../widgets/WidgetRepository.ts";
 import type { WidgetRunner } from "../widgets/WidgetRunner.ts";
@@ -41,6 +42,7 @@ export interface ToolServices {
   readonly dispatcher: WakeDispatcher;
   readonly widgets: WidgetRunner;
   readonly widgetRepo?: WidgetRepository;
+  readonly publicGitHub?: PublicGitHubReaderOptions;
   readonly startWidgetBuild?: (input: {
     readonly requester: WidgetBuildRequester;
     readonly actor: string;

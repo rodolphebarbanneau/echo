@@ -793,8 +793,26 @@ function ChecksEvidenceBody({ block }: { readonly block: ChecksEvidenceBlock }) 
   );
 }
 
-function ExcerptEvidenceBody({ block }: { readonly block: ExcerptEvidenceBlock }) {
+function ExcerptEvidenceBody({
+  block,
+  issueDraft,
+}: {
+  readonly block: ExcerptEvidenceBlock;
+  readonly issueDraft: boolean;
+}) {
   const [expanded, setExpanded] = useState(false);
+  // Issue drafts stay literal in history and while snoozed. Rendering Markdown
+  // here would let an embedded image trigger an external request on view.
+  if (issueDraft) {
+    return (
+      <div className="space-y-2 p-3.5">
+        <h4 className="text-xs font-medium wrap-anywhere text-muted-foreground">{block.title}</h4>
+        <pre className="max-h-60 overflow-y-auto font-sans text-sm whitespace-pre-wrap wrap-anywhere">
+          {block.markdown}
+        </pre>
+      </div>
+    );
+  }
   const truncatedResult = truncateMarkdownSafely(block.markdown, DEFAULT_VISIBLE_EXCERPT_CHARS);
   const shownMarkdown = expanded ? block.markdown : truncatedResult.text;
 
@@ -961,9 +979,11 @@ function NoteEvidenceAlert({ block }: { readonly block: NoteEvidenceBlock }) {
 export function EvidenceBlocks({
   blocks,
   onOpenThread,
+  issueDraft = false,
 }: {
   readonly blocks: ReadonlyArray<EvidenceBlock>;
   readonly onOpenThread?: (() => void) | undefined;
+  readonly issueDraft?: boolean;
 }) {
   if (blocks.length === 0) return null;
 
@@ -1023,7 +1043,7 @@ export function EvidenceBlocks({
             {block.kind === "checks" ? (
               <ChecksEvidenceBody block={block} />
             ) : block.kind === "excerpt" ? (
-              <ExcerptEvidenceBody block={block} />
+              <ExcerptEvidenceBody block={block} issueDraft={issueDraft} />
             ) : block.kind === "compare" ? (
               <CompareEvidenceBody block={block} />
             ) : (

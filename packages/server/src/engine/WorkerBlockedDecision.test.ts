@@ -388,9 +388,104 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
     },
   );
 
+  it("links only the live cross-thread prerequisite during launch and hides it after deletion", async () => {
+    const {
+      engine,
+      inbox,
+      space,
+      binding,
+      resultId,
+      decisionThreadId,
+      actionId,
+      taskA,
+      taskB,
+      report,
+      executedEffects,
+    } = await createHarness().setup("cross");
+    const db = engine.store.database.db;
+    inbox.account(
+      space.id,
+      resultId,
+      taskA.id,
+      "blocked",
+      "Internal preparation details.",
+      actionId,
+      report().revision,
+    );
+    const launch = () =>
+      engine.mcpServer.callTool(binding, "echo_launch_thread", {
+        resultId,
+        itemId: taskB.id,
+        environmentId: MASTER_ENV,
+        projectId: PROJECT_ID,
+        prompt: "Check the export.",
+        purpose: "work",
+      });
+    const revision = report().revision;
+    const original = engine.store.actions.listActions().length;
+    for (const status of ["open", "snoozed"] as const) {
+      if (status === "snoozed")
+        await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsSnooze, {
+          actionId,
+          snoozedUntil: "2099-01-01T00:00:00.000Z",
+        });
+      await expect(launch()).rejects.toThrow(
+        new RegExp(
+          `prerequisite.*${status} decision ${actionId}.*/echo/actions/${actionId}.*Which export format`,
+        ),
+      );
+      expect(report().revision).toBe(revision);
+      expect(engine.store.actions.listActions()).toHaveLength(original);
+    }
+    engine.store.reconcileNativeDeletions(engine.store.fleet.getEnvironment(MASTER_ENV)!, {
+      projectIds: [],
+      threadIds: [decisionThreadId],
+    });
+    await expect(launch()).rejects.toThrow(
+      /^A prerequisite is still open\. Continue independent work\.$/,
+    );
+    expect(db.prepare("SELECT id FROM worker_operation").all()).toEqual([]);
+    expect(executedEffects).toEqual([]);
+  });
+
+  it("follows cyclic prerequisites once, preferring the nearest visible decision and ignoring recovery links", async () => {
+    const { engine, inbox, space, binding, resultId, actionId, taskA, taskB, report } =
+      await createHarness().setup("space");
+    const { actionId: nearby } = (await engine.mcpServer.callTool(binding, "echo_create_action", {
+      kind: "review",
+      ask: "Which checks should we run?",
+      summary: "Select a verification mode.",
+      options: [{ id: "full", label: "Full", hint: "Check the complete export." }],
+    })) as { actionId: ActionId };
+    const { db } = engine.store.database;
+    // Older reports may contain cycles and missing or repeated references.
+    const dependency = (reference: ActionId) => ({
+      kind: "blocked",
+      reference,
+      reason: "Private dependency notes.",
+      at: nowIso(),
+    });
+    db.prepare("UPDATE worker_result SET items_json=? WHERE id=?").run(
+      JSON.stringify([
+        ...report().items.filter((item) => item.id !== taskA.id && item.id !== taskB.id),
+        { ...taskB, dependsOn: ["unknown", taskA.id, "nearby", "nearby"] },
+        { ...taskA, dependsOn: [taskB.id, "remote"] },
+        { ...taskA, id: "remote", disposition: dependency(actionId) },
+        { ...taskA, id: "nearby", disposition: dependency(nearby) },
+      ]),
+      resultId,
+    );
+    const start = () => inbox.operationSource(space.id, resultId, taskB.id);
+    expect(start).toThrow(`/echo/actions/${nearby}`);
+    db.prepare("UPDATE action SET dedupe_key=? WHERE id=?").run("worker-recovery:test", nearby);
+    expect(start).toThrow(`/echo/actions/${actionId}`);
+    db.prepare("UPDATE action SET status='expired' WHERE id=?").run(actionId);
+    expect(start).toThrow(/^A prerequisite is still open\. Continue independent work\.$/);
+  });
+
   it("reverts to generic denial and clears waiting count when the blocking decision thread moves to another Space", async () => {
     const { setup } = createHarness();
-    const { engine, inbox, space, resultId, decisionThreadId, actionId, taskA, report } =
+    const { engine, inbox, space, resultId, decisionThreadId, actionId, taskA, taskB, report } =
       await setup("cross");
     inbox.account(
       space.id,
@@ -426,6 +521,9 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
     expect(afterWork.results[0]?.waiting).toBe(0);
 
     // Must not expose the moved decision ID or reason.
+    expect(() => inbox.operationSource(space.id, resultId, taskB.id)).toThrow(
+      /^A prerequisite is still open\. Continue independent work\.$/,
+    );
     expect(() => inbox.operationSource(space.id, resultId, taskA.id)).toThrow(
       "Reference a pending task in this Space.",
     );
@@ -459,6 +557,7 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
         optionId: "csv",
         stopItems: [{ resultId, revision: report().revision, itemIds: [taskA.id] }],
       },
+      reportCommand: "stop",
       reportVersion: work.reportVersion,
     });
 
@@ -543,6 +642,9 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
     expect(engine.store.actions.actionPredatesMove(actionId, backOwner)).toBe(true);
 
     // Pre-move blocking decision must stay invisible and unusable after move-back.
+    expect(() => inbox.operationSource(space.id, resultId, taskB.id)).toThrow(
+      /^A prerequisite is still open\. Continue independent work\.$/,
+    );
     expect(() => inbox.operationSource(space.id, resultId, taskA.id)).toThrow(
       "Reference a pending task in this Space.",
     );
@@ -652,6 +754,7 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
         stopItems: [{ resultId, revision: report().revision, itemIds: [taskA.id] }],
       },
       reportVersion: beforeMove.reportVersion,
+      reportCommand: "stop",
     });
 
     const other = engine.store.createSpace({ actor: "test", name: "Other", color: "#22c55e" });
@@ -748,7 +851,7 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
     inbox.capture(space.id, chainEvent, "Chain worker");
 
     const readChain = () => inbox.read(space.id, "fev_chain");
-    const [stepA, _stepB, stepC, stepD] = readChain().items.filter((i) => i.kind === "task");
+    const [stepA, stepB, stepC, stepD] = readChain().items.filter((i) => i.kind === "task");
 
     const { actionId: act1 } = (await engine.mcpServer.callTool(binding, "echo_create_action", {
       kind: "review",
@@ -765,6 +868,9 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
       act1,
       readChain().revision,
     );
+    expect(() => inbox.operationSource(space.id, "fev_chain", stepC!.id)).toThrow(
+      new RegExp(`prerequisite.*/echo/actions/${act1}`),
+    );
     const w1 = (await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorWork, {
       spaceId: space.id,
       actionId: act1,
@@ -778,6 +884,7 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
         ],
       },
       reportVersion: w1.reportVersion,
+      reportCommand: "stop",
     });
 
     // Transitive stop while stepC is pending surfaces user-stop guidance for act1.
@@ -792,6 +899,19 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
       summary: "Choose destination.",
       options: [{ id: "prod", label: "Prod", hint: "Production bucket." }],
     })) as { actionId: ActionId };
+    inbox.account(
+      space.id,
+      "fev_chain",
+      stepB!.id,
+      "blocked",
+      "Validation depends on the destination.",
+      act2,
+      readChain().revision,
+    );
+    // Neither the nearer prerequisite nor the task's own decision may mask a stop.
+    expect(() => inbox.operationSource(space.id, "fev_chain", stepC!.id)).toThrow(
+      new RegExp(`user stopped a prerequisite.*/echo/actions/${act1}`),
+    );
     inbox.account(
       space.id,
       "fev_chain",
@@ -861,6 +981,74 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
         readChain().revision,
       ),
     ).toThrow("Choose a current open or snoozed Action in this Space.");
+  });
+
+  it("keeps complete restart links and counts within the MCP budget for a long dependency chain", async () => {
+    const { engine, space, binding, actionId, resultId, report, taskA } =
+      await createHarness().setup("space");
+    const ids = Array.from({ length: 32 }, (_, i) => `item_${String(i).padStart(20, "0")}`);
+    const items = ids.map((id, i) => ({
+      ...taskA,
+      id,
+      text: `Prepare export ${i}`,
+      dependsOn: i ? [ids[i - 1]] : [],
+    }));
+    engine.store.database.db
+      .prepare("UPDATE worker_result SET items_json=? WHERE id=?")
+      .run(JSON.stringify(items), resultId);
+    await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
+      actionId,
+      resolution: { optionId: "csv" },
+    });
+    await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+      actionId,
+      optionId: "csv",
+      spaceId: space.id,
+      operation: "stop",
+      resultId,
+      revision: report().revision,
+      itemIds: ids,
+    });
+    type History = ReturnType<typeof engine.wakeDispatcher.inbox.reportStopHistory>;
+    const readAction = async () =>
+      (await engine.mcpServer.callTool(binding, "echo_read_action", { actionId })) as {
+        action: { reportRecovery: History["reportRecovery"] };
+      };
+    const result = await readAction();
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(20_000);
+    const recovery = result.action.reportRecovery;
+    expect(recovery.stoppedCount).toBe(ids.length);
+    expect(recovery.hasMoreStoppedItems).toBe(true);
+    expect(recovery.stoppedItems!.length).toBeGreaterThan(0);
+    const selected = (href: string) =>
+      new URL(href, "https://echo.invalid").searchParams.getAll("item");
+    expect(selected(recovery.restartPath!)).toEqual(ids.map((id) => `${resultId}/${id}`));
+    for (const entry of recovery.stoppedItems!) {
+      expect(selected(entry.restartPath)).toEqual([`${resultId}/${entry.itemId}`]);
+      if (entry.restartWithPrerequisitesPath)
+        expect(selected(entry.restartWithPrerequisitesPath)).toContain(
+          `${resultId}/${entry.itemId}`,
+        );
+    }
+
+    // Historical selections can recur after many restarts of the same work.
+    const saved = engine.store.actions.getAction(actionId)!;
+    engine.store.actions.updateAction("test", {
+      ...saved,
+      resolution: {
+        ...saved.resolution,
+        stopItems: Array.from({ length: 30 }, () => saved.resolution!.stopItems![0]!),
+      },
+    });
+    const large = await readAction();
+    expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(20_000);
+    expect(large.action).not.toHaveProperty("resolution.stopItems");
+    expect(large.action.reportRecovery).toMatchObject({
+      stopHistoryOmitted: true,
+      stoppedCount: ids.length,
+      restartPath: recovery.restartPath,
+    });
+    expect(large.action.reportRecovery.stoppedItems!.length).toBeGreaterThan(0);
   });
 
   it("projects server-derived prerequisiteState before includePending filtering, including exact step answers, delegation outcomes, and independent waiting/review flags", async () => {
@@ -995,6 +1183,9 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
     const fmtItem = byText("Which format should we use?");
     const routedActionId = telemetryItem.disposition?.reference as ActionId;
     const routed = engine.store.actions.getAction(routedActionId)!;
+    const runAfterChoice = () =>
+      inbox.operationSource(space.id, "fev_rich", byText("Run after format choice").id);
+    expect(runAfterChoice).toThrow(`/echo/actions/${routedActionId}`);
     const answers: Record<string, string> = {};
     for (const step of routed.steps) {
       answers[step.id] = step.question.includes("telemetry") ? "No" : "CSV";
@@ -1006,6 +1197,7 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
     db.prepare("UPDATE action_delivery SET state='completed' WHERE action_id=?").run(
       routedActionId,
     );
+    expect(runAfterChoice().itemId).toBe(byText("Run after format choice").id);
 
     // Seed two delegated child runs: one completed & handled (ready), one cancelled (stopped).
     const setupChild = (
@@ -1174,6 +1366,7 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
         ],
       },
       reportVersion: w1.reportVersion,
+      reportCommand: "stop",
     });
     await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.actionsResolve, {
       actionId: act2,
@@ -1250,6 +1443,29 @@ describe("WorkerInbox blocked decision source validation (#65, #66)", () => {
       stoppedIds: [prepareItem.id],
       hasWaiting: false,
       hasReview: true,
+    });
+
+    // The restart links shared by the coordinator must see these same live
+    // statuses, including the delivered answer and completed delegation.
+    const fmt = itemByText("Run after format choice").id;
+    const delegated = itemByText("Verify child export").id;
+    const mixed = itemByText("Publish after prepare and permissions").id;
+    await engine.handleRpc(ADMIN_USER, ECHO_RPC_METHODS.orchestratorControlReportItems, {
+      actionId: act1,
+      optionId: "hold",
+      spaceId: space.id,
+      operation: "stop",
+      resultId: "fev_rich",
+      revision: readRich().revision,
+      itemIds: [fmt, delegated, mixed],
+    });
+    const { reportRecovery } = inbox.reportStopHistory(engine.store.actions.getAction(act1)!);
+    const stopped = new Map(reportRecovery.stoppedItems!.map((item) => [item.itemId, item]));
+    expect(stopped.get(fmt)).not.toHaveProperty("prerequisites");
+    expect(stopped.get(delegated)).not.toHaveProperty("prerequisites");
+    expect(stopped.get(mixed)?.prerequisites).toEqual({
+      stoppedSameDecisionIds: [prepareItem.id],
+      hasOpenPrerequisite: true,
     });
   });
 });

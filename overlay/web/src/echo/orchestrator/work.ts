@@ -5,6 +5,7 @@ import {
   workerThreadTitle,
   type Action,
   type ActionId,
+  type ActionLocale,
   type Goal,
   type GoalCheck,
   type OrchestratorWork,
@@ -48,31 +49,32 @@ export function currentOwner(state: WorkState, row: Worker | WorkerResult) {
   );
 }
 
-export function reportOutcome(result: WorkerResult) {
+export function reportOutcome(result: WorkerResult, locale: ActionLocale = "en") {
+  const fr = locale === "fr";
   switch (result.nativeStatus) {
     case "cancelled":
-      return "Stopped";
+      return fr ? "Arrêté" : "Stopped";
     case "interrupted":
-      return "Interrupted";
+      return fr ? "Interrompu" : "Interrupted";
     case "rolled_back":
-      return "Rolled back";
+      return fr ? "Modifications annulées" : "Rolled back";
     case "timeout":
     case "timed_out":
-      return "Timed out";
+      return fr ? "Délai dépassé" : "Timed out";
     case "failed":
-      return "Failed";
+      return fr ? "Échec" : "Failed";
   }
   switch (result.outcome) {
     case "cancelled":
-      return "Stopped";
+      return fr ? "Arrêté" : "Stopped";
     case "failed":
-      return "Failed";
+      return fr ? "Échec" : "Failed";
     case "blocked":
-      return "Blocked";
+      return fr ? "Bloqué" : "Blocked";
     case "partial":
-      return "Partial result";
+      return fr ? "Résultat partiel" : "Partial result";
     default:
-      return "Reported";
+      return fr ? "Rapport reçu" : "Reported";
   }
 }
 
@@ -251,48 +253,55 @@ export function extractionOperationAction(state: WorkState, report: WorkerResult
   return action;
 }
 
-export function itemProgress(item: Item, action: Action | null) {
+export function itemProgress(item: Item, action: Action | null, locale: ActionLocale = "en") {
+  const fr = locale === "fr";
   switch (item.delivery) {
     case "saved":
-      return "Answer saved";
+      return fr ? "Réponse enregistrée" : "Answer saved";
     case "sending":
-      return "Sending follow-up";
+      return fr ? "Envoi du suivi" : "Sending follow-up";
     case "waiting":
-      return "Waiting for worker";
+      return fr ? "En attente de l’agent" : "Waiting for worker";
     case "completed":
-      return "Follow-up finished";
+      return fr ? "Suivi terminé" : "Follow-up finished";
     case "stopped":
-      return "Follow-up stopped";
+      return fr ? "Suivi arrêté" : "Follow-up stopped";
     case "needs_attention":
-      return "Follow-up needs attention";
+      return fr ? "Suivi à vérifier" : "Follow-up needs attention";
   }
-  if (action?.status === "open") return "Waiting on you";
-  if (action?.status === "snoozed") return "Snoozed";
+  if (action?.status === "open") return fr ? "En attente de votre réponse" : "Waiting on you";
+  if (action?.status === "snoozed") return fr ? "Reporté" : "Snoozed";
   if (item.canStop && item.disposition?.kind === "blocked" && action?.status === "resolved")
-    return "Still pending";
-  if (action?.status === "resolved") return "Answered";
-  if (action?.status === "dismissed") return "Dismissed";
+    return fr ? "Toujours en attente" : "Still pending";
+  if (action?.status === "resolved") return fr ? "Répondu" : "Answered";
+  if (action?.status === "dismissed") return fr ? "Écarté" : "Dismissed";
   switch (item.disposition?.kind) {
     case "waiting":
-      return "Waiting for a shared run";
+      return fr ? "En attente d’une exécution partagée" : "Waiting for a shared run";
     case "verification":
-      return "Proof recorded";
+      return fr ? "Preuve enregistrée" : "Proof recorded";
     case "action":
-      return "Decision linked";
+      return fr ? "Décision liée" : "Decision linked";
     case "blocked":
-      return "Blocked";
+      return fr ? "Bloqué" : "Blocked";
     case "delegated":
-      return "Assigned to worker";
+      return fr ? "Confié à un agent" : "Assigned to worker";
     case "deferred":
-      return "Deferred";
+      return fr ? "Différé" : "Deferred";
     case "extraction_error":
-      return "Dismissed as extraction error";
+      return fr ? "Écarté pour erreur de classement" : "Dismissed as extraction error";
     case "stopped":
-      return "Stopped";
+      return fr ? "Arrêté" : "Stopped";
     case "handled":
-      return "Reviewed";
+      return fr ? "Examiné" : "Reviewed";
     default:
-      return item.dependsOn?.length ? "Has prerequisites" : "Pending review";
+      return item.dependsOn?.length
+        ? fr
+          ? "Prérequis à satisfaire"
+          : "Has prerequisites"
+        : fr
+          ? "À examiner"
+          : "Pending review";
   }
 }
 

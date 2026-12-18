@@ -29,7 +29,17 @@ An Orchestrator can correct an open review when its scope changes. If Echo asks 
 
 When several linked checkouts match, compare the Project, machine and folder. Select one and choose **Continue**. Echo rechecks the target and the Space rules. Work can start immediately if those rules allow it. If approval is required, review the separate request before work starts. Cancel the selection if none of the checkouts is right.
 
-If Echo cannot find a usable target, follow the guidance for the missing link, connection, permission or automation limit. Reading a public issue does not establish permission to push changes to its repository.
+If a launch stops before dispatch, open its Action and check the request, repository and machine. Correct the missing link, connection, permission or limit, then choose **Check again**. This only inspects the target. Even with one match, you choose the verified checkout before Echo applies the Space rules. **Close without retrying** closes that launch request.
+
+## Review a public GitHub issue
+
+You can ask the Space Orchestrator to check a public GitHub release or prepare a bug report even when the linked Project is a different repository. Name the public repository explicitly. Echo uses anonymous lookups. Reading an issue gives Echo no permission to change the repository.
+
+1. Check the destination and look for duplicates, including closed issues. If a submission timed out, check GitHub for the existing issue before posting again.
+2. Review the draft for private information. Copy the title and body, open the blank GitHub form, and edit the text there. You decide whether to publish on GitHub.
+3. Paste the resulting issue URL back into the Action. Echo checks that the issue exists in the intended repository. If GitHub cannot be reached or limits requests, the receipt identifies the URL as confirmed by you alone.
+
+You can also choose **Do not publish** to close the draft. Closing the draft leaves any issue you already posted on GitHub unchanged.
 
 ## Answer a worker permission request
 
@@ -85,15 +95,19 @@ Choose **I’ll do it myself** when offered to keep the task in your hands. Comp
 
 ## Continue or stop linked work
 
-Choose an answer to see the linked tasks and blockers. **Continue without stopping** saves your answer and leaves the work eligible, even if you checked some boxes. A written reply also leaves work eligible. Echo sends the decision to the coordinator. Saving a decision does not mean the work has run.
+Choose an answer to see its effect on linked tasks and blockers. **Save answer only**, **Continue without stopping** and **Answer only · Keep reminders** all save your answer without stopping any items. A written reply also leaves work eligible. Reminders can still appear. Echo sends the decision to the coordinator. The saved answer does not confirm that work ran.
 
-If you want specific work to stop, check those items and choose **Review stops**. Read the answer and the list together before choosing **Save and stop**. Stopped items cannot run again until restarted, even if your answer says “Resume”. Running workers and Goal checks stay unchanged. Choose **Back** to edit your selection. If Echo cannot load the list, choose **Retry** before deciding what to stop.
+When an answer offers to stop follow-ups, check the items and choose **Review stops**. Review the answer, the list and the remaining work before choosing **Save and stop**. Older decisions can require a separate confirmation if the answer and the stop could conflict. Choose **Back** to edit your selection. If Echo cannot load the list, choose **Retry** before deciding what to stop.
+
+Stopping a follow-up prevents further reminders about it and pauses the work until you restart it. Running workers and Goal checks stay unchanged. When an answer requests a restart, Echo records your preference. Review and confirm the restart separately.
 
 If two tasks share a name, check the report beside each one in the preview. For example, stopping **Review links (Amber guide)** leaves **Review links (Indigo guide)** eligible. Expand the preview to see any follow-ups omitted from the summary.
 
 The receipt shows each accessible report, which follow-ups stopped with your answer and which changed later. For older answers, Echo may only know that an item stopped. If current details are unavailable, the saved answer stays visible.
 
 ### Restart stopped work
+
+You can ask the Orchestrator which items are still stopped. Its link opens the original decision with a proposed selection. Check the selection and any stopped prerequisites. Opening the link leaves work stopped.
 
 Open the saved decision under **Actions → By you** and choose **Report items and stop history**. Select the stopped tasks or blockers, including items from different linked reports. Choose **Review restart**, check the list, then confirm **Restart**. This puts just those items back in the queue for review. Your answer and stop history are preserved. Restarting does not replay a previous operation. If work might already have been published or sent, check for the existing result first.
 

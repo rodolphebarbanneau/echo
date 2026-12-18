@@ -2,11 +2,13 @@ import { useReportAccess } from "./recoverySubjects";
 import {
   ECHO_RPC_METHODS,
   PENDING_REPORT_PAGE_SIZE,
+  allowsReportStop,
   isReportDecision,
   type Action,
   type OrchestratorWork,
   type PendingReportCursor,
   type ReportItemSelection,
+  type ReportIntent,
 } from "@echo/contracts";
 import { ListChecksIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -50,6 +52,7 @@ import {
   type ReportCommit,
 } from "./reportItems";
 import { HostReportDecisionReceipt, PendingDecisionPreviewBlock } from "./ReportDecisionReceipt";
+import { ReportRestartReviewDialog, usePendingRestartReview } from "./ReportRestartReviewDialog";
 
 type Submit = (
   action: Action,
@@ -100,6 +103,7 @@ export function useHostReportDecision(
   canOperate: boolean,
   { action, disabled, submit, background = false, validateRule }: DecisionOptions,
 ) {
+  const fr = useActionDecisionLocale(action).locale === "fr";
   const archived =
     action?.spaceId && client.state.spaces.get(action.spaceId)?.status === "archived";
   const eligible = action && !background && !archived && isReportDecision(action) ? action : null;
@@ -119,6 +123,7 @@ export function useHostReportDecision(
       ? action
       : null;
   const [historyVersion, setHistoryVersion] = useState(0);
+  const historyButton = useRef<HTMLButtonElement>(null);
   const pending = eligible?.status === "open" && canOperate ? eligible : null;
   const connected = client.status === "connected" && !!client.activeHostEnvironmentId;
   const access = useReportAccess(client.state, connected ? pending : null);
@@ -182,7 +187,13 @@ export function useHostReportDecision(
         optionId: intent.optionId,
         ...(selection.length ? { stopItems: selection } : {}),
       },
-      { reportVersion: version, answerOnly: !implicit && selection.length === 0 },
+      {
+        reportVersion: version,
+        answerOnly: !implicit && selection.length === 0,
+        ...(!implicit && {
+          reportCommand: selection.length ? ("stop" as const) : ("answer" as const),
+        }),
+      },
     );
     if (request.current !== saving) return;
     if (saved) close();
@@ -217,6 +228,7 @@ export function useHostReportDecision(
     if (
       work &&
       fresh.echo.status === "connected" &&
+      !target.options.find((item) => item.id === optionId)?.reportIntent &&
       reportsForChoice(fresh.echo.state, target, work)?.length === 0
     ) {
       if (reason === "implicit-failed") return close();
@@ -261,6 +273,7 @@ export function useHostReportDecision(
     eligible?.status === "resolved" ? (
       <ReportHistory
         key={historyKey}
+        buttonRef={historyButton}
         client={client}
         action={eligible}
         canOperate={canOperate}
@@ -291,6 +304,7 @@ export function useHostReportDecision(
         action={ordinaryResolved}
         version={historyVersion}
         controls={history}
+        onReviewHere={() => historyButton.current?.click()}
       />
     ) : null,
     controls: recovery.active ? (
@@ -301,14 +315,16 @@ export function useHostReportDecision(
       )
     ) : readOnly ? (
       <p role="status" className="my-2 text-xs text-muted-foreground">
-        You need permission to operate this workspace to answer this Action.
+        {fr
+          ? "Vous devez avoir le droit d’agir dans cet espace de travail pour répondre."
+          : "You need permission to operate this workspace to answer this Action."}
       </p>
     ) : pending && option && current ? (
       current.phase === "submitting" ? null : current.phase === "checking" ? (
         <p role="status" className="my-2 text-xs text-muted-foreground">
-          Checking follow-ups…{" "}
+          {fr ? "Vérification des suivis…" : "Checking follow-ups…"}{" "}
           <Button size="xs" variant="outline" onClick={close}>
-            Cancel
+            {fr ? "Annuler" : "Cancel"}
           </Button>
         </p>
       ) : (
@@ -316,6 +332,7 @@ export function useHostReportDecision(
           key={key}
           action={pending}
           optionLabel={option.label}
+          reportIntent={option.reportIntent}
           reports={reports ?? []}
           disabled={disabled || current.phase === "saving" || client.status !== "connected"}
           saving={current.phase === "saving"}
@@ -348,13 +365,17 @@ export function ReportHistory({
   action,
   canOperate,
   onChanged,
+  buttonRef,
 }: {
   readonly client: ReportClient;
   readonly action: Action;
   readonly canOperate: boolean;
   readonly onChanged?: () => void;
+  readonly buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
+  const fr = useActionDecisionLocale(action).locale === "fr";
   const moved = !canLookupReportDecision(client.state, action);
+  const restartReview = usePendingRestartReview(action, client.activeHostEnvironmentId, moved);
   const [open, setOpen] = useState(false);
   // Null is linked history. For other work, keep only the boundaries, never
   // cached report content. Going back rechecks ownership and current revisions.
@@ -368,11 +389,15 @@ export function ReportHistory({
     setPages(null);
     setSelectedPendingId(undefined);
   }
-  const reports = useDecisionReports(client, open && !moved ? action : null, {
-    includePending: other,
-    pendingCursor: other ? pages.at(-1) : undefined,
-    selectedPendingId: other ? selectedPendingId : undefined,
-  });
+  const reports = useDecisionReports(
+    client,
+    (open || restartReview.open) && !moved ? action : null,
+    {
+      includePending: other,
+      pendingCursor: other ? pages.at(-1) : undefined,
+      selectedPendingId: other ? selectedPendingId : undefined,
+    },
+  );
   const next = reports.next;
   const optionId = action.resolution?.optionId;
   const option = action.options.find((item) => item.id === optionId);
@@ -422,12 +447,20 @@ export function ReportHistory({
         });
       }
       setSubmitted((count) => count + 1);
+      if (operation === "restart" && restartReview.open) restartReview.dismiss();
       onChanged?.();
       setPages(null);
       setSelectedPendingId(undefined);
       toastManager.add({
-        title:
-          operation === "restart"
+        title: fr
+          ? operation === "restart"
+            ? count === 1
+              ? "Élément remis dans la file"
+              : `${count} éléments remis dans la file`
+            : count === 1
+              ? "Élément arrêté"
+              : `${count} éléments arrêtés`
+          : operation === "restart"
             ? count === 1
               ? "Item returned to the queue"
               : `${count} items returned to the queue`
@@ -443,10 +476,16 @@ export function ReportHistory({
         count > 1 &&
         /unknown (?:echo )?rpc method|method not found/i.test(message);
       toastManager.add({
-        title: "Couldn't update report items",
+        title: fr
+          ? "Impossible de modifier les éléments du rapport"
+          : "Couldn't update report items",
         description: unsupported
-          ? "Update the workspace host to restart several items together. You can still restart one at a time."
-          : message,
+          ? fr
+            ? "Mettez à jour l’hôte pour relancer plusieurs éléments ensemble. Vous pouvez les relancer un par un."
+            : "Update the workspace host to restart several items together. You can still restart one at a time."
+          : fr
+            ? "Vérifiez votre accès et la liste actualisée avant de réessayer."
+            : message,
         type: "error",
       });
     } finally {
@@ -458,25 +497,33 @@ export function ReportHistory({
   if (moved)
     return (
       <p role="status" className="text-xs text-muted-foreground">
-        The original thread moved. Report controls are unavailable here.
+        {fr
+          ? "Le fil d’origine a été déplacé. Vous ne pouvez plus gérer ce rapport ici."
+          : "The original thread moved. Report controls are unavailable here."}
       </p>
     );
   return (
     <>
       <Button
+        ref={buttonRef}
         size="xs"
         variant="outline"
         className="my-2"
         disabled={busy}
         onClick={() => {
+          restartReview.dismiss();
           reports.reload();
           setOpen(true);
         }}
       >
         <ListChecksIcon className="size-3.5" />
         {action.resolution?.stopItems?.length
-          ? "Report items and stop history"
-          : "Manage report items"}
+          ? fr
+            ? "Éléments du rapport et historique des arrêts"
+            : "Report items and stop history"
+          : fr
+            ? "Gérer les éléments du rapport"
+            : "Manage report items"}
       </Button>
       {open && (
         <ReportItemsDialog
@@ -511,13 +558,59 @@ export function ReportHistory({
           onRestart={(selection) => void control("restart", selection)}
         />
       )}
+      {restartReview.open && !open && restartReview.active && (
+        <ReportRestartReviewDialog
+          key={JSON.stringify([submitted, canOperate, restartReview.active.requestKey])}
+          action={action}
+          optionLabel={option.label}
+          reports={visible}
+          request={restartReview.active}
+          canOperate={canOperate}
+          busy={busy}
+          loading={reports.loading}
+          retry={reports.error ? reports.retry : undefined}
+          close={restartReview.dismiss}
+          onOpenAllHistory={() => {
+            restartReview.dismiss();
+            reports.reload();
+            setOpen(true);
+          }}
+          onRestart={(selection) => void control("restart", selection)}
+        />
+      )}
     </>
   );
+}
+
+function describeReportChoice(history: boolean, intent: ReportIntent | undefined, fr: boolean) {
+  if (history)
+    return fr
+      ? "Choisissez les éléments à arrêter ou à remettre dans la file. Votre réponse enregistrée restera inchangée."
+      : "Select items to stop or return to the queue. Your saved answer stays the same.";
+  switch (intent) {
+    case "restart":
+      return fr
+        ? "Cette réponse demande une reprise. Aucun élément ne sera arrêté ni relancé ici. Confirmez la reprise dans la décision d’arrêt d’origine."
+        : "This reply requests a restart. Nothing will stop or restart here. Confirm the restart in the original stop decision.";
+    case "answer":
+      return fr
+        ? "Cette option enregistre uniquement votre réponse. Les rappels restent possibles."
+        : "This choice saves only your answer. Reminders are still possible.";
+    case "suppress_reminders":
+      return fr
+        ? "Pour éviter les rappels, Echo doit aussi arrêter le suivi des éléments sélectionnés. Ils resteront à l’arrêt jusqu’à votre demande de reprise. Sélectionnez-les et vérifiez les arrêts."
+        : "To prevent reminders, Echo must also stop the selected work until you restart it. Select the items, then review the stops.";
+    default:
+      return fr
+        ? "Sélectionnez les éléments à arrêter, puis vérifiez les arrêts. Si vous enregistrez seulement votre réponse, les rappels restent possibles."
+        : "Select items and choose Review stops. If you save only your answer, reminders are still possible.";
+  }
 }
 
 export function ReportItemsDialog({
   action,
   optionLabel,
+  reportIntent,
   reports,
   disabled,
   saving = false,
@@ -535,6 +628,7 @@ export function ReportItemsDialog({
 }: {
   readonly action: Action;
   readonly optionLabel: string;
+  readonly reportIntent?: ReportIntent | undefined;
   readonly reports: readonly DecisionReport[];
   readonly disabled: boolean;
   readonly saving?: boolean;
@@ -558,10 +652,14 @@ export function ReportItemsDialog({
   readonly onRestart?: (selection: readonly ReportItemSelection[]) => void;
 }) {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
-  const fr = useActionDecisionLocale(action).locale === "fr";
+  const { locale } = useActionDecisionLocale(action);
+  const fr = locale === "fr";
   const [operation, setOperation] = useState<"stop" | "restart">("stop");
   const selection = selectedItems(action, reports, checked, operation);
   const history = action.status === "resolved";
+  const allowStops = history || allowsReportStop(reportIntent);
+  const wantsStop = reportIntent === "stop" || reportIntent === "suppress_reminders";
+  const total = reports.reduce((sum, report) => sum + report.items.length, 0);
   const locked = disabled || loading || !!retry;
   const restart = operation === "restart";
   const keysFor = (eligible: typeof canStopItem) =>
@@ -573,7 +671,7 @@ export function ReportItemsDialog({
       ),
     );
   const restartable = history && onRestart ? keysFor(canRestartItem) : new Set<string>();
-  const available = restart ? restartable : keysFor(canStopItem);
+  const available = restart ? restartable : allowStops ? keysFor(canStopItem) : new Set<string>();
   function check(keys: ReadonlySet<string>, next = operation, keepVisible?: string) {
     setChecked(keys);
     setOperation(keys.size ? next : "stop");
@@ -592,6 +690,7 @@ export function ReportItemsDialog({
         reports,
         checked: retained,
         action,
+        locale,
         loading: !!loading,
         readFailed: !!retry,
         outdated,
@@ -619,20 +718,12 @@ export function ReportItemsDialog({
                   ? "Examiner les tâches liées"
                   : "Review linked work"}
           </DialogTitle>
-          <DialogDescription>
-            {fr
-              ? history
-                ? "Choisissez les éléments à arrêter ou à remettre dans la file. Votre réponse enregistrée restera inchangée."
-                : "« Continuer sans arrêter de tâche » enregistre uniquement votre réponse. Pour arrêter des tâches, sélectionnez-les, puis choisissez « Vérifier les arrêts »."
-              : history
-                ? "Select items to stop or return to the queue. Your saved answer stays the same."
-                : "Continue without stopping saves only your answer. To stop work, select items and choose Review stops."}
-          </DialogDescription>
+          <DialogDescription>{describeReportChoice(history, reportIntent, fr)}</DialogDescription>
         </DialogHeader>
         <DialogPanel className="[@media(max-height:420px)]:shrink-0">
           <div className="space-y-4 text-sm wrap-anywhere">
             {preview ? (
-              <PendingDecisionPreviewBlock ask={action.ask} preview={preview} />
+              <PendingDecisionPreviewBlock ask={action.ask} preview={preview} locale={locale} />
             ) : (
               <div className="border-l-2 border-border pl-3">
                 <p className="text-xs text-muted-foreground">{action.ask}</p>
@@ -646,42 +737,58 @@ export function ReportItemsDialog({
                 disabled={checked.size > 0 || disabled}
                 onClick={toggleOther}
               >
-                {other ? "Back to linked items" : "Show other pending items in this Space"}
+                {other
+                  ? fr
+                    ? "Retour aux éléments liés"
+                    : "Back to linked items"
+                  : fr
+                    ? "Voir les autres éléments en attente dans cet espace"
+                    : "Show other pending items in this Space"}
               </Button>
             )}
             {history && reports.length > 1 && (
               <p className="text-xs text-muted-foreground">
-                Stop items from one report at a time.
-                {restartable.size > 1 && " You can restart items from multiple reports together."}
+                {fr
+                  ? "Arrêtez les éléments d’un seul rapport à la fois."
+                  : "Stop items from one report at a time."}
+                {restartable.size > 1 &&
+                  (fr
+                    ? " Vous pouvez relancer ensemble les éléments de plusieurs rapports."
+                    : " You can restart items from multiple reports together.")}
               </p>
             )}
             {history && (checked.size > 0 || restartable.size > 1) && !locked && !outdated && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span role="status">
-                  {count} selected to {restart ? "restart" : "stop"}
+                  {fr
+                    ? `${count} à ${restart ? "relancer" : "arrêter"}`
+                    : `${count} selected to ${restart ? "restart" : "stop"}`}
                 </span>
                 {restartable.size > 1 && (!checked.size || restart) && count < restartable.size && (
                   <Button size="xs" variant="ghost" onClick={() => check(restartable, "restart")}>
-                    Select all stopped items
+                    {fr ? "Sélectionner tous les éléments arrêtés" : "Select all stopped items"}
                   </Button>
                 )}
                 {checked.size > 0 && (
                   <Button size="xs" variant="ghost" onClick={() => check(new Set())}>
-                    Clear selection
+                    {fr ? "Tout désélectionner" : "Clear selection"}
                   </Button>
                 )}
               </div>
             )}
             {paging?.olderHost && (
               <p role="status" className="text-xs text-muted-foreground">
-                This host shows up to {PENDING_REPORT_PAGE_SIZE} reports. Update the host to browse
-                older work.
+                {fr
+                  ? `Cet hôte affiche jusqu’à ${PENDING_REPORT_PAGE_SIZE} rapports. Mettez-le à jour pour consulter les plus anciens.`
+                  : `This host shows up to ${PENDING_REPORT_PAGE_SIZE} reports. Update the host to browse older work.`}
               </p>
             )}
             {!history && !loading && !retry && available.size > 0 && (
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span role="status" className="text-muted-foreground">
-                  {count} of {available.size} selected to stop
+                  {fr
+                    ? `${count} sur ${available.size} à arrêter`
+                    : `${count} of ${available.size} selected to stop`}
                 </span>
                 {available.size > 1 && !outdated && (
                   <Button
@@ -690,47 +797,70 @@ export function ReportItemsDialog({
                     disabled={locked}
                     onClick={() => check(count === available.size ? new Set() : available)}
                   >
-                    {count === available.size ? "Clear selection" : "Select all"}
+                    {count === available.size
+                      ? fr
+                        ? "Tout désélectionner"
+                        : "Clear selection"
+                      : fr
+                        ? "Tout sélectionner"
+                        : "Select all"}
                   </Button>
                 )}
               </div>
             )}
+            {!allowStops && !loading && !retry && total > 0 && (
+              <p role="status" className="text-xs text-muted-foreground">
+                {fr ? `Suivis laissés en attente · ${total}` : `Follow-ups left pending · ${total}`}
+              </p>
+            )}
             {loading ? (
-              <p role="status">Loading report items…</p>
+              <p role="status">{fr ? "Chargement des éléments…" : "Loading report items…"}</p>
             ) : retry ? (
               <p role="status">
-                Couldn't verify all follow-ups.{" "}
-                {allowUnchecked && "You can still save your answer without stopping any work. "}
+                {fr ? "Impossible de vérifier tous les suivis." : "Couldn't verify all follow-ups."}{" "}
+                {allowUnchecked &&
+                  (fr
+                    ? "Vous pouvez enregistrer votre réponse sans arrêter de tâche. "
+                    : "You can still save your answer without stopping any work. ")}
                 <Button
                   size="xs"
                   variant="outline"
                   disabled={saving || (!history && disabled)}
                   onClick={retry}
                 >
-                  Retry
+                  {fr ? "Réessayer" : "Retry"}
                 </Button>
               </p>
             ) : reports.length === 0 ? (
               <p role="status" className="text-muted-foreground">
                 {paging?.next
-                  ? "No items on this page are available. Check older reports."
+                  ? fr
+                    ? "Aucun élément disponible sur cette page. Consultez les rapports précédents."
+                    : "No items on this page are available. Check older reports."
                   : paging?.previous
-                    ? "No older items are still pending."
+                    ? fr
+                      ? "Aucun élément plus ancien en attente."
+                      : "No older items are still pending."
                     : other
-                      ? "No other pending items."
-                      : "No items are linked to this decision."}
+                      ? fr
+                        ? "Aucun autre élément en attente."
+                        : "No other pending items."
+                      : fr
+                        ? "Aucun élément lié à cette décision."
+                        : "No items are linked to this decision."}
               </p>
             ) : (
-              labelDecisionReports(reports).map(({ report, heading, time, items }) => (
+              labelDecisionReports(reports, locale).map(({ report, heading, time, items }) => (
                 <fieldset key={report.id} className="min-w-0 space-y-2 border-t border-border pt-2">
                   <legend className="mb-1 text-xs font-medium text-muted-foreground wrap-anywhere">
-                    {report.id === displacedId && "Selected on another page · "}
+                    {report.id === displacedId &&
+                      (fr ? "Sélection sur une autre page · " : "Selected on another page · ")}
                     {heading} · <time dateTime={report.completedAt}>{time}</time>
                   </legend>
                   {items.map(({ item, text, label }) => {
                     const key = reportItemKey(report, item);
                     const canRestart = restartable.has(key);
-                    const canStop = canStopItem(action, item);
+                    const canStop = allowStops && canStopItem(action, item);
                     const blocked =
                       history &&
                       checked.size > 0 &&
@@ -742,7 +872,9 @@ export function ReportItemsDialog({
                         <label className="flex items-start gap-2">
                           {(canStop || canRestart) && (
                             <Checkbox
-                              aria-label={canRestart ? `Restart ${label}` : label}
+                              aria-label={
+                                canRestart ? `${fr ? "Relancer" : "Restart"} ${label}` : label
+                              }
                               className="mt-0.5"
                               disabled={locked || blocked}
                               checked={checked.has(key)}
@@ -756,8 +888,23 @@ export function ReportItemsDialog({
                           )}
                           <span className="wrap-anywhere">
                             <span className="text-xs text-muted-foreground">
-                              {canRestart ? "Restart · " : history && canStop ? "Stop · " : ""}
-                              {item.kind === "task" ? "Task" : "Blocker"} ·{" "}
+                              {canRestart
+                                ? fr
+                                  ? "Relancer · "
+                                  : "Restart · "
+                                : history && canStop
+                                  ? fr
+                                    ? "Arrêter · "
+                                    : "Stop · "
+                                  : ""}
+                              {item.kind === "task"
+                                ? fr
+                                  ? "Tâche"
+                                  : "Task"
+                                : fr
+                                  ? "Blocage"
+                                  : "Blocker"}{" "}
+                              ·{" "}
                             </span>
                             {text}
                           </span>
@@ -766,16 +913,21 @@ export function ReportItemsDialog({
                           <p className="text-xs text-muted-foreground">
                             {item.disposition?.kind === "blocked" &&
                             item.disposition.reference !== action.id
-                              ? "Waiting on another Action"
+                              ? fr
+                                ? "En attente d’une autre décision"
+                                : "Waiting on another Action"
                               : ((!item.disposition
-                                  ? prerequisiteStatusLabel(itemPrerequisiteState(report, item))
-                                  : null) ?? itemProgress(item, null))}
+                                  ? prerequisiteStatusLabel(
+                                      itemPrerequisiteState(report, item),
+                                      locale,
+                                    )
+                                  : null) ?? itemProgress(item, null, locale))}
                           </p>
                         ) : history &&
                           canStop &&
                           !canRestart &&
                           (!item.disposition || item.disposition.kind === "deferred") &&
-                          prerequisiteStatusLabel(itemPrerequisiteState(report, item)) ? (
+                          prerequisiteStatusLabel(itemPrerequisiteState(report, item), locale) ? (
                           <p
                             className={
                               itemPrerequisiteState(report, item).status === "stopped"
@@ -783,7 +935,7 @@ export function ReportItemsDialog({
                                 : "text-xs text-muted-foreground"
                             }
                           >
-                            {prerequisiteStatusLabel(itemPrerequisiteState(report, item))}
+                            {prerequisiteStatusLabel(itemPrerequisiteState(report, item), locale)}
                           </p>
                         ) : null}
                         {item.userDecisions?.map((decision, decisionIndex, allDecisions) => {
@@ -801,8 +953,13 @@ export function ReportItemsDialog({
                               ])}
                               className="text-xs text-muted-foreground"
                             >
-                              {formatReportItemDecisionLabel(action, decision, hasPriorStop)} ·{" "}
-                              {decision.label} · <RelativeTime timestamp={decision.at} />
+                              {formatReportItemDecisionLabel(
+                                action,
+                                decision,
+                                hasPriorStop,
+                                locale,
+                              )}{" "}
+                              · {decision.label} · <RelativeTime timestamp={decision.at} />
                             </p>
                           );
                         })}
@@ -814,30 +971,40 @@ export function ReportItemsDialog({
             )}
             {!loading && !retry && outdated ? (
               <div role="alert" className="text-xs text-warning-foreground">
-                Some selected items changed. Review the current list before saving.{" "}
+                {fr
+                  ? "La sélection a changé. Vérifiez la liste actuelle avant d’enregistrer."
+                  : "Some selected items changed. Review the current list before saving."}{" "}
                 <Button
                   variant="outline"
                   size="xs"
                   disabled={locked}
                   onClick={() => check(retained, operation, displacedId)}
                 >
-                  Clear outdated checks
+                  {fr ? "Retirer les sélections périmées" : "Clear outdated checks"}
                 </Button>
               </div>
             ) : !loading && !retry && !selection ? (
               <p role="alert" className="text-xs text-warning-foreground">
                 {restart
-                  ? "Select up to 256 reports with 256 items each."
+                  ? fr
+                    ? "Sélectionnez au maximum 256 rapports de 256 éléments chacun."
+                    : "Select up to 256 reports with 256 items each."
                   : history
-                    ? "Select up to 256 items from one report at a time."
-                    : "Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By you."}
+                    ? fr
+                      ? "Sélectionnez au maximum 256 éléments d’un même rapport."
+                      : "Select up to 256 items from one report at a time."
+                    : fr
+                      ? "Sélectionnez au maximum 80 rapports de 256 éléments chacun. Gérez les autres dans l’historique des Actions."
+                      : "Choose up to 80 reports with 256 items each. You can manage the rest in Actions → By you."}
               </p>
             ) : (
               afterFailure &&
               !loading &&
               !retry && (
                 <p role="status" className="text-xs text-muted-foreground">
-                  Follow-ups refreshed. Review your selection before saving.
+                  {fr
+                    ? "Suivis actualisés. Vérifiez votre sélection avant d’enregistrer."
+                    : "Follow-ups refreshed. Review your selection before saving."}
                 </p>
               )
             )}
@@ -845,14 +1012,17 @@ export function ReportItemsDialog({
         </DialogPanel>
         <DialogFooter className="shrink-0">
           {paging && (paging.previous || paging.next) && (
-            <nav aria-label="Pending reports" className="mr-auto flex flex-wrap items-center gap-2">
+            <nav
+              aria-label={fr ? "Rapports en attente" : "Pending reports"}
+              className="mr-auto flex flex-wrap items-center gap-2"
+            >
               <Button
                 size="xs"
                 variant="outline"
                 disabled={!paging.previous || disabled || checked.size > 0}
                 onClick={paging.previous ?? undefined}
               >
-                Newer
+                {fr ? "Plus récents" : "Newer"}
               </Button>
               <span role="status" className="text-xs text-muted-foreground">
                 Page {paging.number}
@@ -863,7 +1033,7 @@ export function ReportItemsDialog({
                 disabled={!paging.next || locked || checked.size > 0}
                 onClick={paging.next ?? undefined}
               >
-                Older reports
+                {fr ? "Plus anciens" : "Older reports"}
               </Button>
             </nav>
           )}
@@ -874,7 +1044,7 @@ export function ReportItemsDialog({
               </Button>
             }
           />
-          {!locked && selection?.length && checked.size ? (
+          {allowStops && !locked && selection?.length && checked.size ? (
             <ConfirmReportChange
               action={action}
               key={JSON.stringify([operation, selection, optionLabel])}
@@ -883,12 +1053,23 @@ export function ReportItemsDialog({
               reports={reports}
               checked={checked}
               optionLabel={optionLabel}
+              reportIntent={reportIntent}
               confirm={() => (restart ? onRestart?.(selection) : onSubmit(selection))}
             />
           ) : null}
           {!history && (
             <Button disabled={!!locked && !allowUnchecked} onClick={() => onSubmit([])}>
-              {fr ? "Continuer sans arrêter de tâche" : "Continue without stopping"}
+              {wantsStop
+                ? fr
+                  ? "Répondre et garder les rappels"
+                  : "Answer only · Keep reminders"
+                : !allowStops
+                  ? fr
+                    ? "Enregistrer la réponse seule"
+                    : "Save answer only"
+                  : fr
+                    ? "Continuer sans arrêter de tâche"
+                    : "Continue without stopping"}
             </Button>
           )}
         </DialogFooter>

@@ -1,3 +1,6 @@
+import { LaunchRecovery } from "./LaunchRecovery";
+import { currentWorkers, WorkspaceDiagnostics } from "../settings/WorkspaceDiagnostics";
+import { diagnosticText } from "../settings/DiagnosticReport";
 import "../../index.css";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import { emptyEchoState, type EchoClientState } from "@echo/client/sync";
@@ -193,6 +196,10 @@ it("reads on choice, includes late siblings and requires explicit confirmation w
   await dialog.getByRole("button", { name: "Select all" }).click();
   await dialog.getByRole("checkbox", { name: first.id }).click();
   await dialog.getByRole("button", { name: "Review stops (1)" }).click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("checkbox", { name: /I want to stop/ })
+    .click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Save and stop 1 item" }).click();
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     review,
@@ -200,7 +207,7 @@ it("reads on choice, includes late siblings and requires explicit confirmation w
       optionId: "first",
       stopItems: [{ resultId: "Late task", revision: 1, itemIds: ["follow-up"] }],
     },
-    { reportVersion: "current", answerOnly: false },
+    { reportVersion: "current", answerOnly: false, reportCommand: "stop" },
   );
 });
 
@@ -233,6 +240,7 @@ it("keeps an independent continuation after checking all tasks and backing out o
   expect(confirm.getByRole("listitem").elements()).toHaveLength(2);
   await expect.element(confirm.getByRole("button", { name: "Back" })).toHaveFocus();
   const confirmButton = confirm.getByRole("button", { name: "Save and stop 2 items" });
+  await expect.element(confirmButton).toBeDisabled();
   await expect.element(confirmButton).toBeInViewport();
   expect(confirm.element().scrollWidth).toBeLessThanOrEqual(confirm.element().clientWidth);
   await page.viewport(640, 320);
@@ -244,7 +252,102 @@ it("keeps an independent continuation after checking all tasks and backing out o
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     action,
     { optionId: "first" },
-    { reportVersion: "current", answerOnly: true },
+    { reportVersion: "current", answerOnly: true, reportCommand: "answer" },
+  );
+});
+
+it("keeps all seven stops out of a restart choice and explains that a separate review is needed", async () => {
+  const { Picker, rpc, submit } = fixture();
+  const action: Action = {
+    ...review,
+    options: [{ id: "first", label: "Resume publishing", reportIntent: "restart" }],
+  };
+  rpc.mockResolvedValue({
+    reportVersion: "current",
+    results: Array.from({ length: 7 }, (_, i) => report(`Article ${i + 1}`)),
+  });
+  await using screen = await render(<Picker action={action} />);
+  await screen.getByRole("button", { name: "Choose" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText(/Nothing will stop or restart here/)).toBeVisible();
+  await expect.element(dialog.getByRole("checkbox")).not.toBeInTheDocument();
+  await expect.element(dialog.getByRole("button", { name: "Select all" })).not.toBeInTheDocument();
+  expect(submit).not.toHaveBeenCalled();
+  await dialog.getByRole("button", { name: "Save answer only" }).click();
+  expect(submit).toHaveBeenCalledExactlyOnceWith(
+    action,
+    { optionId: "first" },
+    {
+      reportVersion: "current",
+      answerOnly: true,
+      reportCommand: "answer",
+    },
+  );
+});
+
+it("explains the cost of suppressing reminders in French and stops only the confirmed selection", async () => {
+  const { Picker, rpc, submit } = fixture();
+  const action: Action = {
+    ...review,
+    ask: "Que souhaitez-vous faire des exemples dans ces rapports ?",
+    summary:
+      "Les quatre exemples de test restent en attente. Vous pouvez choisir les suivis à arrêter.",
+    options: [
+      {
+        id: "first",
+        label: "Éviter les rappels pour ces exemples",
+        reportIntent: "suppress_reminders",
+      },
+    ],
+  };
+  rpc.mockResolvedValue({
+    reportVersion: "current",
+    results: Array.from({ length: 4 }, (_, i) => report(`Exemple ${i + 1}`)),
+  });
+  await using screen = await render(<Picker action={action} />);
+  await screen.getByRole("button", { name: "Choose" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText(/Echo doit aussi arrêter le suivi/)).toBeVisible();
+  await expect
+    .element(dialog.getByRole("button", { name: "Répondre et garder les rappels" }))
+    .toBeVisible();
+  await dialog.getByRole("checkbox", { name: "Exemple 3" }).click();
+  await dialog.getByRole("button", { name: "Vérifier les arrêts (1)" }).click();
+  const confirm = page.getByRole("alertdialog");
+  await expect.element(confirm.getByText(/Suivis laissés en attente · 3/)).toBeVisible();
+  expect(submit).not.toHaveBeenCalled();
+  await confirm.getByRole("button", { name: "Enregistrer et arrêter 1 élément" }).click();
+  expect(submit).toHaveBeenCalledExactlyOnceWith(
+    action,
+    {
+      optionId: "first",
+      stopItems: [{ resultId: "Exemple 3", revision: 1, itemIds: ["follow-up"] }],
+    },
+    { reportVersion: "current", answerOnly: false, reportCommand: "stop" },
+  );
+});
+
+it("never implicitly saves a stop request with an empty list", async () => {
+  const { Picker, rpc, submit } = fixture();
+  const action: Action = {
+    ...review,
+    options: [{ id: "first", label: "Stop following the examples", reportIntent: "stop" }],
+  };
+  rpc.mockResolvedValue({ reportVersion: "empty", reportItemCount: 0, results: [] });
+  await using screen = await render(<Picker action={action} />);
+  await screen.getByRole("button", { name: "Choose" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText("No items are linked to this decision.")).toBeVisible();
+  expect(submit).not.toHaveBeenCalled();
+  await dialog.getByRole("button", { name: "Answer only · Keep reminders" }).click();
+  expect(submit).toHaveBeenCalledExactlyOnceWith(
+    action,
+    { optionId: "first" },
+    {
+      reportVersion: "empty",
+      answerOnly: true,
+      reportCommand: "answer",
+    },
   );
 });
 
@@ -271,7 +374,7 @@ it("checks an empty response at commit, then presents new work if the host repor
   expect(submit).toHaveBeenLastCalledWith(
     review,
     { optionId: "first" },
-    { reportVersion: "updated", answerOnly: true },
+    { reportVersion: "updated", answerOnly: true, reportCommand: "answer" },
   );
 });
 
@@ -297,7 +400,7 @@ it("offers retry for failed and incomplete lookups and never interprets either a
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     review,
     { optionId: "first" },
-    { reportVersion: "missing-owner", answerOnly: true },
+    { reportVersion: "missing-owner", answerOnly: true, reportCommand: "answer" },
   );
 });
 
@@ -317,7 +420,7 @@ it("offers an explicit answer without a version only when the report read failed
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     review,
     { optionId: "first" },
-    { reportVersion: undefined, answerOnly: true },
+    { reportVersion: undefined, answerOnly: true, reportCommand: "answer" },
   );
 });
 
@@ -468,12 +571,20 @@ it("validates a blank rule before collecting checks and preserves unchanged sele
   await save.click();
   await page
     .getByRole("alertdialog")
+    .getByRole("checkbox", { name: /I want to stop/ })
+    .click();
+  await page
+    .getByRole("alertdialog")
     .getByRole("button", { name: "Save and stop 2 items" })
     .click();
   await expect.element(dialog.getByText(/Follow-ups refreshed/)).toBeVisible();
   await expect.element(dialog.getByRole("checkbox", { name: first.id })).toBeChecked();
   await expect.element(dialog.getByRole("checkbox", { name: edited.id })).toBeChecked();
   await save.click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("checkbox", { name: /I want to stop/ })
+    .click();
   await page
     .getByRole("alertdialog")
     .getByRole("button", { name: "Save and stop 2 items" })
@@ -484,6 +595,10 @@ it("validates a blank rule before collecting checks and preserves unchanged sele
   await expect.element(stopOne).not.toBeInTheDocument();
   await dialog.getByRole("button", { name: "Clear outdated checks" }).click();
   await stopOne.click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("checkbox", { name: /I want to stop/ })
+    .click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Save and stop 1 item" }).click();
   expect(submit).toHaveBeenLastCalledWith(
     review,
@@ -491,7 +606,7 @@ it("validates a blank rule before collecting checks and preserves unchanged sele
       optionId: "first",
       stopItems: [{ resultId: first.id, revision: 1, itemIds: ["follow-up"] }],
     },
-    { reportVersion: "updated", answerOnly: false },
+    { reportVersion: "updated", answerOnly: false, reportCommand: "stop" },
   );
 });
 
@@ -517,7 +632,7 @@ it("accepts a suggested rule and the keyboard path without silently stopping ite
   expect(submit).toHaveBeenCalledExactlyOnceWith(
     action,
     { optionId: "first" },
-    { reportVersion: "v1", answerOnly: true },
+    { reportVersion: "v1", answerOnly: true, reportCommand: "answer" },
   );
 });
 
@@ -666,6 +781,150 @@ function EchoSurfaceProvider({
     </EchoContext>
   );
 }
+
+it("keeps local reporting available through a disconnect and drops stale capability grants", async () => {
+  const worker = "env_w" as EnvironmentId;
+  const { state } = createEchoSurfaceContext({
+    actions: [],
+    configureState: (state) => ({
+      ...state,
+      environments: new Map([
+        [
+          worker,
+          {
+            environmentId: worker,
+            role: "worker",
+            name: "Private laptop",
+            endpointUrl: "http://localhost",
+            sessionSecretRef: "hidden",
+            status: "connected",
+            scopes: [AuthOrchestrationReadScope],
+            t3Version: null,
+            capabilities: [],
+            versionWarning: null,
+            lastSeenAt: null,
+          },
+        ],
+      ]),
+    }),
+  });
+  expect(currentWorkers(state, true)).toEqual([
+    {
+      environmentId: worker,
+      name: "Private laptop",
+      online: true,
+      inspect: true,
+      operate: false,
+      write: false,
+    },
+  ]);
+  expect(currentWorkers(state, false)).toEqual([]);
+  expect(currentWorkers({ ...state, status: "disconnected" }, true)).toEqual([]);
+  expect(currentWorkers({ ...state, otherWorkspaceHosts: new Set([worker]) }, true)).toEqual([]);
+  const ctx = createEchoSurfaceContext({
+    actions: [],
+    status: "disconnected",
+    configureState: () => ({ ...state, status: "disconnected" }),
+  });
+  await using screen = await render(
+    <EchoSurfaceProvider value={ctx}>
+      <WorkspaceDiagnostics fr />
+    </EchoSurfaceProvider>,
+  );
+  await screen.getByText("Connexion et autorisations").click();
+  await expect.element(screen.getByText(/Autorisations indisponibles/)).toBeVisible();
+  await screen.getByText("Signaler un problème avec Echo").click();
+  await expect.element(screen.getByText(/Étapes pour reproduire/)).toBeVisible();
+  await expect.element(screen.getByText("Private laptop")).not.toBeInTheDocument();
+  expect(ctx.rpc).not.toHaveBeenCalled();
+  await expect
+    .element(screen.getByText(/Connexion à l’espace de travail non établie/))
+    .toBeVisible();
+
+  const active = createEchoSurfaceContext({ actions: [] });
+  await screen.rerender(
+    <EchoSurfaceProvider value={active}>
+      <WorkspaceDiagnostics fr selectedId="another-workspace" />
+    </EchoSurfaceProvider>,
+  );
+  await expect.element(screen.getByText(/Ouvrez cet espace de travail/)).toBeVisible();
+  const local = screen.getByText(/Étapes pour reproduire/);
+  await expect.element(local).toBeVisible();
+  expect(local.element().textContent).not.toMatch(
+    /Espace de travail connecté|Connexion à l’espace de travail non établie/,
+  );
+  expect(active.rpc).not.toHaveBeenCalled();
+});
+
+it("rechecks a launch without submitting a choice and never exports private context", async () => {
+  const guide = makeGuideAction("check-project", {
+    source: "engine",
+    kind: "failed",
+    dedupeKey: "launch-guide:team:unverified:check:eff_demo",
+    sourceRef: "unverified",
+    ask: "Vérifier le projet",
+    summary: "Vérification en attente.",
+    options: [{ id: "dismiss", label: "Fermer" }],
+  });
+  const rpc = vi.fn().mockResolvedValue({
+    request: "Rechercher les doublons",
+    repository: "github.com/PRIVATE/repo",
+    machines: ["My private desktop"],
+    projects: ["Customer"],
+    candidateCount: 1,
+    diagnostic: "git_index_locked",
+    durationMs: 741,
+    checkedAt: GUIDE_CREATED_AT,
+  });
+  const mutate = vi.fn().mockResolvedValue({ ready: false });
+  const surface = (allowed: boolean) => (
+    <EchoSurfaceProvider value={createEchoSurfaceContext({ actions: [guide], rpc, mutate })}>
+      <LaunchRecovery action={guide} fr canOperate={allowed} paused={false} />
+    </EchoSurfaceProvider>
+  );
+  await using screen = await render(surface(true));
+  await expect.element(screen.getByText("Rechercher les doublons")).toBeVisible();
+  expect(mutate).not.toHaveBeenCalled();
+  await screen.getByText("Signaler un problème avec Echo").click();
+  const report = screen.getByText(/git_index_locked/);
+  await expect.element(report).toBeVisible();
+  const text = report.element().textContent;
+  expect(text).not.toMatch(/PRIVATE|Customer|private desktop|doublons/);
+  expect(text).toContain("Durée du contrôle · 741 ms");
+  const files: HTMLAnchorElement[] = [];
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    files.push(this);
+  });
+  try {
+    await screen.getByRole("button", { name: "Télécharger le rapport Markdown" }).click();
+    expect(download).toHaveBeenCalledOnce();
+    const file = files[0]!;
+    expect(file.download).toBe("echo-diagnostic.md");
+    expect(file.href).toMatch(/^blob:/);
+    expect(await (await fetch(file.href)).text()).toBe(text + "\n");
+  } finally {
+    download.mockRestore();
+  }
+  expect(
+    diagnosticText(false, "hostname", "Windows", {
+      blocker: "my-leaked-log",
+      diagnostic: undefined,
+      durationMs: -1,
+    }),
+  ).not.toMatch(/hostname|my-leaked-log|Check duration/);
+  await screen.getByRole("button", { name: "Vérifier à nouveau" }).click();
+  await expect.element(screen.getByText(/Le lancement reste bloqué/)).toBeVisible();
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(ECHO_RPC_METHODS.actionsRecheckLaunch, {
+    actionId: guide.id,
+  });
+  await screen.rerender(surface(false));
+  await expect.element(screen.getByText("Rechercher les doublons")).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Vérifier à nouveau" }))
+    .not.toBeInTheDocument();
+});
 
 it("shows only the current source task in approval detail and drops it on reassignment", async () => {
   const approval = makeGuideAction("launch-approval", {
@@ -935,6 +1194,10 @@ it.each([
         `If you confirm the stop, “${chosen.label}” cannot run until restarted. Leave “${other.label}” eligible.`,
       );
     await dialog.getByRole("button", { name: "Review stops (1)" }).click();
+    await page
+      .getByRole("alertdialog")
+      .getByRole("checkbox", { name: /I want to stop/ })
+      .click();
     await page
       .getByRole("alertdialog")
       .getByRole("button", { name: "Save and stop 1 item" })
@@ -1905,6 +2168,8 @@ it("warns on split-decision partial restart and refreshes receipt prerequisite s
   await dialog.getByText("Close", { exact: true }).click();
 
   // Receipt keeps "Restarted later" and shows the stopped prerequisite separately.
+  await expect.element(screen.getByText("Prepare an export")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Review prerequisite" })).toBeVisible();
   await expect.element(screen.getByText(/Restarted later/)).toBeVisible();
   await expect
     .element(screen.getByText(/Current status: Blocked by a stopped prerequisite/))

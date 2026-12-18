@@ -1,30 +1,47 @@
 import { useOrderedActions } from "../sidebar/useSidebarOutline";
 import type { MouseEvent } from "react";
 import { toastManager } from "../t3";
-import type { Action, ActionId, SpaceId } from "@echo/contracts";
+import { resolveActionLocale, type Action, type ActionId, type SpaceId } from "@echo/contracts";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
-import { useEcho } from "../EchoProvider";
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { useEcho, useOptionalEcho } from "../EchoProvider";
 import { useOrchestratorPanelStore } from "../stores/orchestratorPanelStore";
 import { extractThreadRouteRef } from "../sidebar/scope";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { boardDestination, resolveEchoRouteTarget } from "../routes/echoRoutes";
 import { useOrbitLayoutStore } from "../stores/useOrbitLayoutStore";
+import { detectSpaceConversationLocale } from "./actionLocale";
+import { useRecoveryLanguage } from "./recoverySubjects";
 import { canBeginAction, getNextActionAfterRemoval, type SnoozePreset } from "./ActionView.logic";
 import {
   actionOriginForLink,
   conversationReturn,
+  createReportRestartReview,
+  isEligibleReportRestartAction,
+  parseConversationActionHref,
   readActionEntry,
+  readActiveReportRestartReview,
   resolveConversationActionTarget,
   selectActionQueue,
   sourceEntry,
+  stampReportRestartReview,
   stepsToOrigin,
   type ActionCollection,
   type ActionEntry,
   type ActionOrigin,
+  type ActiveReportRestartReview,
+  type ReportRestartReviewIntent,
 } from "./actionOrigin";
 
-export { resolveConversationActionTarget };
+export { createReportRestartReview, resolveConversationActionTarget };
+export type { ActiveReportRestartReview, ReportRestartReviewIntent };
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -36,6 +53,27 @@ export function useActionOrigin(): ActionOrigin | null {
   const { activeHostEnvironmentId } = useEcho();
   const entry = readActionEntry(useLocation());
   return entry && entry.origin.masterId === activeHostEnvironmentId ? entry.origin : null;
+}
+
+/** Read a validated restart-review deep-link request for `actionId` on the active host.
+ * Safe when rendered outside EchoProvider or RouterProvider (returns null). */
+export function useActionReportReview(
+  actionId: ActionId | null | undefined,
+  activeHostEnvironmentId?: string | null,
+): ActiveReportRestartReview | null {
+  const echo = useOptionalEcho();
+  const hostId =
+    activeHostEnvironmentId !== undefined
+      ? activeHostEnvironmentId
+      : (echo?.activeHostEnvironmentId ?? null);
+  const router = useRouter({ warn: false });
+  const location = useSyncExternalStore(
+    (notify) => (router ? router.subscribe("onResolved", notify) : () => {}),
+    () => router?.state.location ?? null,
+    () => null,
+  );
+  if (!actionId || !location) return null;
+  return readActiveReportRestartReview(location, actionId, hostId);
 }
 
 function useSourceClusters(origin: ActionOrigin) {
@@ -68,14 +106,20 @@ export function useOpenActionQueue(spaceId: SpaceId | null) {
 
 export function useNavigateAction() {
   const navigate = useNavigate();
-  return (id: ActionId, origin: ActionOrigin, replace = false) => {
+  return (
+    id: ActionId,
+    origin: ActionOrigin,
+    replace = false,
+    reportReview?: ReportRestartReviewIntent | null,
+  ) => {
+    const entry: ActionEntry = reportReview ? { id, origin, reportReview } : { id, origin };
     void navigate({
       to:
         origin.presentation === "orbit"
           ? "/echo/orbit/actions/$actionId"
           : "/echo/actions/$actionId",
       params: { actionId: id },
-      state: { echoAction: { id, origin } },
+      state: { echoAction: entry },
       replace,
     });
   };
@@ -99,6 +143,7 @@ export function useOpenAction() {
       readonly fromPanel?: boolean;
       readonly conversationSpaceId?: SpaceId | null;
       readonly presentation?: ActionOrigin["presentation"];
+      readonly reportReview?: ReportRestartReviewIntent | null;
     },
   ) => {
     const source = router.state.location;
@@ -113,21 +158,26 @@ export function useOpenAction() {
       options.fromPanel && route?.kind === "orchestrator"
         ? useOrchestratorPanelStore.getState().panelsByScope[options.spaceId ?? "root"]
         : null;
-    go(id, {
-      spaceId: board ? board.origin.spaceId : options.spaceId,
-      masterId: activeHostEnvironmentId,
-      collection:
-        action && action.status !== "open"
-          ? { kind: "history" }
-          : (options.collection ?? board?.origin.collection ?? { kind: "workspace" }),
-      presentation: options.presentation ?? (route?.kind === "orbit" ? "orbit" : "standard"),
-      returnTo:
-        target && panel
-          ? { ...target, panel: { actionId: id, filter: panel.actionsFilter } }
-          : target && options.conversationSpaceId !== undefined
-            ? { ...target, conversationSpaceId: options.conversationSpaceId }
-            : target,
-    });
+    go(
+      id,
+      {
+        spaceId: board ? board.origin.spaceId : options.spaceId,
+        masterId: activeHostEnvironmentId,
+        collection:
+          action && action.status !== "open"
+            ? { kind: "history" }
+            : (options.collection ?? board?.origin.collection ?? { kind: "workspace" }),
+        presentation: options.presentation ?? (route?.kind === "orbit" ? "orbit" : "standard"),
+        returnTo:
+          target && panel
+            ? { ...target, panel: { actionId: id, filter: panel.actionsFilter } }
+            : target && options.conversationSpaceId !== undefined
+              ? { ...target, conversationSpaceId: options.conversationSpaceId }
+              : target,
+      },
+      false,
+      options.reportReview,
+    );
   };
 }
 
@@ -135,37 +185,45 @@ export function useOpenAction() {
 // canonical Action links inside Echo, including hash-based desktop routes.
 export function useConversationActionLink(spaceId: SpaceId | null) {
   const { state, getState } = useEcho();
+  const appLanguage = useRecoveryLanguage();
   const router = useRouter();
   const openAction = useOpenAction();
   return (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
     const link = event.target.closest("a[href]");
     if (!link || !event.currentTarget.contains(link)) return;
-    const match = /^\/echo\/(?:orbit\/)?actions\/([^/?#]+)$/u.exec(link.getAttribute("href") ?? "");
-    if (!match) return;
+    const parsed = parseConversationActionHref(link.getAttribute("href") ?? "");
+    if (!parsed) return;
     event.preventDefault();
     event.stopPropagation();
-    let actionId: ActionId | null = null;
-    try {
-      const decoded = decodeURIComponent(match[1]!);
-      if (decoded) actionId = decoded as ActionId;
-    } catch {
-      actionId = null;
-    }
     const route = resolveEchoRouteTarget(router.state.location.pathname);
     const routeSpaceId = route && "spaceId" in route ? (route.spaceId ?? null) : null;
     const effectiveScope = spaceId ?? routeSpaceId;
-    const target = actionId
-      ? resolveConversationActionTarget(getState?.() ?? state, effectiveScope, actionId)
-      : null;
+    const liveState = getState?.() ?? state;
+    const target = resolveConversationActionTarget(liveState, effectiveScope, parsed.actionId);
     if (!target) {
+      const locale = resolveActionLocale({
+        conversationLocale: detectSpaceConversationLocale(liveState, effectiveScope),
+        appLanguage,
+      });
       toastManager.add({
         type: "error",
-        title: "This decision is unavailable in this conversation.",
+        title:
+          locale === "fr"
+            ? "Cette décision n’est pas disponible dans cette conversation."
+            : "This decision is unavailable in this conversation.",
       });
       return;
     }
-    openAction(target.action.id, { spaceId: target.spaceId, conversationSpaceId: effectiveScope });
+    const reportReview =
+      parsed.reportReview && isEligibleReportRestartAction(target.action)
+        ? stampReportRestartReview(parsed.reportReview)
+        : undefined;
+    openAction(target.action.id, {
+      spaceId: target.spaceId,
+      conversationSpaceId: effectiveScope,
+      ...(reportReview ? { reportReview } : {}),
+    });
   };
 }
 

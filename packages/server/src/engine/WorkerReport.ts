@@ -27,6 +27,7 @@ import {
   explicitDecisionRequest,
   isCompletionStatement,
   isDraftContext,
+  isForecastHeader,
   isNavigationContext,
   isNegatedBlocker,
   isNonOperationalTableHeader,
@@ -36,7 +37,6 @@ import {
   isOwnerReturnQuestion,
   isPostCompletionOffer,
   isReportedCopy,
-  isScheduleHeader,
   isSimulatedOrRubricContext,
   isUiControlLabel,
   matchOwnerReturnPrefix,
@@ -122,6 +122,63 @@ function clean(value: unknown, limit = 520) {
     : "";
 }
 
+/**
+ * Truncate a worker report summary preview to at most `limit` UTF-16 code units
+ * without splitting surrogate pairs or cutting mid-word when a sentence or word
+ * boundary is available, signaling any shortening with an ellipsis.
+ */
+export function cleanSummary(value: unknown, limit = 550): string {
+  if (typeof value !== "string") return "";
+  const normalized = redactCredentials(value).replace(/\s+/gu, " ").trim();
+  if (!normalized || normalized.length <= limit) return normalized;
+  if (limit <= 1) return cutUtf16Safe("…", limit);
+
+  const marker = " …";
+  const budget = limit - marker.length;
+  if (budget <= 0) return cutUtf16Safe("…", limit);
+
+  const head = cutUtf16Safe(normalized, budget);
+  const nextChar = normalized[head.length];
+
+  // 1. Prefer a complete sentence boundary in the latter half of the preview.
+  let sentenceEnd = -1;
+  const minSentence = Math.floor(budget * 0.5);
+  for (const match of head.matchAll(/[.!?](?:["”»)\]]+)?(?=\s|$)/gu)) {
+    const end = match.index + match[0].length;
+    if (end < head.length || !nextChar || /\s/u.test(nextChar)) {
+      sentenceEnd = end;
+    }
+  }
+  if (sentenceEnd >= minSentence) {
+    const slice = head.slice(0, sentenceEnd).trimEnd();
+    return slice.endsWith("…") ? slice : `${slice}${marker}`;
+  }
+
+  // 2. Otherwise snap to a word boundary when one exists without dropping too much text.
+  let wordEnd = -1;
+  if (!nextChar || /\s/u.test(nextChar)) {
+    wordEnd = head.length;
+  } else {
+    const lastSpace = head.lastIndexOf(" ");
+    if (lastSpace > 0 && (budget - lastSpace <= 80 || lastSpace >= Math.floor(budget * 0.5))) {
+      wordEnd = lastSpace;
+    }
+  }
+  if (wordEnd > 0) {
+    const trimmed = head
+      .slice(0, wordEnd)
+      .replace(/[\s,:;·\u2013\u2014-]+$/u, "")
+      .trimEnd();
+    if (trimmed) {
+      return trimmed.endsWith("…") ? trimmed : `${trimmed}${marker}`;
+    }
+  }
+
+  // 3. Fallback for unspaced runs (identifiers, emoji, CJK): UTF-16 safe cut + ellipsis.
+  const fallback = cutUtf16Safe(normalized, limit - 1);
+  return fallback.endsWith("…") ? fallback : `${fallback}…`;
+}
+
 export function itemKey(kind: ReportItem["kind"], text: string, options: readonly string[] = []) {
   const normalize = (s: string) =>
     s
@@ -150,7 +207,7 @@ export interface ProseLine {
   readonly raw: string;
   readonly offset: number;
   readonly todo: boolean;
-  readonly tableBlocker?: boolean;
+  readonly explicitBlocker?: boolean;
   readonly postCompletion?: boolean;
 }
 
@@ -172,12 +229,21 @@ const finishedObservation =
   /^(?:tests?|checks?|reviews?|build|run|deploy(?:ment)?|mise à jour|revue) (?:has |have |is |are )?(?:passed|succeeded|completed|finished|done|terminée?s?|réussie?s?)[.!]?$/iu;
 // splitSentences retains punctuation, including the French space before a
 // semicolon. The resolution may be part of the same fragment or the next one.
-const historicalBlockerPrefix =
-  /^(?:(?:was|were)\s+blocked|(?:était|étaient)\s+bloquée?s?|blocked|bloquée?s?)\s+(?:yesterday|previously|earlier(?:\s+(?:today|this\s+(?:morning|afternoon|evening|week|month)))?|last\s+(?:night|week|month|sprint|release|(?:mon|tues|wednes|thurs|fri|satur|sun)day)|on\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day|\d+\s+(?:hours?|days?|weeks?)\s+ago|hier(?:\s+(?:matin|soir))?|avant[- ]hier|auparavant|précédemment|plus\s+tôt|(?:la\s+semaine|le\s+mois|la\s+nuit)\s+derni(?:ère|er)|(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+dernier|il\s+y\s+a\s+\d+\s+(?:heures?|jours?|semaines?))(?![\p{L}\p{N}])/iu;
-const resolution =
-  /^(?:(?:now|depuis|désormais)\s+)?(?:fixed|resolved|cleared|résolue?s?|corrigée?s?)(?:\s+(?:today|this (?:morning|afternoon|evening)|aujourd['’]hui|ce (?:matin|soir)|(?:by|par) [^,.;!?]{1,80}))?\s*[.!;]?$/iu;
-const resolutionLead =
-  /^(?:(?:now|depuis|désormais)\s+)?(?:fixed|resolved|cleared|résolue?s?|corrigée?s?)(?:\s+(?:today|this (?:morning|afternoon|evening)|aujourd['’]hui|ce (?:matin|soir)|(?:by|par) [^,.;!?]{1,80}))?(?:,\s*(?:(?:and|et|but|mais)\s+)?|\s+(?:and|et|but|mais)\s+)/iu;
+const incidentPredicate =
+  /(?:(?:(?:(?:the|le|la|les)\s+|l['’])?[\p{L}\p{N}-]+\s+)?(?:(?:was|were)\s+blocked|(?:était|étaient)\s+bloquée?s?)|blocked|bloquée?s?)/iu;
+const incidentTime =
+  /(?:(?:since|depuis)\s+)?(?:yesterday|previously|earlier(?:\s+(?:today|this\s+(?:morning|afternoon|evening|week|month)))?|last\s+(?:night|week|month|sprint|release|(?:mon|tues|wednes|thurs|fri|satur|sun)day)|on\s+(?:mon|tues|wednes|thurs|fri|satur|sun)day|\d+\s+(?:hours?|days?|weeks?)\s+ago|this\s+(?:morning|afternoon|evening)|ce\s+(?:matin|soir)|hier(?:\s+(?:matin|soir))?|avant[- ]hier|auparavant|précédemment|plus\s+tôt|(?:la\s+semaine|le\s+mois|la\s+nuit)\s+derni(?:ère|er)|(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+dernier|il\s+y\s+a\s+\d+\s+(?:heures?|jours?|semaines?))/iu;
+const historicalBlockerPrefix = new RegExp(
+  `^(?:${incidentPredicate.source}\\s+${incidentTime.source}|${incidentTime.source},?\\s+${incidentPredicate.source})(?![\\p{L}\\p{N}])`,
+  "iu",
+);
+const resolvedStatus =
+  /^(?:(?:now|depuis|désormais)\s+)?(?:fixed|resolved|cleared|résolue?s?|corrigée?s?)(?:\s+(?:today|depuis|since|this (?:morning|afternoon|evening)|aujourd['’]hui|ce (?:matin|soir)|(?:by|par) [^,.;!?]{1,80}))?/iu;
+const resolution = new RegExp(resolvedStatus.source + /\s*[.!;]?$/.source, "iu");
+const resolutionLead = new RegExp(
+  resolvedStatus.source + /(?:,\s*(?:(?:and|et|but|mais)\s+)?|\s+(?:and|et|but|mais)\s+)/.source,
+  "iu",
+);
 const resolvedFollowUp =
   /^(?:(?:(?:is|are|now)\s+)?(?:ready|clear|ok|green|done|passing|verified|complete(?:d)?|finished|live|online)(?:\s+(?:for|to)\s+[^,.;!?]{1,60})?|(?:(?:est|sont|désormais|maintenant)\s+)?(?:pr[êe]te?s?|ok|vert(?:e?s?)?|terminée?s?|vérifiée?s?|en\s+ligne)(?:\s+(?:pour|à)\s+[^,.;!?]{1,60})?)\s*[.!;]?$/iu;
 const currentDependency =
@@ -222,7 +288,7 @@ function rawOffsetForStripped(raw: string, strippedIndex: number): number {
 
 // Keep compound historical causes such as "by CI and DNS" or "by CI, DNS," intact,
 // while splitting before a joined resolution or current predicate ("and still blocked today").
-function parseHistoricalBlocker(sentence: string): { tail: string } | null {
+function parseHistoricalBlocker(sentence: string) {
   const prefix = historicalBlockerPrefix.exec(sentence);
   if (!prefix) return null;
   const index = prefix[0].length;
@@ -261,6 +327,12 @@ function parseHistoricalBlocker(sentence: string): { tail: string } | null {
       .slice(index)
       .replace(/^[\s,.;:!\u2013\u2014-]*(?:(?:and|et|but|mais)\s+)?/iu, "");
   }
+  return { tail: currentState(tail), ongoing: /\b(?:since|depuis)\b/iu.test(prefix[0]) };
+}
+
+// "Fixed today, but still blocked by DNS" takes precedence whether it was
+// joined to the original incident with a conjunction or a semicolon.
+function currentState(tail: string) {
   const resolved = resolutionLead.exec(tail);
   if (resolved) {
     const afterResolution = tail.slice(resolved[0].length);
@@ -277,7 +349,7 @@ function parseHistoricalBlocker(sentence: string): { tail: string } | null {
       );
     }
   }
-  return { tail };
+  return tail;
 }
 
 // Strip status decoration only for matching. All evidence uses the original span.
@@ -302,6 +374,50 @@ const horizontalRule = /^\s*(?:---+|\*\*\*+|___+)\s*$/u;
 const listMarker = /^(?:[-*+•]|\d+[.)])\s+(?:\[ \]\s*)?/u;
 
 const blockExampleLabel = /^(?:example|exemple|ejemplo|beispiel|sample|quote)\s*:$/iu;
+
+const operationalHeading =
+  /^(?:[ée]tat opérationnel|operational status|(?:incidents?|blocages?) (?:réels?|actuels?)|(?:actual|current) (?:incidents?|blockers?))\s*:?$/iu;
+
+const examplePrefix = /^(?:attendu|expected|impact)\s*[:–—-]\s*/iu;
+const simulationIntro =
+  /^(?:(?:les?|ce|un|the|this|a) (?:rapport|report) (?:explique|décrit|explains|describes)|résultats?|simulation|expected|comportement attendu|voici)\b/iu;
+const tableCaption =
+  /(?<![\p{L}\p{N}])(?:tableau|table|grille|grid|barème|rubric|matrix|matrice|maquette|mock-?up)(?![\p{L}\p{N}])/iu;
+
+function isExampleStatement(sentence: string) {
+  // Impact alone can describe a real outage. A comparison in an explicitly
+  // hypothetical setup describes how the example was classified.
+  return (
+    /^(?:attendu|expected)\s*[:–—-]\s*\S/iu.test(sentence) ||
+    /^impact\s*[:–—-]\s*(?:avec|si|with|if)\s+.+\s(?:au lieu |instead of )/isu.test(sentence)
+  );
+}
+
+type LineEntry = { raw: string; index: number };
+
+// Only infer navigation from unstyled list items with nearby control labels.
+// Never discard an entire numbered list, which can include a separate ask.
+function isNavigationStep(entries: LineEntry[], index: number, heading: string) {
+  if (isUiControlLabel(heading)) return true;
+  if (
+    !/^(?:ouvrir|afficher|sélectionner|open|view|click|click on)\s+(?:(?:la|le|the|a|une?)\s+)?(?:décision|decision|menu|action|onglet|tab|panel|panneau|dialog|boîte de dialogue)\.?$/iu.test(
+      heading,
+    ) &&
+    !/^(?:restart|resume|retry|redémarrer|reprendre|relancer)\s+\d+\s+(?:items?|tasks?|éléments?|tâches?)$/iu.test(
+      heading,
+    )
+  )
+    return false;
+  // A section name may sit between the initial click and the first button.
+  for (const direction of [-1, 1]) {
+    for (let distance = 1; distance <= 2; distance++) {
+      const neighbor = entries[index + direction * distance]?.raw.trim();
+      if (!neighbor || !listMarker.test(neighbor)) break;
+      if (isUiControlLabel(neighbor.replace(listMarker, ""))) return true;
+    }
+  }
+  return false;
+}
 
 interface TableCell {
   readonly text: string;
@@ -342,6 +458,22 @@ function parseTableRow(raw: string, lineOffset: number) {
       ? raw.slice(first.offset - lineOffset, last.offset - lineOffset + last.raw.length)
       : "";
   return { cells, innerRaw, innerOffset };
+}
+
+function tableAt(entries: LineEntry[], index: number) {
+  const entry = entries[index];
+  const next = entries[index + 1];
+  if (!entry?.raw.includes("|") || !next?.raw.includes("|")) return;
+  const header = parseTableRow(entry.raw, entry.index);
+  if (tableDelimiterRow.test(next.raw)) return { header, firstRow: index + 2 };
+  // Reports also use aligned pipe tables with no Markdown delimiter. Require
+  // a recognizable schema and matching row width before consuming prose.
+  if (
+    header.cells.some((cell) => /^(?:status|state|statut|état)$/iu.test(cell.text)) &&
+    header.cells.some((cell) => subjectHeaderColumn.test(cell.text)) &&
+    header.cells.length === parseTableRow(next.raw, next.index).cells.length
+  )
+    return { header, firstRow: index + 1 };
 }
 
 function splitSentences(line: string): { raw: string; start: number; end: number }[] {
@@ -416,6 +548,7 @@ export function proseLines(
   let todo = false;
   let sawCompletion = false;
   let block: BlockContext | null = null;
+  let exampleTable = -1;
 
   const emitSentences = (
     segment: string,
@@ -428,7 +561,8 @@ export function proseLines(
   ) => {
     let answered = false;
     let historyStart: number | undefined;
-    for (const part of splitSentences(segment)) {
+    const parts = splitSentences(segment);
+    for (const [index, part] of parts.entries()) {
       const rawSentence = part.raw;
       const sentence = rawSentence.replace(/\*\*/gu, "");
       const previousHistory = historyStart;
@@ -438,24 +572,40 @@ export function proseLines(
         continue;
       }
       if (!sentence || /^["“«`]/u.test(sentence) || closedRequest.test(sentence)) continue;
-      if (completedRow && purpose === "decisions") {
-        if (finishedObservation.test(sentence)) continue;
-        const history = parseHistoricalBlocker(sentence);
-        const tail = history ? history.tail : sentence;
+      if (isExampleStatement(sentence)) continue;
+      if (completedRow && purpose === "decisions" && finishedObservation.test(sentence)) continue;
+      const history = purpose === "decisions" && parseHistoricalBlocker(sentence);
+      if (history || previousHistory !== undefined || (completedRow && purpose === "decisions")) {
+        const tail = history
+          ? history.tail
+          : previousHistory !== undefined
+            ? currentState(sentence)
+            : sentence;
         if (history && !tail) {
-          historyStart = part.start;
-          continue;
+          // A ready row supplies a current status. Prose needs explicit
+          // evidence about this same incident before dropping a past clause.
+          const next = currentState(parts[index + 1]?.raw.replace(/\*\*/gu, "") ?? "");
+          if (
+            (completedRow && !history.ongoing) ||
+            resolution.test(next) ||
+            currentDependency.test(next) ||
+            isUnresolvedTail(next, true)
+          ) {
+            historyStart = part.start;
+            continue;
+          }
         }
         if ((history || previousHistory !== undefined) && resolution.test(tail)) continue;
         // Quote a recurrence on its own. "Not fixed yet" needs the preceding
         // incident for context. Keep both fragments in a single source span.
-        const start = currentDependency.test(tail)
-          ? part.start
-          : isUnresolvedTail(tail, true)
-            ? history
-              ? part.start
-              : previousHistory
-            : undefined;
+        const start =
+          (history && history.ongoing) || currentDependency.test(tail)
+            ? part.start
+            : isUnresolvedTail(tail, true)
+              ? history
+                ? part.start
+                : previousHistory
+              : undefined;
         const sentenceDecision = !!decisionQuestion(sentence) || explicitDecisionRequest(sentence);
         const tailDecision =
           !!history && (!!decisionQuestion(tail) || explicitDecisionRequest(tail));
@@ -463,7 +613,7 @@ export function proseLines(
           start !== undefined &&
           !sentenceDecision &&
           !tailDecision &&
-          emitTableBlocker(segment.slice(start, part.end), base + start, output)
+          emitBlocker(segment.slice(start, part.end), base + start, output)
         )
           continue;
         if (tailDecision && !sentenceDecision) {
@@ -523,7 +673,7 @@ export function proseLines(
     }
   };
 
-  const emitTableBlocker = (rawSpan: string, offset: number, output = lines) => {
+  const emitBlocker = (rawSpan: string, offset: number, output = lines) => {
     const cleanText = rawSpan.replace(/\*\*/gu, "").trim();
     if (!cleanText || closedRequest.test(cleanText) || isNegatedBlocker(cleanText)) return false;
     if (unsafeCandidate.test(cleanText)) {
@@ -535,7 +685,7 @@ export function proseLines(
       raw: rawSpan,
       offset,
       todo: false,
-      tableBlocker: true,
+      explicitBlocker: true,
     });
     return true;
   };
@@ -597,7 +747,11 @@ export function proseLines(
         continue;
       }
       if (block) {
-        if (block.headingLevel !== null && level > block.headingLevel) {
+        if (
+          block.headingLevel !== null &&
+          level > block.headingLevel &&
+          !(block.kind === "fictional" && operationalHeading.test(heading))
+        ) {
           block.hasBody = true;
           block.sawBlankAfterBody = false;
           block.afterList = false;
@@ -626,7 +780,7 @@ export function proseLines(
         block = openBlock("optional", level);
         continue;
       }
-      if (categoryHeading.test(heading)) continue;
+      if (categoryHeading.test(heading) || operationalHeading.test(heading)) continue;
       const bodyOffset = entry.index + raw.indexOf(bodyRaw);
       emitSentences(bodyRaw, bodyOffset, entry.index + raw.length, false, true);
       continue;
@@ -642,6 +796,12 @@ export function proseLines(
     const heading = strippedLine.replace(/\*\*/gu, "").trim();
 
     if (block) {
+      if (block.kind === "fictional" && !isList && !isQuote && operationalHeading.test(heading)) {
+        block = null;
+        todo = false;
+        sawCompletion = false;
+        continue;
+      }
       const ownerPrefix = !isQuote && !isList ? matchOwnerReturnPrefix(strippedLine) : null;
       if (ownerPrefix || (!isQuote && !isList && isOwnerReturnHeading(heading))) {
         block = null;
@@ -721,34 +881,23 @@ export function proseLines(
       }
     }
 
-    // Markdown table: inspect header + delimiter to skip fictional/rubric tables
-    // and extract operational rows cleanly.
-    const nextEntry = entries[i + 1];
-    if (!isQuote && raw.includes("|") && nextEntry && tableDelimiterRow.test(nextEntry.raw)) {
-      const header = parseTableRow(raw, entry.index);
-      let intro = i - 1;
-      while (intro >= 0 && !entries[intro]!.raw.trim()) intro--;
+    const table = !isQuote && tableAt(entries, i);
+    if (table) {
+      const { header, firstRow } = table;
       const nonOperational =
-        isNonOperationalTableHeader(header.cells.map((c) => c.text)) ||
-        (intro >= 0 &&
-          isSimulatedOrRubricContext(entries[intro]!.raw, true) &&
-          header.cells.some((cell) =>
-            /^(?:cas(?: de test)?|case|test cases?|scenario|scénario|situation|exemple|example)$/iu.test(
-              cell.text,
-            ),
-          ));
+        i === exampleTable || isNonOperationalTableHeader(header.cells.map((c) => c.text));
       const columns = header.cells.map(({ text }) => ({
         status: statusHeaderCell.test(text),
         blocker: blockerHeaderColumn.test(text),
         subject: subjectHeaderColumn.test(text),
         task: taskHeaderColumn.test(text),
         decision: decisionHeaderColumn.test(text),
-        schedule: isScheduleHeader(text),
+        forecast: isForecastHeader(text),
       }));
       const structured = columns.some(
         (column) => column.status || column.blocker || column.task || column.decision,
       );
-      let rowIndex = i + 2;
+      let rowIndex = firstRow;
       while (rowIndex < entries.length) {
         const rowEntry = entries[rowIndex]!;
         const rowTrimmed = rowEntry.raw.trim();
@@ -756,7 +905,8 @@ export function proseLines(
           !rowTrimmed ||
           /^\s*(?:```|~~~|#{1,6}\s|>)/u.test(rowEntry.raw) ||
           !rowEntry.raw.includes("|") ||
-          tableDelimiterRow.test(rowEntry.raw)
+          tableDelimiterRow.test(rowEntry.raw) ||
+          (rowIndex > firstRow && tableAt(entries, rowIndex))
         )
           break;
         if (!nonOperational) {
@@ -788,7 +938,7 @@ export function proseLines(
             }
             return sentences.map((entry) => {
               const { line } = entry;
-              const metadata = structured && (column?.subject || column?.schedule);
+              const metadata = structured && (column?.subject || column?.forecast);
               const decision = !!decisionQuestion(line) || explicitDecisionRequest(line);
               const task =
                 !metadata &&
@@ -799,7 +949,7 @@ export function proseLines(
               const work = task || decision;
               const blocker =
                 !work &&
-                !entry.tableBlocker &&
+                !entry.explicitBlocker &&
                 (badge || (column?.blocker && !isNegatedBlocker(line)));
               return { entry, metadata, work, blocker, badge };
             });
@@ -810,7 +960,7 @@ export function proseLines(
               if (!metadata || work) lines.push(entry);
           } else if (
             fragments.some((part) => part.work) ||
-            !emitTableBlocker(parsedRow.innerRaw, parsedRow.innerOffset)
+            !emitBlocker(parsedRow.innerRaw, parsedRow.innerOffset)
           ) {
             // A status and its explanation describe one blocker. Preserve a
             // contiguous source quote up to the nearest separate obligation,
@@ -826,9 +976,9 @@ export function proseLines(
             }
             for (const { entry, work } of fragments) {
               if (work) lines.push(entry);
-              if (entry === marker && !emitTableBlocker(text.slice(start, end), start)) {
-                if (!emitTableBlocker(text.slice(start, marker.offset + marker.raw.length), start))
-                  emitTableBlocker(marker.raw, marker.offset);
+              if (entry === marker && !emitBlocker(text.slice(start, end), start)) {
+                if (!emitBlocker(text.slice(start, marker.offset + marker.raw.length), start))
+                  emitBlocker(marker.raw, marker.offset);
               }
             }
           }
@@ -888,6 +1038,30 @@ export function proseLines(
     // must keep recipient questions in a draft out of the user's inbox.
     const completedDraft = purpose === "progress" && colon < 0 && /^drafted\s+\S/iu.test(heading);
     const contextProbe = colon < 0 ? heading : heading.slice(0, colon + 1);
+    if (
+      !isList &&
+      isSimulatedOrRubricContext(contextProbe, true, heading) &&
+      !heading.includes("?")
+    ) {
+      let next = i + 1;
+      while (entries[next] && !entries[next]!.raw.trim()) next++;
+      if (tableCaption.test(contextProbe) && tableAt(entries, next)) {
+        // A caption belongs only to its following table, whatever punctuation
+        // or column names the author chose. Leave the next section untouched.
+        exampleTable = next;
+        todo = false;
+        continue;
+      }
+      if (opensBlock || (colon < 0 && simulationIntro.test(heading))) {
+        block = openBlock("fictional", null);
+        todo = false;
+        continue;
+      }
+      if (colon >= 0) {
+        todo = false;
+        continue;
+      }
+    }
     if (!completedDraft && isNavigationContext(contextProbe)) {
       if (opensBlock) block = openBlock("navigation", null);
       todo = false;
@@ -895,15 +1069,6 @@ export function proseLines(
     }
     if (!completedDraft && isDraftContext(contextProbe)) {
       if (opensBlock) block = openBlock("draft", null);
-      todo = false;
-      continue;
-    }
-    if (
-      !isList &&
-      (opensBlock || colon >= 0) &&
-      isSimulatedOrRubricContext(contextProbe, true, heading)
-    ) {
-      if (opensBlock) block = openBlock("fictional", null);
       todo = false;
       continue;
     }
@@ -918,15 +1083,23 @@ export function proseLines(
     }
     if (!strippedLine) continue;
     const isCheckbox = /^\s*(?:[-*+]|\d+[.)]) \[ \]/u.test(raw);
-    if (
-      isList &&
-      !todo &&
-      !isCheckbox &&
-      /^\*\*[^*]+\*\*$/u.test(strippedLine) &&
-      isUiControlLabel(heading)
-    )
-      continue;
+    if (isList && !todo && !isCheckbox && isNavigationStep(entries, i, heading)) continue;
     const base = entry.index + strippedStart;
+    const continuation = entries[i + 1];
+    if (
+      examplePrefix.test(heading) &&
+      !/[.!?;]/u.test(heading) &&
+      continuation &&
+      /^\s*\p{Ll}/u.test(continuation.raw)
+    ) {
+      const end = continuation.index + continuation.raw.length;
+      const paragraph = text.slice(base, end);
+      if (isExampleStatement(paragraph.replace(/\s+/gu, " "))) {
+        emitSentences(paragraph, base, end, false, true);
+        i++;
+        continue;
+      }
+    }
     emitSentences(strippedLine, base, entry.index + raw.length, todo || isCheckbox, true);
   }
   return lines;
@@ -1173,7 +1346,7 @@ export function parseWorkerReport(
   const context: ProseFragment[] = [];
   const positions: ProseQuestionSpan[] = [];
   const seenQuestions = new Set<string>();
-  for (const { line, offset, todo, raw, tableBlocker, postCompletion } of proseLines(prose)) {
+  for (const { line, offset, todo, raw, explicitBlocker, postCompletion } of proseLines(prose)) {
     const quote =
       postCompletion && isPostCompletionOffer(line) ? undefined : decisionQuestion(line);
     if (quote) {
@@ -1199,7 +1372,7 @@ export function parseWorkerReport(
       continue;
     }
     if (
-      tableBlocker ||
+      explicitBlocker ||
       (!isNegatedBlocker(line) &&
         /^(?:blocked|blocker|waiting for|obtain .*credentials|requires? (?:access|approval|sign-in))\b/iu.test(
           line,
@@ -1233,8 +1406,8 @@ export function parseWorkerReport(
     }
   const main = primary.report;
   const summary =
-    clean(main?.summary, 550) ||
-    clean(prose, 550) ||
+    cleanSummary(main?.summary, 550) ||
+    cleanSummary(prose, 550) ||
     (status === "failed"
       ? "The worker stopped before providing a result."
       : "No final message was captured.");

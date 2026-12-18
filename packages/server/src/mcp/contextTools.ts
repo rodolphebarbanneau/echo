@@ -5,6 +5,7 @@ import {
   isManualSetupAction,
   isPrivateOrNativeAction,
   publicActionResolution,
+  readIssuePublicationReceipt,
   widgetDisplayTitle,
   type Action,
   type ActionId,
@@ -17,6 +18,7 @@ import { assistanceTiming } from "../engine/ActionProposals.ts";
 import {
   MAX_MCP_RESULT_BYTES,
   enforceMcpByteBudget,
+  jsonUtf8ByteLength,
   sliceUtf16Safe,
   truncateChars,
 } from "./mcpResponseBudget.ts";
@@ -677,6 +679,7 @@ export function createContextTools({
       const history = action.resolution?.stopItems?.length
         ? dispatcher.inbox.reportStopHistory(action)
         : null;
+      const issuePublication = readIssuePublicationReceipt(action);
       const resolution = history
         ? {
             ...action.resolution,
@@ -750,6 +753,7 @@ export function createContextTools({
             options: action.options.map((o) => ({
               id: o.id,
               label: actionText(action, o.label),
+              ...(o.reportIntent === undefined ? {} : { reportIntent: o.reportIntent }),
               ...(o.hint === undefined ? {} : { hint: actionText(action, o.hint) }),
               ...(o.recommended === undefined ? {} : { recommended: o.recommended }),
               ...(o.replyTemplate === undefined
@@ -766,6 +770,7 @@ export function createContextTools({
             ...(history
               ? { reportRecovery: JSON.parse(redactCredentialsForJson(history.reportRecovery)) }
               : {}),
+            ...(issuePublication ? { issuePublication } : {}),
             resolution: resolution ? JSON.parse(redactCredentialsForJson(resolution)) : null,
             undo: JSON.parse(redactCredentialsForJson(action.undo)),
             createdAt: action.createdAt,
@@ -788,6 +793,29 @@ export function createContextTools({
         },
         () => {
           Object.assign(result, buildResponse(Math.min(maxChars, 1_500)));
+        },
+        () => {
+          // A chain of stopped tasks repeats its prerequisites in each URL.
+          // Trim only whole previews. Preserve the counts and the original
+          // selection in every retained link, including the aggregate link.
+          const recovery = result.action.reportRecovery;
+          if (!recovery) return;
+          const previews = recovery.stoppedItems ?? [];
+          // Remove an oversized audit list before dropping all live links.
+          const resolution = result.action.resolution;
+          if (
+            resolution?.stopItems &&
+            jsonUtf8ByteLength(result) - jsonUtf8ByteLength(previews) + 2 > MAX_MCP_RESULT_BYTES
+          ) {
+            delete resolution.stopItems;
+            recovery.stopHistoryOmitted = true;
+          }
+          let bytes = jsonUtf8ByteLength(result);
+          while (previews.length && bytes > MAX_MCP_RESULT_BYTES) {
+            recovery.hasMoreStoppedItems = true;
+            bytes -= jsonUtf8ByteLength(previews.pop());
+            if (previews.length) bytes--;
+          }
         },
       ]).value;
     },

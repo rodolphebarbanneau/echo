@@ -31,6 +31,8 @@ import {
   toolAnnotationsFor,
 } from "./toolCatalog.ts";
 import { createInspectionTools } from "./inspectionTools.ts";
+import { createPublicGitHubTools } from "./publicGitHubTools.ts";
+import { createIssueDraftTools, issueDraftReplayOutcome } from "./issueDraftTools.ts";
 import { createContextTools } from "./contextTools.ts";
 import { createWorkerInboxTools } from "./workerInboxTools.ts";
 import { createRouteTools } from "./routeTools.ts";
@@ -93,6 +95,8 @@ export class OrchestrationMcpServer {
     this.handlers = {
       ...createContextTools(deps),
       ...createInspectionTools(deps),
+      ...createPublicGitHubTools(deps),
+      ...createIssueDraftTools(deps),
       ...createWorkerInboxTools(deps),
       ...createRouteTools(deps),
       ...createProposalTools(deps),
@@ -363,7 +367,18 @@ export class OrchestrationMcpServer {
       const cached = cache?.get(idempotencyKey);
       if (cached && cached.digest !== digest)
         throw new Error("This idempotency key was already used for a different request.");
-      if (cached) return cached.value;
+      if (cached) {
+        if (toolName === "echo_prepare_issue" && cached.settled) {
+          const priorValue = (await cached.value) as { actionId?: ActionId };
+          const action = priorValue.actionId
+            ? this.store.actions.getAction(priorValue.actionId)
+            : null;
+          if (!action || action.spaceId !== binding.spaceId)
+            throw new Error("This issue draft is no longer available.");
+          return issueDraftReplayOutcome(action);
+        }
+        return cached.value;
+      }
     }
 
     if (binding.scope !== "widget" && !binding.session?.clarification) {
@@ -396,6 +411,14 @@ export class OrchestrationMcpServer {
           if (!action || action.spaceId !== binding.spaceId)
             throw new Error("This assistance request is no longer available.");
           return proposalReceipt(action);
+        }
+        if (toolName === "echo_prepare_issue") {
+          const action = this.store.actions.getAction(
+            (prior.value as { actionId: ActionId }).actionId,
+          );
+          if (!action || action.spaceId !== binding.spaceId)
+            throw new Error("This issue draft is no longer available.");
+          return issueDraftReplayOutcome(action);
         }
         return prior.value;
       }

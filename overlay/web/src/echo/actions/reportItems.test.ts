@@ -457,8 +457,26 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       lookup: "ready",
     })!;
     expect(answerOnlyReceipt.summaryHeadline).toBe("Answer saved · No follow-ups stopped");
-    expect(answerOnlyReceipt.followUpsSummary).toBe("No follow-ups stopped by this answer.");
+    expect(answerOnlyReceipt.followUpsSummary).toBe(
+      "No follow-ups stopped by this answer. Reminders are still possible.",
+    );
     expect(answerOnlyReceipt.stoppedItems).toEqual([]);
+    const french = { ...answerOnly, resolution: { optionId: "internal", locale: "fr" as const } };
+    expect(reportStopNotice(french, { answerOnly: true, reportVersion: "current" })).toMatchObject({
+      title: "Réponse enregistrée · Aucun suivi arrêté",
+      description: expect.stringContaining("Les rappels restent possibles."),
+    });
+    expect(
+      buildSavedDecisionReceipt({
+        action: french,
+        reports: decisionReports(state, french, [eligibleReport]),
+        lookup: "ready",
+      }),
+    ).toMatchObject({
+      summaryHeadline: "Réponse enregistrée · Aucun suivi arrêté",
+      followUpsSummary: "Aucun suivi arrêté par cette réponse. Les rappels restent possibles.",
+      unstoppedLinkedItems: [{ status: "Toujours en attente" }, { status: "Toujours en attente" }],
+    });
     expect(answerOnlyReceipt.unstoppedLinkedItems.map((i) => i.text)).toEqual([
       "Prepare public preview",
       "Check internal links",
@@ -806,7 +824,9 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
       lookup: "ready",
     })!;
     expect(olderReceipt.summaryHeadline).toBe("Answer saved · No follow-ups stopped");
-    expect(olderReceipt.followUpsSummary).toBe("No follow-ups stopped by this answer.");
+    expect(olderReceipt.followUpsSummary).toBe(
+      "No follow-ups stopped by this answer. Reminders are still possible.",
+    );
     expect(olderReceipt.statusNotice).toBeNull();
   });
 
@@ -1277,6 +1297,22 @@ describe("ordinary review pending preview and saved receipt (#44)", () => {
         currentStatus: "Blocked by a stopped prerequisite",
       },
     ]);
+
+    expect(partialReceipt.stoppedItems[1]?.prerequisites).toEqual([
+      { actionId: first.id, itemId: "a", text: "Prepare an export" },
+    ]);
+    const frenchReceipt = buildSavedDecisionReceipt({
+      action: first,
+      reports: decisionReports(state, first, [partialRestartReport]),
+      lookup: "ready",
+      locale: "fr",
+    });
+    expect(frenchReceipt?.stoppedItems[1]).toMatchObject({
+      blocked: true,
+      currentStatus: "Exécution bloquée par un prérequis à l’arrêt",
+      laterChanges: [{ label: "Reprise confirmée plus tard" }],
+    });
+    expect(frenchReceipt?.followUpsSummary).toContain("Reprises confirmées depuis · 1");
 
     // After A is also restarted, A is pending so B transitions to waiting on an open prerequisite.
     const bothRestartedReport = makeReport({

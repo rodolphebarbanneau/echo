@@ -18,7 +18,10 @@ import { is } from "effect/Schema";
 import type { EchoAuthenticatedUser } from "../host/EchoHost.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
+import { boundedInspectionRead, classifyInspectionError } from "./diagnostics.ts";
 import { isInspectionError, InspectionError, type InspectionSource } from "./types.ts";
+
+export { classifyInspectionError, inspectionDiagnostic } from "./diagnostics.ts";
 
 export interface ProjectTarget {
   readonly spaceId: SpaceId;
@@ -52,35 +55,6 @@ function effectivePolicy(value: unknown, workspaceRoot: string | null): FileAcce
         ),
       };
   return validPolicy(policy) ? policy : noFileAccess;
-}
-
-function authorizationFailure(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== "object" || depth > 8) return false;
-  const nested = (item: unknown) => authorizationFailure(item, depth + 1);
-  if (Array.isArray(value)) return value.some(nested);
-  return (
-    ("_tag" in value && value._tag === "EnvironmentAuthorizationError") ||
-    ("cause" in value && nested(value.cause)) ||
-    ("error" in value && nested(value.error)) ||
-    ("failure" in value && nested(value.failure))
-  );
-}
-
-export function classifyInspectionError(error: unknown): InspectionError {
-  if (isInspectionError(error)) return error;
-  if (
-    authorizationFailure(error) ||
-    (error instanceof Error && /^T3 server .* returned (401|403)\.$/u.test(error.message))
-  ) {
-    return InspectionError.fromStatus(
-      "inaccessible",
-      "The machine rejected this read. Check its permissions in Settings → Environments.",
-    );
-  }
-  return InspectionError.fromStatus(
-    "unverifiable",
-    "The machine could not verify this information. Check its connection and retry.",
-  );
 }
 
 export function machineAccess(store: OrchestrationStore, target: ProjectTarget) {
@@ -118,19 +92,39 @@ export async function inspectMember(
     throw InspectionError.fromStatus(
       "unverifiable",
       "The machine is unavailable. Reconnect it to verify the Project.",
+      "transport",
     );
   if (/^echo_(internal|helper)_/u.test(projectId))
     throw InspectionError.fromStatus("inaccessible", "Internal Projects cannot be inspected.");
-  const source = await gateway.openInspection(spaceId, environmentId, projectId, request);
+  // An unlink and relink in the same millisecond can keep the same addedAt.
+  // Each new link has a fresh revision, including links without file access.
+  const revision = store.getFileAccess(spaceId, environmentId, projectId)?.revision;
+  const source = await boundedInspectionRead(
+    gateway.openInspection(spaceId, environmentId, projectId, request),
+  );
+  const ensureCurrent = () => {
+    if (
+      !store.hasSpaceProject(spaceId, environmentId, projectId) ||
+      store.getFileAccess(spaceId, environmentId, projectId)?.revision !== revision ||
+      !machineAccess(store, target).canInspect
+    )
+      throw InspectionError.fromStatus(
+        "inaccessible",
+        "Project access changed during this inspection.",
+      );
+    source.ensureCurrent();
+  };
+  ensureCurrent();
   if (isProtectedProjectRoot(source.project.workspaceRoot))
     return {
       ...source,
+      ensureCurrent,
       fileSupportError: InspectionError.fromStatus(
         "inaccessible",
         "This Project is inside a protected folder.",
       ),
     };
-  return source;
+  return { ...source, ensureCurrent };
 }
 
 export async function inspectFileSource(

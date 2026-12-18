@@ -1,3 +1,4 @@
+import { LaunchCheck } from "./launchCheck.ts";
 import {
   AuthAccessWriteScope,
   ProjectIconOverride,
@@ -255,6 +256,8 @@ export const ECHO_RPC_METHODS = {
   hello: "echo.hello",
   syncSubscribe: "echo.sync.subscribe",
   syncSnapshot: "echo.sync.snapshot",
+  actionsLaunchCheck: "echo.actions.launchCheck",
+  actionsRecheckLaunch: "echo.actions.recheckLaunch",
   actionsRecovery: "echo.actions.recovery",
   actionsResolve: "echo.actions.resolve",
   actionsSnooze: "echo.actions.snooze",
@@ -352,6 +355,8 @@ export const ECHO_RPC_REQUIRED_SCOPES: Record<EchoRpcMethod, AuthEnvironmentScop
   [ECHO_RPC_METHODS.hello]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.syncSubscribe]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.syncSnapshot]: AuthOrchestrationReadScope,
+  [ECHO_RPC_METHODS.actionsLaunchCheck]: AuthOrchestrationOperateScope,
+  [ECHO_RPC_METHODS.actionsRecheckLaunch]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsRecovery]: AuthOrchestrationReadScope,
   [ECHO_RPC_METHODS.actionsResolve]: AuthOrchestrationOperateScope,
   [ECHO_RPC_METHODS.actionsSnooze]: AuthOrchestrationOperateScope,
@@ -482,6 +487,16 @@ export const EchoRpcs = RpcGroup.make(
     error: EchoRpcError,
     stream: true,
   }),
+  Rpc.make(ECHO_RPC_METHODS.actionsLaunchCheck, {
+    payload: Schema.Struct({ actionId: ActionId }),
+    success: LaunchCheck,
+    error: EchoRpcError,
+  }),
+  Rpc.make(ECHO_RPC_METHODS.actionsRecheckLaunch, {
+    payload: Schema.Struct({ actionId: ActionId, mutationId: ClientMutationId }),
+    success: Schema.Struct({ ready: Schema.Boolean }),
+    error: EchoRpcError,
+  }),
   Rpc.make(ECHO_RPC_METHODS.actionsRecovery, {
     payload: Schema.Struct({ actionId: ActionId, offset: Schema.optionalKey(NonNegativeInt) }),
     success: RecoveryPage,
@@ -493,6 +508,8 @@ export const EchoRpcs = RpcGroup.make(
       actionId: ActionId,
       resolution: ActionResolution,
       recoveryVersion: Schema.optionalKey(TrimmedNonEmptyString),
+      /** Separate from the option's authored intent. Stops also require a version and selection. */
+      reportCommand: Schema.optionalKey(Schema.Literals(["answer", "stop"])),
       /** Compare the follow-ups shown in the picker without persisting the read token. */
       reportVersion: Schema.optionalKey(TrimmedNonEmptyString),
       expectedDecision: Schema.optionalKey(ReportDecisionContext),
@@ -521,6 +538,7 @@ export const EchoRpcs = RpcGroup.make(
   }),
   Rpc.make(ECHO_RPC_METHODS.actionsDismiss, {
     payload: Schema.Struct({
+      expectedLaunchKey: Schema.optionalKey(TrimmedNonEmptyString),
       mutationId: ClientMutationId,
       actionId: ActionId,
     }),

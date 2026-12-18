@@ -1,8 +1,10 @@
+import { LaunchRecovery } from "./LaunchRecovery";
 import { useNavigate } from "@tanstack/react-router";
 import { ExternalLinkIcon } from "lucide-react";
 import { useActionPermissions } from "./useActionPermissions";
 import {
   isProjectPicker,
+  launchCheckOperation,
   localizeSystemOptionLabel,
   redactCredentials,
   workerLaunchMode,
@@ -66,6 +68,15 @@ export function ActionImpact({
   const threads = useT3ThreadShells();
   return (
     <>
+      {active && action.status === "open" && launchCheckOperation(action) && (
+        <LaunchRecovery
+          key={action.id}
+          action={action}
+          canOperate={grants.projects}
+          fr={locale === "fr"}
+          paused={automation !== "running"}
+        />
+      )}
       {settings && action.status === "open" && (
         <Button
           size="sm"
@@ -96,7 +107,13 @@ export function ActionImpact({
           }}
         >
           <ExternalLinkIcon className="size-3.5" />
-          {settings.label}
+          {locale === "fr" && settings.hash === "space-projects"
+            ? "Ouvrir les projets de l’espace"
+            : locale === "fr" && settings.hash === "space-budgets"
+              ? "Ouvrir les limites d’automatisation"
+              : locale === "fr" && settings.hash === "connections"
+                ? "Ouvrir les environnements"
+                : settings.label}
         </Button>
       )}
       {active &&

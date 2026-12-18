@@ -13,6 +13,7 @@ import {
   detectActionConversationLocale,
   detectConversationLocale,
   extractWorkerRecoveryCount,
+  extractWorkerRecoveryCounts,
   failedWorkerOptionCopy,
   formatStepAnswerValueForLocale,
   goalChangeProposalCopy,
@@ -34,6 +35,7 @@ import {
   wakeDeliveryCopy,
   workerModelCopy,
   workerRecoveryCopy,
+  workerRecoveryCountTitle,
   workerRecoveryFallbackCopy,
   workerRecoverySubjectTitle,
 } from "./actionLocale.ts";
@@ -506,5 +508,106 @@ describe("anchored nested-quote extraction and display projection", () => {
     expect(fr.summary).toContain("Après approbation, ouvrez le navigateur partagé ici");
     expect(fr.optionLabel(assist.options[0]!)).toBe("Démarrer l’assistance supervisée");
     expect(fr.optionLabel(assist.options[1]!)).toBe("Je m’en charge moi-même");
+  });
+
+  it("formats established worker recovery item/report counts and honest close vs review copy in EN/FR", () => {
+    expect(workerRecoveryCountTitle(1, 1, "en")).toBe("1 item from 1 report still needs review");
+    expect(workerRecoveryCountTitle(1, 2, "en")).toBe("1 item from 2 reports still needs review");
+    expect(workerRecoveryCountTitle(4, 1, "en")).toBe("4 items from 1 report still need review");
+    expect(workerRecoveryCountTitle(4, 2, "en")).toBe("4 items from 2 reports still need review");
+
+    expect(workerRecoveryCountTitle(1, 1, "fr")).toBe("1 élément d’un rapport reste à vérifier");
+    expect(workerRecoveryCountTitle(1, 2, "fr")).toBe("1 élément de 2 rapports reste à vérifier");
+    expect(workerRecoveryCountTitle(4, 1, "fr")).toBe("4 éléments d’un rapport restent à vérifier");
+    expect(workerRecoveryCountTitle(4, 2, "fr")).toBe(
+      "4 éléments de 2 rapports restent à vérifier",
+    );
+
+    const enWithItems = workerRecoveryCopy(2, "en", 4);
+    expect(enWithItems.ask).toBe("4 items from 2 reports still need review");
+    expect(enWithItems.summary).toContain("two Orchestrator passes");
+    expect(enWithItems.summary).toContain("without marking work complete");
+    expect(enWithItems.summary).toContain("cannot be reopened");
+
+    const frWithItems = workerRecoveryCopy(2, "fr", 4);
+    expect(frWithItems.ask).toBe("4 éléments de 2 rapports restent à vérifier");
+    expect(frWithItems.summary).toContain("deux examens");
+    expect(frWithItems.summary).toContain("ne peut pas être rouverte");
+
+    expect(extractWorkerRecoveryCounts(enWithItems.ask)).toEqual({ reportCount: 2, itemCount: 4 });
+    expect(extractWorkerRecoveryCounts(frWithItems.ask)).toEqual({ reportCount: 2, itemCount: 4 });
+    expect(extractWorkerRecoveryCounts(workerRecoveryCountTitle(1, 1, "fr"))).toEqual({
+      reportCount: 1,
+      itemCount: 1,
+    });
+
+    const countAction = makeAction({
+      kind: "failed",
+      dedupeKey: "worker-recovery:batch",
+      ask: enWithItems.ask,
+      summary: enWithItems.summary,
+      options: enWithItems.options,
+    });
+    expect(storedSystemActionLocale(countAction)).toBe("en");
+    const projectedFr = presentSystemActionCopy(countAction, "fr");
+    expect(projectedFr.ask).toBe("4 éléments de 2 rapports restent à vérifier");
+    expect(projectedFr.summary).toContain("ne peut pas être rouverte");
+    expect(projectedFr.optionLabel(countAction.options[1]!)).toBe("Clore sans nouvel examen");
+
+    const routeEn = routeRecoveryCopy("Product", "", "en");
+    expect(routeEn.options[1]!.label).toBe("Close without another review");
+    expect(routeEn.summary).toContain("cannot be reopened");
+    const emptyOutcomeRoute = makeAction({
+      spaceId: null,
+      kind: "failed",
+      dedupeKey: "route-recovery:empty",
+      ask: routeEn.ask,
+      summary: routeEn.summary,
+      options: [
+        { id: "retry", label: "Request a review" },
+        { id: "dismiss", label: "Leave it here" },
+      ],
+    });
+    const routeToFr = presentSystemActionCopy(emptyOutcomeRoute, "fr");
+    expect(routeToFr.ask).toBe("Examiner la réponse de «\u00a0Product\u00a0»");
+    expect(routeToFr.optionLabel(emptyOutcomeRoute.options[1]!)).toBe("Clore sans nouvel examen");
+  });
+
+  it("preserves legacy closed worker-recovery wording when no conversation locale or pin exists", () => {
+    const legacyClosed = makeAction({
+      kind: "failed",
+      dedupeKey: "worker-recovery:legacy",
+      status: "resolved",
+      resolvedBy: "user",
+      ask: "Review unfinished worker reports?",
+      summary: "The Orchestrator left work unassigned after reviewing worker reports.",
+      options: [
+        { id: "retry", label: "Return for review" },
+        { id: "dismiss", label: "Close without another review" },
+      ],
+      resolution: { optionId: "dismiss" },
+    });
+
+    // Without a confirmed conversation locale or pinned locale, switching app language preserves history.
+    const unconfirmed = presentSystemActionCopy(legacyClosed, "fr", {
+      confirmedConversationLocale: null,
+    });
+    expect(unconfirmed.ask).toBe("Review unfinished worker reports?");
+    expect(unconfirmed.optionLabel(legacyClosed.options[1]!)).toBe("Close without another review");
+
+    // With confirmed French reports, legacy English wrapper projects cleanly into French.
+    const confirmedFr = presentSystemActionCopy(legacyClosed, "fr", {
+      confirmedConversationLocale: "fr",
+    });
+    expect(confirmedFr.ask).toBe("Réexaminer les tâches en attente\u00a0?");
+    expect(confirmedFr.optionLabel(legacyClosed.options[1]!)).toBe("Clore sans nouvel examen");
+
+    // With pinned locale "fr", switching app language to "en" preserves French history.
+    const pinnedFr = presentSystemActionCopy(
+      { ...legacyClosed, resolution: { optionId: "dismiss", locale: "fr" } },
+      "en",
+    );
+    expect(pinnedFr.ask).toBe("Réexaminer les tâches en attente\u00a0?");
+    expect(pinnedFr.optionLabel(legacyClosed.options[1]!)).toBe("Clore sans nouvel examen");
   });
 });

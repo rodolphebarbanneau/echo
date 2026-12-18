@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { parseWorkerReport } from "./WorkerReport.ts";
+import { cleanSummary, parseWorkerReport } from "./WorkerReport.ts";
 
 describe("Worker reports", () => {
   it("retains work and dependencies in historical v1 reports with repetitive copy", () => {
@@ -181,5 +181,80 @@ describe("Worker reports", () => {
       expect(result.report.structured).toBe(false);
       expect(result.items.at(-1)?.kind).toBe("review");
     }
+  });
+
+  it("truncates long summaries at sentence or word boundaries with an ellipsis while preserving nearby context", () => {
+    const intro = "Le compte rendu présente la configuration. ".repeat(15);
+    const q1 = "Quel format devons-nous utiliser ?";
+    const q2 = "Quelle date devons-nous retenir ?";
+    const q3 = "Quel canal souhaitez-vous choisir ?";
+    const body = [
+      intro.trimEnd(),
+      `Le format détermine la compatibilité des fichiers. ${q1}`,
+      `La fenêtre de livraison ferme vendredi. ${q2}`,
+      `Le canal public informe les partenaires. ${q3}`,
+    ].join("\n");
+
+    const parsed = parseWorkerReport(body, "completed");
+    expect(parsed.report.summary.length).toBeLessThanOrEqual(550);
+    expect(parsed.report.summary.isWellFormed()).toBe(true);
+    expect(parsed.report.summary).toMatch(/configuration\. …$/u);
+    expect(parsed.report.summary).not.toMatch(/\bconfig$/u);
+    expect(parsed.report.truncated).toBe(false);
+
+    const decisions = parsed.items.filter((i) => i.kind === "decision");
+    expect(decisions.map((d) => d.text)).toEqual([q1, q2, q3]);
+    expect(parsed.report.proseSource?.items?.[decisions[0]!.id]?.help).toContain(
+      "Le format détermine la compatibilité des fichiers.",
+    );
+    expect(parsed.report.proseSource?.items?.[decisions[1]!.id]?.help).toBe(
+      "La fenêtre de livraison ferme vendredi.",
+    );
+    expect(parsed.report.proseSource?.items?.[decisions[2]!.id]?.help).toBe(
+      "Le canal public informe les partenaires.",
+    );
+
+    // Single long sentence snaps cleanly to a word boundary and trims trailing punctuation.
+    const longClause =
+      "Export configuration requires verifying compatibility across " +
+      "legacy archive tools, audit viewers, partner spreadsheets, ".repeat(12) +
+      "before final sign-off";
+    const clauseSummary = cleanSummary(longClause, 550);
+    expect(clauseSummary.length).toBeLessThanOrEqual(550);
+    expect(clauseSummary.isWellFormed()).toBe(true);
+    expect(clauseSummary).toMatch(/ …$/u);
+    expect(clauseSummary).not.toMatch(/[,:;\u2013\u2014-] …$/u);
+    const withoutMarker = clauseSummary.slice(0, -2);
+    expect(longClause.startsWith(withoutMarker)).toBe(true);
+    expect(/[\s,:;]/u.test(longClause[withoutMarker.length] ?? "")).toBe(true);
+
+    // Legacy fenced report summaries longer than 550 chars also truncate cleanly without mid-word cuts.
+    const fenced = parseWorkerReport(
+      "```echo-report\n" +
+        JSON.stringify({
+          outcome: "completed",
+          summary: intro + "Dernière vérification effectuée.",
+          changes: [],
+          verification: [],
+          evidence: [],
+          decisions: [],
+          blockers: [],
+          nextSteps: [],
+        }) +
+        "\n```",
+      "completed",
+    );
+    expect(fenced.report.structured).toBe(true);
+    expect(fenced.report.summary.length).toBeLessThanOrEqual(550);
+    expect(fenced.report.summary).toMatch(/configuration\. …$/u);
+
+    // Unspaced surrogate-pair runs remain UTF-16 well-formed and signal truncation.
+    const emojiSummary = cleanSummary("x".repeat(10) + "📄".repeat(300), 550);
+    expect(emojiSummary.length).toBeLessThanOrEqual(550);
+    expect(emojiSummary.isWellFormed()).toBe(true);
+    expect(emojiSummary.endsWith("…")).toBe(true);
+
+    // Short summaries remain verbatim without adding an ellipsis.
+    expect(cleanSummary("Deux exemples prêts.", 550)).toBe("Deux exemples prêts.");
   });
 });

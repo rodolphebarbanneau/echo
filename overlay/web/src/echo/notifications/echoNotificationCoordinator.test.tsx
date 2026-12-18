@@ -988,6 +988,28 @@ describe("echoNotificationCoordinator", () => {
     }
   });
 
+  it("keeps unpublished issue drafts and their destinations out of desktop previews", () => {
+    const h = createHarness();
+    try {
+      h.setDesktopPreview("preview");
+      h.publish([
+        makeAction("act-draft", {
+          source: "engine",
+          kind: "review",
+          dedupeKey: `issue-draft:${SPACE_1}:content:abc`,
+          sourceRef: "github.com/example/project",
+          ask: "Review GitHub issue draft for github.com/example/project",
+          summary: "Private reproduction details",
+        }),
+      ]);
+      expect(FakeNotification.sent).toHaveLength(1);
+      expect(FakeNotification.sent[0]!.title).toBe("Echo");
+      expect(FakeNotification.sent[0]!.options.body).toBe("A decision needs your attention");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("keeps private and native-only Actions minimal on desktop even with opt-in previews, and closes stale rich alerts on change", () => {
     const h = createHarness();
     try {
@@ -1148,6 +1170,95 @@ describe("echoNotificationCoordinator", () => {
       expect(richNotif.options.body).toBe("Approve release checklist?");
       h.setDesktopPreview("minimal");
       expect(richNotif.close).toHaveBeenCalledTimes(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("localizes engine system asks in notifications across EN/FR app and conversation pairs while preserving provider wording", () => {
+    const h = createHarness();
+    try {
+      h.setFocused(true);
+
+      // 1. French app + neutral Space + English-stored worker recovery -> French chrome + French localized ask
+      h.setLanguage("fr");
+      const recovery = makeAction("act-rec-fr", {
+        source: "engine",
+        kind: "failed",
+        dedupeKey: "worker-recovery:batch",
+        ask: "Review unfinished work from 2 reports?",
+        summary: "After two reviews, the Orchestrator still has unassigned work.",
+        options: [
+          { id: "retry", label: "Return for review" },
+          { id: "dismiss", label: "Close without another review" },
+        ],
+      });
+      h.publish([recovery]);
+      expect(h.addedToasts[0]).toMatchObject({
+        title: "Alpha",
+        description: "Réexaminer les tâches en attente de 2 rapports ?",
+        actionLabel: "Ouvrir la décision",
+      });
+
+      // 2. French app + English preference proposal & native provider request -> French chrome, English decision/provider text
+      const enPref = makeAction("act-en-pref", {
+        source: "engine",
+        kind: "approval",
+        dedupeKey: "proposal:pref:en",
+        proposal: { kind: "preference", text: "Prefer short summaries." },
+        ask: "Save this Space preference?",
+        summary:
+          "Prefer short summaries.\n\nThis guides the orchestrator. It cannot change permissions.",
+      });
+      const nativeEn = makeAction("act-native-en", {
+        source: "t3_request",
+        sourceRef: "req_native_en",
+        kind: "input",
+        ask: "Which target branch should we use?",
+      });
+      h.publish([recovery, enPref, nativeEn]);
+      expect(h.addedToasts[1]).toMatchObject({
+        title: "Alpha",
+        description: "Save this Space preference?",
+        actionLabel: "Ouvrir la décision",
+      });
+      expect(h.addedToasts[2]).toMatchObject({
+        title: "Alpha",
+        description: "Which target branch should we use?",
+        actionLabel: "Ouvrir la décision",
+      });
+
+      // 3. English app + French preference proposal (legacy English-stored ask) -> English chrome + French decision text
+      h.setLanguage("en");
+      const frPref = makeAction("act-fr-pref", {
+        source: "engine",
+        kind: "approval",
+        dedupeKey: "proposal:pref:fr",
+        proposal: { kind: "preference", text: "Privilégier les résumés courts." },
+        ask: "Save this Space preference?",
+        summary:
+          "Privilégier les résumés courts.\n\nThis guides the orchestrator. It cannot change permissions.",
+      });
+      h.publish([recovery, enPref, nativeEn, frPref]);
+      expect(h.addedToasts[3]).toMatchObject({
+        title: "Alpha",
+        description: "Enregistrer cette préférence pour cet espace ?",
+        actionLabel: "Open decision",
+      });
+
+      // Opt-in rich desktop preview also respects localized engine asks in a neutral Space
+      h.setFocused(false);
+      h.setLanguage("fr");
+      h.setDesktopPreview("preview");
+      const recoveryBg = makeAction("act-rec-bg", {
+        ...recovery,
+        id: "act-rec-bg" as ActionId,
+        dedupeKey: "worker-recovery:bg",
+      });
+      h.publish([recovery, recoveryBg]);
+      const desktopNotif = FakeNotification.sent.at(-1)!;
+      expect(desktopNotif.title).toBe("Alpha");
+      expect(desktopNotif.options.body).toBe("Réexaminer les tâches en attente de 2 rapports ?");
     } finally {
       h.cleanup();
     }

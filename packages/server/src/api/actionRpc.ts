@@ -25,9 +25,11 @@ import {
   isProjectPicker,
   isOperationApproval,
   isTargetGuidance,
+  isIssueDraftAction,
   isReportDecision,
   manualHandoffCopy,
   reportDecisionContext,
+  allowsReportStop,
   isTerminalRecovery,
   ECHO_RPC_METHODS,
   EchoRpcError,
@@ -48,8 +50,15 @@ import type { WakeDispatcher } from "../engine/WakeDispatcher.ts";
 import type { FleetMirror } from "../fleet/FleetMirror.ts";
 import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
-import { cancelLaunch, selectLaunchProject } from "../mcp/launchProject.ts";
+import {
+  cancelLaunch,
+  selectLaunchProject,
+  launchCheckInfo,
+  recheckLaunch,
+} from "../mcp/launchProject.ts";
 import { machineProblem, verifyCheckout } from "../mcp/launchTargets.ts";
+import { resolveIssueDraftAction } from "../mcp/issueDraftAction.ts";
+import type { PublicGitHubIssueVerifier } from "../mcp/publicGitHubIssueVerify.ts";
 import type { WorkerOperations } from "../mcp/WorkerOperations.ts";
 import type { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
@@ -127,6 +136,7 @@ interface ActionServices {
   readonly deliveries: DecisionDelivery;
   readonly metrics: { wakesEnqueued: number };
   readonly executor: EffectExecutor;
+  readonly verifyPublicGitHubIssue?: PublicGitHubIssueVerifier;
 }
 
 export function createActionHandlers({
@@ -141,6 +151,7 @@ export function createActionHandlers({
   deliveries,
   metrics,
   executor,
+  verifyPublicGitHubIssue,
 }: ActionServices) {
   function readAction(actionId: ActionId): Action {
     const action = store.actions.getAction(actionId);
@@ -262,10 +273,12 @@ export function createActionHandlers({
         reason: "The review changed. Read the updated question before asking about it.",
       });
     }
-    if (isProjectPicker(action) || isTargetGuidance(action)) {
+    if (isProjectPicker(action) || isTargetGuidance(action) || isIssueDraftAction(action)) {
       throw new EchoRpcError({
         code: "invalid_input",
-        reason: "Project selection and setup details cannot be sent to a side chat.",
+        reason: isIssueDraftAction(action)
+          ? "Issue draft reviews cannot be sent to a side chat."
+          : "Project selection and setup details cannot be sent to a side chat.",
       });
     }
     if (action.status === "expired" && assistanceExpiresAt(action) !== null) {
@@ -439,6 +452,20 @@ export function createActionHandlers({
   }
 
   return {
+    [ECHO_RPC_METHODS.actionsLaunchCheck]({ payload }) {
+      return launchCheckInfo(
+        { store, gateway, executor, mirror, dispatcher: wakeDispatcher },
+        requireAction(requireRpcString(payload, "actionId") as ActionId),
+      );
+    },
+    [ECHO_RPC_METHODS.actionsRecheckLaunch]({ payload, commit, actor }) {
+      return recheckLaunch(
+        { store, gateway, executor, mirror, dispatcher: wakeDispatcher },
+        requireAction(requireRpcString(payload, "actionId") as ActionId),
+        commit,
+        actor,
+      );
+    },
     [ECHO_RPC_METHODS.actionsRecovery]({ payload }) {
       const action = readAction(requireRpcString(payload, "actionId") as ActionId);
       const offset = payload.offset ?? 0;
@@ -495,6 +522,28 @@ export function createActionHandlers({
         throw new EchoRpcError({ code: "invalid_input", reason: "Unknown action option." });
       }
       const coordinatorChoice = isReportDecision(action);
+      const command = payload.reportCommand;
+      // Check the stored intent and an independent human command. Never decide
+      // from an option ID, a label, a free-form reply or the client's preview.
+      if (
+        (command !== undefined &&
+          (!coordinatorChoice ||
+            !selectedOption ||
+            command !== (resolution.stopItems ? "stop" : "answer"))) ||
+        (resolution.stopItems &&
+          (command !== "stop" ||
+            !payload.reportVersion ||
+            !allowsReportStop(selectedOption?.reportIntent))) ||
+        (coordinatorChoice && selectedOption?.reportIntent && command === undefined)
+      ) {
+        throw new EchoRpcError({
+          code: "invalid_input",
+          reason:
+            resolution.locale === "fr"
+              ? "Vérifiez votre choix et les suivis actuels. Une reprise ne permet pas de confirmer des arrêts. Vous pouvez enregistrer la réponse seule."
+              : "Review your choice and current follow-ups. A restart request cannot include stops. You can save the answer alone.",
+        });
+      }
       if (
         isOperationApproval(action) &&
         selectedOption?.id !== "approve" &&
@@ -528,6 +577,17 @@ export function createActionHandlers({
             payload.mutationId,
             resolution.locale,
           );
+      }
+      if (isIssueDraftAction(action)) {
+        return resolveIssueDraftAction(
+          {
+            store,
+            wakeDispatcher,
+            metrics,
+            ...(verifyPublicGitHubIssue ? { verifyPublicGitHubIssue } : {}),
+          },
+          { action, actor, method, payload, resolution, saveRuleText },
+        );
       }
       if (isRecoveryChoice(action) && (saveRuleText || !acceptsRecoveryChoice(action, resolution)))
         throw new EchoRpcError({
@@ -1286,7 +1346,22 @@ export function createActionHandlers({
       let cancellation: ReturnType<typeof cancelLaunch> | undefined;
       const save = guardActionCommit(action, commit);
       const dismissed = save(() => {
-        if (isProjectPicker(action)) cancellation = cancelLaunch(store, action);
+        if (isProjectPicker(action)) {
+          // A stale dismissal of a refusal must never cancel the subsequent picker.
+          if (
+            payload.expectedLaunchKey !== action.dedupeKey &&
+            store.database.db
+              .prepare(
+                "SELECT 1 FROM worker_operation WHERE id=? AND json_extract(project_request_json,'$.fromCheck')=1",
+              )
+              .get(action.sourceRef)
+          )
+            throw new EchoRpcError({
+              code: "conflict",
+              reason: "The project check finished. Review the current selection.",
+            });
+          cancellation = cancelLaunch(store, action);
+        }
         const updated = store.actions.updateAction(
           actor,
           {
@@ -1318,6 +1393,11 @@ export function createActionHandlers({
         throw new EchoRpcError({
           code: "conflict",
           reason: "This launch decision is closed. Review the current worker request.",
+        });
+      if (isIssueDraftAction(action))
+        throw new EchoRpcError({
+          code: "conflict",
+          reason: "This issue draft decision is closed. Prepare a new draft if needed.",
         });
       if (isTerminalRecovery(action))
         throw new EchoRpcError({

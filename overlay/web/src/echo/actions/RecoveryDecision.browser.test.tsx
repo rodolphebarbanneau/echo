@@ -332,3 +332,148 @@ it.each(["worker-recovery:batch", "route-recovery:route"])(
     await expect.element(screen.getByRole("textbox")).not.toBeInTheDocument();
   },
 );
+
+it("shows established item/report counts and honest close vs review consequences in EN and FR", async () => {
+  const { Detail, rpc } = fixture();
+  const pageWithFourItems: RecoveryPage = {
+    version: "v-open",
+    visibility: "same",
+    status: "open",
+    reportCount: 2,
+    itemCount: 4,
+    unavailable: 0,
+    reports: [
+      {
+        key: "r1",
+        title: "Release notes",
+        summary: "",
+        environmentId: "master" as EnvironmentId,
+        threadId: null,
+        items: ["Verify changelog", "Check download link"],
+      },
+      {
+        key: "r2",
+        title: "Docs update",
+        summary: "",
+        environmentId: "master" as EnvironmentId,
+        threadId: null,
+        items: ["Update setup steps", "Confirm screenshot"],
+      },
+    ],
+    next: null,
+  };
+  rpc.mockResolvedValue(pageWithFourItems);
+  await using screen = await render(<Detail />);
+  await expect.element(screen.getByText("4 items from 2 reports still need review")).toBeVisible();
+  await expect.element(screen.getByText(/cannot be reopened/i).first()).toBeVisible();
+  await expect
+    .element(screen.getByText(/without marking work complete, stopping running workers/i))
+    .toBeVisible();
+
+  const previous = getClientSettings().language;
+  try {
+    await updateClientSettings({ language: "fr" });
+    const frPage: RecoveryPage = {
+      ...pageWithFourItems,
+      reports: [
+        {
+          key: "r1",
+          title: "Notes de version",
+          summary: "",
+          environmentId: "master" as EnvironmentId,
+          threadId: null,
+          items: ["Vérifier le journal des changements", "Contrôler le lien de téléchargement"],
+        },
+        {
+          key: "r2",
+          title: "Mise à jour de la documentation",
+          summary: "",
+          environmentId: "master" as EnvironmentId,
+          threadId: null,
+          items: ["Mettre à jour la procédure", "Confirmer la capture"],
+        },
+      ],
+    };
+    rpc.mockResolvedValue(frPage);
+    await screen.rerender(<Detail target={{ ...action, id: "recovery-fr" as ActionId }} />);
+    await expect
+      .element(screen.getByText("4 éléments de 2 rapports restent à vérifier"))
+      .toBeVisible();
+    await expect.element(screen.getByText(/ne pourra pas être rouverte/i)).toBeVisible();
+  } finally {
+    await updateClientSettings({ language: previous });
+  }
+});
+
+it("explains closed recovery consequences and older records without a saved report list in EN and FR", async () => {
+  const { Detail, rpc } = fixture();
+  const closedPage: RecoveryPage = {
+    ...batch("closed", ["Guide"]),
+    status: "resolved",
+    reportCount: 1,
+    itemCount: 2,
+  };
+  rpc.mockResolvedValueOnce(closedPage);
+  await using screen = await render(
+    <Detail
+      target={{
+        ...action,
+        id: "closed-en" as ActionId,
+        status: "resolved",
+        resolution: { optionId: "dismiss", locale: "en" },
+      }}
+    />,
+  );
+  await expect
+    .element(screen.getByText(/Closed without another review · 1 report · 2 items/))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText(/removed from the pending review queue.*cannot be reopened/i))
+    .toBeVisible();
+
+  const olderEmpty: RecoveryPage = {
+    version: "legacy",
+    visibility: "same",
+    status: "resolved",
+    reportCount: 0,
+    itemCount: 0,
+    unavailable: 0,
+    reports: [],
+    next: null,
+  };
+  rpc.mockResolvedValueOnce(olderEmpty);
+  await screen.rerender(
+    <Detail
+      target={{
+        ...action,
+        id: "legacy-empty-en" as ActionId,
+        status: "resolved",
+        resolution: { optionId: "dismiss" },
+      }}
+    />,
+  );
+  await expect.element(screen.getByText("Closed without another review")).toBeVisible();
+  await expect
+    .element(screen.getByText(/no recorded list of reports, so reliable details/i))
+    .toBeVisible();
+
+  const previous = getClientSettings().language;
+  try {
+    await updateClientSettings({ language: "fr" });
+    rpc.mockResolvedValueOnce(olderEmpty);
+    await screen.rerender(
+      <Detail
+        target={{
+          ...action,
+          id: "legacy-empty-fr" as ActionId,
+          status: "resolved",
+          resolution: { optionId: "dismiss" },
+        }}
+      />,
+    );
+    await expect.element(screen.getByText("Demande close sans nouvel examen")).toBeVisible();
+    await expect.element(screen.getByText(/ne conserve aucune liste de rapports/i)).toBeVisible();
+  } finally {
+    await updateClientSettings({ language: previous });
+  }
+});

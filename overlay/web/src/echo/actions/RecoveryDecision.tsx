@@ -1,7 +1,10 @@
 import {
   ECHO_RPC_METHODS,
   isWorkerRecovery,
+  pinnedResolutionLocale,
+  workerRecoveryCountTitle,
   type Action,
+  type ActionLocale,
   type RecoveryPage,
 } from "@echo/contracts";
 import { Link } from "@tanstack/react-router";
@@ -9,8 +12,9 @@ import { useEffect, useRef, useState } from "react";
 import type { EchoContextValue } from "../EchoProvider";
 import { threadRouteState } from "../sidebar/threadRouteState";
 import { Button } from "../t3";
+import { recoveryDecisionCopy } from "./actionLocale";
 import type { ReportCommit } from "./reportItems";
-import { useRecoveryAccess } from "./recoverySubjects";
+import { useRecoveryAccess, useRecoveryLanguage } from "./recoverySubjects";
 import { useActionDecisionLocale, usePublishRecoveryPageLocale } from "./useActionDecisionLocale";
 
 type Client = Pick<EchoContextValue, "rpc" | "activeHostEnvironmentId" | "status" | "state"> &
@@ -93,68 +97,61 @@ function listedItems(items: readonly string[]) {
 function WorkList({
   page,
   action,
-  fr,
+  locale,
   change,
   next,
 }: {
   page: Page;
   action: Action;
-  fr: boolean;
+  locale: ActionLocale;
   change?: string | undefined;
   next: () => void;
 }) {
+  const copy = recoveryDecisionCopy(locale);
   const saved = page.status === "resolved";
-  const retry = action.resolution?.optionId === "retry";
-  const unavailable = (n: number) =>
-    fr
-      ? `${count(n, "rapport")} indisponible${n === 1 ? "" : "s"}`
-      : `${count(n, "report")} unavailable`;
-  const receipt = retry
-    ? fr
-      ? "Nouvel examen demandé"
-      : "Returned for review"
-    : fr
-      ? "Demande close sans nouvel examen"
-      : "Closed without another review";
+  const snoozed = page.status === "snoozed";
+  const optionId = action.resolution?.optionId;
+  const retry = optionId === "retry";
+  const hasKnownOutcome = optionId === "retry" || optionId === "dismiss";
+  const receipt = retry ? copy.returnedReceipt : copy.closedReceipt;
   if (!page.reportCount)
-    return (
+    return saved ? (
+      <div role="status" className="my-4 space-y-1 text-sm text-muted-foreground">
+        {hasKnownOutcome && <p className="font-medium text-foreground">{receipt}</p>}
+        <p>{copy.olderNoList}</p>
+      </div>
+    ) : (
       <p role="status" className="text-sm text-muted-foreground">
-        {saved
-          ? fr
-            ? "Aucune liste de rapports n’a été conservée pour cette ancienne réponse."
-            : "This older answer has no recorded list of reports."
-          : fr
-            ? "Aucune tâche à réexaminer."
-            : "No work is available for this review."}
+        {copy.noPendingWork}
       </p>
     );
   return (
-    <section
-      aria-label={fr ? "Tâches à réexaminer" : "Work in this review"}
-      className="my-4 grid min-w-0 gap-2 text-sm"
-    >
+    <section aria-label={copy.sectionLabel} className="my-4 grid min-w-0 gap-2 text-sm">
       {change && !saved && (
         <p role="alert" className="text-warning-foreground">
-          {change}{" "}
-          {fr ? "Vérifiez la liste et choisissez à nouveau." : "Review the list and choose again."}
+          {change} {copy.reviewListAgain}
         </p>
       )}
       <div className="font-medium" role="status">
         {saved && receipt + " · "}
-        {count(page.reportCount, fr ? "rapport" : "report")} ·{" "}
-        {count(page.itemCount, fr ? "élément" : "item")}
+        {count(page.reportCount, copy.reportSingular)} · {count(page.itemCount, copy.itemSingular)}
       </div>
+      {!saved && (
+        <div className="space-y-1 text-xs text-muted-foreground">
+          {page.itemCount > 0 && (
+            <p className="font-medium text-foreground">
+              {workerRecoveryCountTitle(page.itemCount, page.reportCount, locale)}
+            </p>
+          )}
+          <p>{copy.openContext}</p>
+          {snoozed && <p>{copy.snoozedNote}</p>}
+        </div>
+      )}
       {saved && (
         <p className="text-xs text-muted-foreground">
-          {retry
-            ? fr
-              ? "La demande est enregistrée. L’exécution des tâches est suivie séparément."
-              : "This records a request for review. Execution is tracked separately."
-            : fr
-              ? "Aucune tâche n’a été marquée comme terminée."
-              : "This decision did not mark any work complete."}
+          {retry ? copy.savedRetryNote : copy.savedCloseNote}
           {page.unavailableAtDecision
-            ? ` ${unavailable(page.unavailableAtDecision)} ${fr ? "au moment de la décision." : "at the time."}`
+            ? ` ${copy.unavailableCount(page.unavailableAtDecision)} ${copy.unavailableAtDecisionSuffix}`
             : ""}
         </p>
       )}
@@ -185,30 +182,16 @@ function WorkList({
       ))}
       {page.unavailable > 0 && (
         <p className="text-xs text-muted-foreground">
-          {unavailable(page.unavailable)} {fr ? "actuellement." : "now."}{" "}
-          {saved
-            ? fr
-              ? "Pour consulter les détails, rétablissez la connexion et les droits d’accès d’origine."
-              : "Details require the original connection and access."
-            : fr
-              ? "Les deux choix incluent ces rapports. Si une machine est hors ligne, l’examen de ses tâches attendra sa reconnexion."
-              : "Both choices include these reports. Offline work waits for reconnection."}
+          {copy.unavailableCount(page.unavailable)} {copy.unavailableNowSuffix}{" "}
+          {saved ? copy.unavailableSavedDetail : copy.unavailableOpenDetail}
         </p>
       )}
       {page.next !== null && (
         <Button variant="outline" size="sm" onClick={next}>
-          {fr
-            ? `Afficher plus de rapports (${page.reports.length} sur ${page.reportCount - page.unavailable} disponibles)`
-            : `Show more reports (${page.reports.length} of ${page.reportCount - page.unavailable} available)`}
+          {copy.showMoreReports(page.reports.length, page.reportCount - page.unavailable)}
         </Button>
       )}
-      {!saved && (
-        <p className="text-xs text-muted-foreground">
-          {fr
-            ? "Reporter la décision laisse la demande ouverte sans interrompre les tâches en cours."
-            : "Snoozing postpones this decision without stopping work in progress."}
-        </p>
-      )}
+      {page.status === "open" && <p className="text-xs text-muted-foreground">{copy.snoozeHint}</p>}
     </section>
   );
 }
@@ -308,11 +291,25 @@ export function useRecoveryDecision(
   const page =
     connected && current?.source === origin && current.access === access ? current.page : undefined;
   usePublishRecoveryPageLocale(active ? action : null, page);
-  const { locale } = useActionDecisionLocale(active ? action : null, {
-    recoveryPage: page,
-    state,
-  });
-  const fr = locale === "fr";
+  const appLanguage = useRecoveryLanguage();
+  const { locale: decisionLocale, confirmedConversationLocale } = useActionDecisionLocale(
+    active ? action : null,
+    {
+      recoveryPage: page,
+      state,
+    },
+  );
+  // For older closed recoveries with neither a pinned locale nor a confirmed conversation locale
+  // (e.g. legacy records without a saved report list), keep stored Action text verbatim while
+  // rendering explanatory UI notices in the current app language.
+  const closedAction =
+    active &&
+    (action.status === "resolved" || action.status === "dismissed" || action.status === "expired");
+  const detailLocale: ActionLocale =
+    closedAction && !pinnedResolutionLocale(action) && confirmedConversationLocale === null
+      ? appLanguage
+      : decisionLocale;
+  const copy = recoveryDecisionCopy(detailLocale);
   const disabled =
     active &&
     (!canOperate ||
@@ -341,23 +338,19 @@ export function useRecoveryDecision(
     }
   }
   const controls = !active ? null : !connected ? (
-    <p role="status">
-      {fr
-        ? "Reconnectez-vous pour consulter les tâches en attente."
-        : "Reconnect to review the unfinished work."}
-    </p>
+    <p role="status">{copy.reconnectPrompt}</p>
   ) : page === null ? (
     <div role="alert">
-      {fr ? "Impossible de charger les rapports." : "Couldn’t load the review."}{" "}
+      {copy.loadError}{" "}
       <Button variant="outline" size="xs" onClick={() => reload()}>
-        {fr ? "Réessayer" : "Try again"}
+        {copy.tryAgain}
       </Button>
     </div>
   ) : !page ? (
-    <p role="status">{fr ? "Vérification des tâches en attente…" : "Checking unfinished work…"}</p>
+    <p role="status">{copy.checking}</p>
   ) : page.status !== action.status ? (
     <p role="status">
-      {fr ? "L’état de la demande a changé." : `This request is now ${page.status}.`}{" "}
+      {copy.statusChanged(page.status)}{" "}
       <Button
         variant="outline"
         size="xs"
@@ -366,23 +359,17 @@ export function useRecoveryDecision(
           reload();
         }}
       >
-        {fr ? "Actualiser" : "Refresh"}
+        {copy.refresh}
       </Button>
     </p>
   ) : page.status !== "resolved" && page.status !== "open" && page.status !== "snoozed" ? null : (
     <>
-      {!canOperate && page.status === "open" && (
-        <p role="status">
-          {fr
-            ? "Vous pouvez consulter ces tâches. Seul un opérateur peut décider de la suite."
-            : "You can review this work. An operator can choose what happens next."}
-        </p>
-      )}
+      {!canOperate && page.status === "open" && <p role="status">{copy.operatorOnly}</p>}
       <WorkList
         page={page}
         action={action}
-        fr={fr}
-        change={current?.change?.[locale]}
+        locale={detailLocale}
+        change={current?.change?.[detailLocale]}
         next={() => {
           if (!loading && page.next !== null) reload(page.next);
         }}

@@ -78,6 +78,7 @@ import {
   useT3ThreadShells,
 } from "../t3";
 import {
+  actionChromeCopy,
   actionKindBadgeVariant,
   actionKindLabel,
   actionTitleLookup,
@@ -86,7 +87,6 @@ import {
   formatActionResolution,
   decisionHistoryLabel,
   resolvedOptionLabel,
-  formatSnoozedUntilLabel,
   acceptsActionReply,
   actionDecision,
   missingActionContextNote,
@@ -96,7 +96,7 @@ import {
   type SnoozePreset,
 } from "./ActionView.logic";
 import { ActionDecisionPanel } from "./ActionDecisionPanel";
-import { actionHistoryLabels, presentActionForDisplay } from "./actionLocale";
+import { actionHistoryLabels, actionOptionCopy, presentActionForDisplay } from "./actionLocale";
 import { useRecoveryLanguage } from "./recoverySubjects";
 import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { useActionPermissions } from "./useActionPermissions";
@@ -108,22 +108,36 @@ import { SnoozeMenu } from "./SnoozeMenu";
 export function formatDiscussActionPrompt(
   action: Action,
   title = deriveProviderInputAsk(action),
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ): string {
-  const chosenOption = resolvedOptionLabel(action);
+  const fr = locale === "fr";
+  const chosenOption = resolvedOptionLabel(action, locale);
   const resolution = publicActionResolution(action);
-  const parts: Array<string> = [`Regarding action "${title}" (${action.status}):`];
+  const parts: Array<string> = [
+    fr
+      ? `À propos de l’action « ${title} » (${actionChromeCopy(locale).status[action.status]}).`
+      : `Regarding action "${title}" (${action.status}):`,
+  ];
   if (chosenOption) {
-    parts.push(`Decision: ${chosenOption}.`);
+    parts.push(fr ? `Le choix retenu est « ${chosenOption} ».` : `Decision: ${chosenOption}.`);
   } else if (resolution?.note) {
-    parts.push(`Decision note: ${resolution.note}`);
+    parts.push(
+      fr
+        ? `La réponse enregistrée est « ${resolution.note} ».`
+        : `Decision note: ${resolution.note}`,
+    );
   }
   if (resolution?.rationale) {
-    parts.push(`Rationale: ${resolution.rationale}`);
+    parts.push(
+      fr
+        ? `Le motif indiqué est « ${resolution.rationale} ».`
+        : `Rationale: ${resolution.rationale}`,
+    );
   }
   if (action.status === "snoozed" && action.snoozedUntil) {
-    parts.push(`Snoozed until ${formatSnoozedUntilLabel(action.snoozedUntil)}.`);
+    parts.push(actionChromeCopy(locale).returns(action.snoozedUntil) + ".");
   }
-  parts.push("Can you review this with me?");
+  parts.push(fr ? "Peux-tu examiner cette action avec moi ?" : "Can you review this with me?");
   return parts.join(" ");
 }
 
@@ -144,23 +158,25 @@ function matchesActionsFilter(action: Action, filter: ActionsSurfaceFilter): boo
   }
 }
 
-function actionStatusPill(action: Action): {
+function actionStatusPill(
+  action: Action,
+  locale: ActionLocale,
+): {
   readonly label: string;
   readonly variant: "warning" | "info" | "success" | "secondary" | "outline";
 } {
-  if (action.status === "open") {
-    return { label: "Open", variant: "warning" };
-  }
-  if (action.status === "snoozed") {
-    return { label: "Snoozed", variant: "info" };
-  }
-  if (action.status === "resolved") {
-    return { label: decisionHistoryLabel(action), variant: "success" };
-  }
-  if (action.status === "dismissed") {
-    return { label: "Dismissed", variant: "secondary" };
-  }
-  return { label: "Expired", variant: "outline" };
+  const label =
+    action.status === "resolved"
+      ? decisionHistoryLabel(action, locale)
+      : actionChromeCopy(locale).status[action.status];
+  const variants = {
+    open: "warning",
+    snoozed: "info",
+    resolved: "success",
+    dismissed: "secondary",
+    expired: "outline",
+  } as const;
+  return { label, variant: variants[action.status] };
 }
 
 function actionResolutionSummary(
@@ -169,11 +185,6 @@ function actionResolutionSummary(
   presentedSummary?: string,
 ): string | null {
   const labels = actionHistoryLabels(locale);
-  if (action.status === "snoozed") {
-    return action.snoozedUntil
-      ? `Returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
-      : "Snoozed";
-  }
   if (action.status === "resolved") {
     const optionLabel = resolvedOptionLabel(action, locale);
     if (actionDecision(action) === "manual") return optionLabel ?? labels.resolvedFallback;
@@ -203,17 +214,19 @@ function actionResolutionSummary(
   return (presentedSummary ?? action.summary) || null;
 }
 
-const FILTER_OPTIONS: ReadonlyArray<{
+function filterOptions(fr: boolean): ReadonlyArray<{
   readonly id: ActionsSurfaceFilter;
   readonly label: string;
-}> = [
-  { id: "all", label: "All" },
-  { id: "open", label: "Open" },
-  { id: "snoozed", label: "Snoozed" },
-  { id: "by_you", label: "By you" },
-  { id: "by_echo", label: "By Echo" },
-  { id: "dismissed", label: "Dismissed or expired" },
-];
+}> {
+  return [
+    { id: "all", label: fr ? "Toutes" : "All" },
+    { id: "open", label: fr ? "Ouvertes" : "Open" },
+    { id: "snoozed", label: fr ? "Reportées" : "Snoozed" },
+    { id: "by_you", label: fr ? "Par vous" : "By you" },
+    { id: "by_echo", label: fr ? "Par Echo" : "By Echo" },
+    { id: "dismissed", label: fr ? "Ignorées ou expirées" : "Dismissed or expired" },
+  ];
+}
 
 interface ListVisit {
   search: string;
@@ -256,6 +269,8 @@ export function ActionsSurface({
 }) {
   const { state, mutate } = useEcho();
   const appLanguage = useRecoveryLanguage();
+  const chrome = actionChromeCopy(appLanguage);
+  const fr = appLanguage === "fr";
   const t3Threads = useT3ThreadShells();
   const threadTitles = new Map(
     t3Threads.map((t) => [
@@ -327,6 +342,7 @@ export function ActionsSurface({
     }
   }
 
+  const filters = filterOptions(fr);
   const q = search.trim().toLowerCase();
   const filteredActions = scopedActions.filter((action) => {
     if (!matchesActionsFilter(action, filter)) return false;
@@ -350,10 +366,9 @@ export function ActionsSurface({
         snoozedUntil: preset.snoozedUntil,
       });
       const toastId = toastManager.add({
-        title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
-        description: `Returns ${preset.toastLabel}.`,
+        ...chrome.snoozeToast(preset, wasSnoozed),
         actionProps: {
-          children: wasSnoozed ? "Wake now" : "Undo",
+          children: wasSnoozed ? chrome.wakeNow : chrome.undo,
           onClick: () => {
             toastManager.close(toastId);
             void mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
@@ -362,7 +377,7 @@ export function ActionsSurface({
       });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't snooze Action",
+        title: chrome.snoozeError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -377,13 +392,17 @@ export function ActionsSurface({
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
       toastManager.add({
-        title: "Action woken",
-        description: deriveProviderInputAsk(action, { subject: subjectForAction(action) }),
+        title: chrome.backInInbox,
+        description: presentActionForDisplay(action, {
+          state,
+          appLanguage,
+          subject: subjectForAction(action),
+        }).ask,
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't wake Action",
+        title: chrome.wakeError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -410,18 +429,22 @@ export function ActionsSurface({
             type="search"
             value={search}
             onChange={(e) => setSearch(e.currentTarget.value)}
-            placeholder="Search actions and decisions…"
-            aria-label="Search actions and decisions"
+            placeholder={
+              fr ? "Rechercher des actions et des décisions…" : "Search actions and decisions…"
+            }
+            aria-label={
+              fr ? "Rechercher des actions et des décisions" : "Search actions and decisions"
+            }
             className="w-full [&_input]:pl-8"
           />
         </div>
 
         <div
           role="tablist"
-          aria-label="Filter actions by status"
+          aria-label={fr ? "Filtrer les actions par état" : "Filter actions by status"}
           className="flex flex-wrap items-center gap-1"
         >
-          {FILTER_OPTIONS.map((option) => {
+          {filters.map((option) => {
             const count = countsByFilter[option.id];
             const active = filter === option.id;
             if (option.id !== "all" && option.id !== "snoozed" && count === 0 && !active) {
@@ -457,18 +480,30 @@ export function ActionsSurface({
           <div className="flex flex-col items-center justify-center px-5 py-12 text-center">
             <InboxIcon className="size-6 text-muted-foreground/60" />
             <p className="mt-3 text-xs font-medium text-foreground">
-              {q
-                ? "No matching actions"
-                : filter === "all"
-                  ? threadRef
-                    ? "No actions on this thread yet"
-                    : "No actions yet"
-                  : `No ${FILTER_OPTIONS.find((f) => f.id === filter)?.label.toLowerCase() ?? ""} actions`}
+              {fr
+                ? q
+                  ? "Aucune action correspondante"
+                  : filter !== "all"
+                    ? "Aucune action avec ce filtre"
+                    : threadRef
+                      ? "Aucune action dans ce fil"
+                      : "Aucune action"
+                : q
+                  ? "No matching actions"
+                  : filter === "all"
+                    ? threadRef
+                      ? "No actions on this thread yet"
+                      : "No actions yet"
+                    : `No ${filters.find((f) => f.id === filter)?.label.toLowerCase() ?? ""} actions`}
             </p>
             <p className="mt-1 max-w-[28ch] text-2xs leading-relaxed text-muted-foreground">
-              {q
-                ? `Nothing matches "${search.trim()}".`
-                : "Approvals, questions, snoozed items, and past decisions will appear here."}
+              {fr
+                ? q
+                  ? `Aucun résultat pour « ${search.trim()} ».`
+                  : "Les demandes d’approbation, questions, actions reportées et décisions passées s’afficheront ici."
+                : q
+                  ? `Nothing matches "${search.trim()}".`
+                  : "Approvals, questions, snoozed items, and past decisions will appear here."}
             </p>
           </div>
         ) : (
@@ -483,9 +518,12 @@ export function ActionsSurface({
                 subject: threadTitle,
               });
               const displayTitle = presented.ask;
-              const statusPill = actionStatusPill(action);
-              const snippet = actionResolutionSummary(action, presented.locale, presented.summary);
-              const listReceipt = reportDecisionListReceipt(action);
+              const statusPill = actionStatusPill(action, appLanguage);
+              const snippet =
+                action.status === "snoozed"
+                  ? chrome.returns(action.snoozedUntil)
+                  : actionResolutionSummary(action, presented.locale, presented.summary);
+              const listReceipt = reportDecisionListReceipt(action, presented.locale);
               const isBusy = busyActionId === action.id;
               const timestamp =
                 action.status === "open"
@@ -508,7 +546,7 @@ export function ActionsSurface({
                     <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
                       <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
                         <ActionKindGlyph kind={action.kind} className="size-2.5" />
-                        <span>{actionKindLabel(action)}</span>
+                        <span>{actionKindLabel(action, appLanguage)}</span>
                       </Badge>
                       <Badge variant={statusPill.variant} size="sm">
                         {action.resolvedBy === "echo" && action.status === "resolved" ? (
@@ -530,7 +568,9 @@ export function ActionsSurface({
                         <span className="min-w-0 truncate">{threadTitle}</span>
                       ) : null}
                       {timestamp ? (
-                        <span className="ml-auto shrink-0 tabular-nums">{timestamp}</span>
+                        <span className="ml-auto shrink-0 tabular-nums">
+                          {chrome.age(timestamp)}
+                        </span>
                       ) : null}
                     </div>
 
@@ -558,7 +598,6 @@ export function ActionsSurface({
                         align="end"
                         showShortcut={false}
                         stopTriggerPropagation
-                        triggerLabel="Snooze"
                         triggerRender={<Button variant="ghost-muted" size="xs" disabled={isBusy} />}
                         onSelectPreset={(preset) => void handleSnooze(action, preset)}
                       />
@@ -574,7 +613,7 @@ export function ActionsSurface({
                           }}
                         >
                           <AlarmClockIcon className="size-3" />
-                          <span>Wake</span>
+                          <span>{chrome.wake}</span>
                         </Button>
                         <SnoozeMenu
                           disabled={isBusy}
@@ -584,7 +623,7 @@ export function ActionsSurface({
                           align="end"
                           showShortcut={false}
                           stopTriggerPropagation
-                          triggerLabel="Change time"
+                          triggerLabel={chrome.changeTime}
                           triggerRender={
                             <Button variant="ghost-muted" size="xs" disabled={isBusy} />
                           }
@@ -655,8 +694,11 @@ export function ActionDetailSurface({
 
   const action = state.actions.get(actionId) ?? null;
   const appLanguage = useRecoveryLanguage();
+  const chrome = actionChromeCopy(appLanguage);
+  const fr = appLanguage === "fr";
   const { locale: decisionLocale, confirmedConversationLocale } = useActionDecisionLocale(action);
   const historyLabels = actionHistoryLabels(decisionLocale);
+  const optionCopy = actionOptionCopy(decisionLocale);
   const workerFacts = useWorkerQuestionFacts(action);
   const quickStep = quickWorkerStep(action);
   const contextId = useId();
@@ -710,7 +752,7 @@ export function ActionDetailSurface({
       return true;
     } catch (err) {
       toastManager.add({
-        title: "Couldn't resolve Action",
+        title: historyLabels.saveErrorToastTitle,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -740,11 +782,11 @@ export function ActionDetailSurface({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 px-5 py-10 text-center">
         <XCircleIcon className="size-6 text-muted-foreground" />
-        <p className="text-xs font-medium text-foreground">Action not found</p>
+        <p className="text-xs font-medium text-foreground">{chrome.notFound}</p>
         {onBack ? (
           <Button variant="outline" size="xs" onClick={onBack}>
             <ArrowLeftIcon className="size-3" />
-            <span>Back to Actions</span>
+            <span>{fr ? "Retour aux actions" : "Back to Actions"}</span>
           </Button>
         ) : null}
       </div>
@@ -781,7 +823,7 @@ export function ActionDetailSurface({
   );
   const recommendedOptionId = resolveRecommendedOptionId(action);
   const resolved = formatActionResolution(action, decisionLocale);
-  const statusPill = actionStatusPill(action);
+  const statusPill = actionStatusPill(action, appLanguage);
 
   const handleSnooze = async (preset: SnoozePreset) => {
     if (controlsDisabled) return;
@@ -795,12 +837,11 @@ export function ActionDetailSurface({
         snoozedUntil: preset.snoozedUntil,
       });
       toastManager.add({
-        title: wasSnoozed ? "Snooze time updated" : "Action snoozed",
-        description: `Returns ${preset.toastLabel}.`,
+        ...chrome.snoozeToast(preset, wasSnoozed),
       });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't snooze Action",
+        title: chrome.snoozeError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -818,13 +859,13 @@ export function ActionDetailSurface({
     try {
       await mutate<Action>(ECHO_RPC_METHODS.actionsUnsnooze, { actionId: action.id });
       toastManager.add({
-        title: "Action back in inbox",
-        description: titleFor(action),
+        title: chrome.backInInbox,
+        description: displayTitle,
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't wake Action",
+        title: chrome.wakeError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -840,12 +881,17 @@ export function ActionDetailSurface({
     submitting.current = true;
     setBusy(true);
     try {
-      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, { actionId: action.id });
+      await mutate<Action>(ECHO_RPC_METHODS.actionsDismiss, {
+        actionId: action.id,
+        ...(action.dedupeKey.startsWith("launch-picker:") && {
+          expectedLaunchKey: action.dedupeKey,
+        }),
+      });
       sideChat.clearAttached();
-      toastManager.add({ title: "Action dismissed", description: titleFor(action) });
+      toastManager.add({ title: chrome.dismissed, description: displayTitle });
     } catch (err) {
       toastManager.add({
-        title: "Couldn't dismiss Action",
+        title: chrome.dismissError,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -872,7 +918,7 @@ export function ActionDetailSurface({
             <>
               <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
                 <ActionKindGlyph kind={action.kind} className="size-2.5" />
-                <span>{actionKindLabel(action)}</span>
+                <span>{actionKindLabel(action, appLanguage)}</span>
               </Badge>
               <Badge variant={statusPill.variant} size="sm">
                 {statusPill.label}
@@ -882,20 +928,22 @@ export function ActionDetailSurface({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {decision !== "manual" && onDiscussInChat ? (
+          {decision !== "manual" && decision !== "issue_draft" && onDiscussInChat ? (
             <Button
               variant="ghost-muted"
               size="xs"
               disabled={controlsDisabled}
-              onClick={() => onDiscussInChat(formatDiscussActionPrompt(action, displayTitle))}
+              onClick={() =>
+                onDiscussInChat(formatDiscussActionPrompt(action, displayTitle, decisionLocale))
+              }
             >
               <MessageSquarePlusIcon className="size-3.5" />
-              <span>Discuss</span>
+              <span>{fr ? "Discuter" : "Discuss"}</span>
             </Button>
           ) : null}
           <Button variant="ghost-muted" size="xs" onClick={openFullPage}>
             <Maximize2Icon className="size-3" />
-            <span>Full page</span>
+            <span>{fr ? "Pleine page" : "Full page"}</span>
           </Button>
         </div>
       </div>
@@ -909,7 +957,7 @@ export function ActionDetailSurface({
               <>
                 <Badge variant={actionKindBadgeVariant(action.kind)} size="sm">
                   <ActionKindGlyph kind={action.kind} className="size-2.5" />
-                  <span>{actionKindLabel(action)}</span>
+                  <span>{actionKindLabel(action, appLanguage)}</span>
                 </Badge>
                 <Badge variant={statusPill.variant} size="sm">
                   {statusPill.label}
@@ -919,17 +967,7 @@ export function ActionDetailSurface({
 
             <span className="inline-flex items-center gap-1 tabular-nums">
               <ClockIcon className="size-3 shrink-0" />
-              <span>
-                {action.status === "open"
-                  ? `Waiting ${shortAge(action.createdAt) || "now"}`
-                  : action.status === "snoozed"
-                    ? action.snoozedUntil
-                      ? `Returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
-                      : "Snoozed"
-                    : action.status === "resolved"
-                      ? `${action.resolvedBy === "echo" ? "Handled" : "Resolved"} ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`
-                      : `${action.status === "dismissed" ? "Dismissed" : "Expired"} ${shortAge(action.resolvedAt ?? action.createdAt) || "just now"}`}
-              </span>
+              <span>{chrome.timing(action, shortAge(action.resolvedAt ?? action.createdAt))}</span>
             </span>
 
             {space ? (
@@ -997,7 +1035,7 @@ export function ActionDetailSurface({
                 >
                   <ExternalLinkIcon className="size-3" />
                   <span className="max-w-[180px] truncate">
-                    {workerThreadTitle(threadShell?.title, action.threadId) ?? "Open thread"}
+                    {workerThreadTitle(threadShell?.title, action.threadId) ?? chrome.openThread}
                   </span>
                 </Button>
               ) : null}
@@ -1096,7 +1134,7 @@ export function ActionDetailSurface({
                           </span>
                           {choice.recommended && (
                             <span className="ms-2 text-2xs text-success-foreground">
-                              Recommended
+                              {optionCopy.recommended}
                             </span>
                           )}
                           <ChoiceDetails
@@ -1118,7 +1156,13 @@ export function ActionDetailSurface({
                           : `${action.steps.length} questions need your answers.`}
                     </span>
                     <Button size="xs" onClick={openFullPage}>
-                      {quickStep ? "Open full view" : "Answer in full view"}
+                      {fr
+                        ? quickStep
+                          ? "Ouvrir la vue complète"
+                          : "Répondre en vue complète"
+                        : quickStep
+                          ? "Open full view"
+                          : "Answer in full view"}
                     </Button>
                   </div>
                 </div>
@@ -1148,18 +1192,18 @@ export function ActionDetailSurface({
                           {isRecommended ? (
                             <span className="inline-flex items-center gap-0.5 text-2xs text-success-foreground">
                               <SparklesIcon className="size-3" />
-                              <span>Recommended</span>
+                              <span>{optionCopy.recommended}</span>
                             </span>
                           ) : null}
                         </span>
-                        {optionDetailLines(action, opt).map((line) => (
+                        {optionDetailLines(action, opt, decisionLocale).map((line) => (
                           <span
                             key={`${line.kind}:${line.text}`}
                             className="text-2xs wrap-anywhere text-muted-foreground"
                           >
                             {line.kind === "recommendation" ? (
                               <span className="font-medium text-foreground/80">
-                                Why recommended:{" "}
+                                {optionCopy.whyRecommendedPrefix}
                               </span>
                             ) : null}
                             {line.text}
@@ -1171,9 +1215,13 @@ export function ActionDetailSurface({
                 </div>
               ) : (
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-muted-foreground">Open in full view to type a reply.</span>
+                  <span className="text-muted-foreground">
+                    {fr
+                      ? "Ouvrez la vue complète pour rédiger une réponse."
+                      : "Open in full view to type a reply."}
+                  </span>
                   <Button size="xs" onClick={openFullPage}>
-                    Open full view
+                    {fr ? "Ouvrir la vue complète" : "Open full view"}
                   </Button>
                 </div>
               )}
@@ -1189,7 +1237,7 @@ export function ActionDetailSurface({
                   triggerRender={<Button variant="outline" size="xs" disabled={controlsDisabled} />}
                   onSelectPreset={(preset) => void handleSnooze(preset)}
                 />
-                {!isRecoveryChoice(action) && (
+                {decision !== "issue_draft" && !isRecoveryChoice(action) && (
                   <Button
                     variant="ghost-muted"
                     size="xs"
@@ -1197,26 +1245,19 @@ export function ActionDetailSurface({
                     onClick={() => void handleDismiss()}
                   >
                     <XIcon className="size-3" />
-                    <span>Dismiss</span>
+                    <span>{chrome.dismiss}</span>
                   </Button>
                 )}
               </div>
             </div>
           ) : action.status === "snoozed" ? (
             <div className="space-y-2.5 rounded-xl border border-border bg-card p-3 text-xs">
-              <p className="font-medium text-foreground">
-                Snoozed
-                {action.snoozedUntil
-                  ? ` · returns ${formatSnoozedUntilLabel(action.snoozedUntil)}`
-                  : ""}
-              </p>
-              <p className="text-muted-foreground">
-                Wakes automatically if the thread changes, or wake it now to answer.
-              </p>
+              <p className="font-medium text-foreground">{chrome.returns(action.snoozedUntil)}</p>
+              <p className="text-muted-foreground">{chrome.wakeHint}</p>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button size="xs" disabled={controlsDisabled} onClick={() => void handleWake()}>
                   {busy ? <Spinner size="xs" /> : <AlarmClockIcon className="size-3" />}
-                  <span>Wake now</span>
+                  <span>{chrome.wakeNow}</span>
                 </Button>
                 <SnoozeMenu
                   disabled={controlsDisabled}
@@ -1225,7 +1266,7 @@ export function ActionDetailSurface({
                   side="bottom"
                   align="start"
                   showShortcut={false}
-                  triggerLabel="Change time"
+                  triggerLabel={chrome.changeTime}
                   triggerRender={<Button variant="outline" size="xs" disabled={controlsDisabled} />}
                   onSelectPreset={(preset) => void handleSnooze(preset)}
                 />
@@ -1303,7 +1344,7 @@ export function ActionDetailSurface({
           ) : (
             <div className="space-y-2 rounded-xl border border-border bg-card p-3 text-xs">
               <p className="font-medium text-foreground">
-                {action.status === "dismissed" ? "Action dismissed" : "Action expired"}
+                {action.status === "dismissed" ? chrome.dismissed : chrome.expired}
               </p>
               <ActionRecovery action={action} disabled={controlsDisabled} />
             </div>
@@ -1312,17 +1353,17 @@ export function ActionDetailSurface({
           {/* Evidence */}
           {!reports.showingRecovery &&
           action.evidence.length > 0 &&
-          !(isOpen && decision === "permission") ? (
+          !(isOpen && (decision === "permission" || decision === "issue_draft")) ? (
             <section className="space-y-2">
               <h3 className="text-2xs font-medium text-muted-foreground">
                 Evidence ({action.evidence.length})
               </h3>
-              <EvidenceBlocks blocks={action.evidence} />
+              <EvidenceBlocks blocks={action.evidence} issueDraft={decision === "issue_draft"} />
             </section>
           ) : null}
 
           {/* Persisted Ask-first Q&A + Thread Side-Chat link */}
-          {decision !== "manual" && (
+          {decision !== "manual" && decision !== "issue_draft" && (
             <fieldset className="contents" disabled={controlsDisabled}>
               <AskFirst
                 sideChat={sideChat}

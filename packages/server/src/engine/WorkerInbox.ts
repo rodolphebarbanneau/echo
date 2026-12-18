@@ -127,6 +127,18 @@ type Report = ReturnType<typeof parseWorkerReport>["report"] & {
 };
 const itemsOf = (row: ResultRow) => JSON.parse(row.items_json) as ReportItem[];
 const reportOf = (row: ResultRow) => JSON.parse(row.report_json) as Report;
+// This only settles the parser's housekeeping marker. A partial result, a
+// missing analysis, a Goal check or an actual observation needs its own review.
+const completeForReview = (report: Report) =>
+  report.nativeStatus === "completed" &&
+  (report.outcome === "completed" || report.outcome === "unverified") &&
+  report.coverage === "complete" &&
+  !report.truncated &&
+  !report.inconsistent &&
+  (report.analysis === "complete" || report.analysis === "not_required") &&
+  report.checkIds.length === 0;
+const isReviewMarker = (item: ReportItem) =>
+  item.id === "review" && item.kind === "review" && !item.origin && !item.suggestedKind;
 const workerReply = ({ payload }: FleetEvent) =>
   String(payload.latestReply || payload.failure || "");
 const inferredPrerequisites = (items: ReportItem[]) =>
@@ -153,6 +165,19 @@ const needsAnalysis = (item: ReportItem) =>
   item.id === "review" ||
   (item.kind === "review" && item.origin === "analysis") ||
   (item.kind === "task" && /\b(?:after|once|until|après|ensuite)\b/iu.test(item.text));
+
+function blockedDecisionError(decision: Action, taskReason?: string) {
+  const subject = taskReason === undefined ? "A prerequisite for this task" : "This task";
+  const path = `/echo/actions/${encodeURIComponent(decision.id)}`;
+  const status = decision.status === "snoozed" ? "snoozed" : "open";
+  // For a dependency, name only the authorized decision, without copying
+  // the reasons or text of any intervening report items.
+  const reason = cutUtf16Safe(redactCredentials(taskReason ?? decision.ask).trim(), 300);
+  const detail = reason ? `: ${/[.!?…]$/u.test(reason) ? reason : `${reason}.`}` : ".";
+  return new Error(
+    `${subject} is blocked on ${status} decision ${decision.id} (${path})${detail} Open ${path} or wait for the decision instead of creating a duplicate request.`,
+  );
+}
 
 function compactEvent(row: ResultRow): FleetEvent {
   const report = reportOf(row);
@@ -571,6 +596,23 @@ export class WorkerInbox {
           };
         continue;
       }
+      // Reanalysis of the same complete source can downgrade a previously
+      // dismissed task to an observation. A change of label alone supplies
+      // no new evidence. New captures, decisions and specific hints survive.
+      if (
+        report.analysis === "complete" &&
+        entry.kind === "review" &&
+        entry.origin === "analysis" &&
+        entry.offset !== undefined &&
+        !entry.suggestedKind &&
+        items.some(
+          (item) =>
+            item.disposition?.kind === "extraction_error" &&
+            item.offset === entry.offset &&
+            item.text === entry.text,
+        )
+      )
+        continue;
       additional.push(entry);
     }
     let routingReport = report;
@@ -976,13 +1018,28 @@ export class WorkerInbox {
       at: nowIso(),
     };
     const recovery = this.pendingRecovery(spaceId, items.find((i) => i.id === itemId)?.disposition);
+    const updated = items.map((item) => (item.id === itemId ? { ...item, disposition } : item));
+    const marker = updated.findIndex(isReviewMarker);
+    const previous = updated[marker]?.disposition;
+    if (
+      marker >= 0 &&
+      (!previous || (recovery && previous.kind === "action" && previous.reference === recovery)) &&
+      completeForReview(reportOf(row)) &&
+      updated.every(
+        (item, index) => index === marker || item.disposition?.kind === "extraction_error",
+      )
+    ) {
+      updated[marker] = {
+        ...updated[marker]!,
+        disposition: {
+          kind: "handled",
+          reason: "All extracted items were individually dismissed as extraction errors.",
+          at: disposition.at,
+        },
+      };
+    }
     // Keep sibling attempts, wake receipts and all dependency edges intact.
-    this.saveItems(
-      row,
-      items.map((item) => (item.id === itemId ? { ...item, disposition } : item)),
-      false,
-      { actor, extraction: itemId },
-    );
+    this.saveItems(row, updated, false, { actor, extraction: itemId });
     if (recovery) this.refreshRecovery(spaceId, recovery);
     return { revision: revision + 1 };
   }
@@ -1063,6 +1120,24 @@ export class WorkerInbox {
     return statuses.includes("review") ? "review" : "ready";
   }
 
+  // Use one live view of dependencies for the Work UI and conversational
+  // restart links. A delegated run or answered question may already be ready.
+  private reportPrerequisites(row: ResultRow, items: readonly ReportItem[]) {
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const cache = new Map<string, ReportItemPrerequisiteStatus>();
+    const directStatus = (depId: string) => {
+      const cached = cache.get(depId);
+      if (cached) return cached;
+      const status = this.prerequisiteState(row, byId.get(depId), true);
+      cache.set(depId, status);
+      return status;
+    };
+    return {
+      byId,
+      prerequisites: (item: ReportItem) => this.itemPrerequisiteSummary(byId, directStatus, item),
+    };
+  }
+
   private itemPrerequisiteSummary(
     byId: ReadonlyMap<string, ReportItem>,
     directStatus: (depId: string) => ReportItemPrerequisiteStatus,
@@ -1098,11 +1173,28 @@ export class WorkerInbox {
     return { status, stoppedIds, hasWaiting, hasReview };
   }
 
-  private checkPrerequisiteReportStops(row: ResultRow, items: ReportItem[], item: ReportItem) {
-    if (!item.dependsOn?.length) return;
+  private blockingDecision(spaceId: SpaceId, item: ReportItem) {
+    const link = item.disposition;
+    if (link?.kind !== "blocked" && link?.kind !== "action") return null;
+    const action = this.accessiblePendingDecision(spaceId, link.reference);
+    if (
+      !action ||
+      action.dedupeKey.startsWith("worker-recovery:") ||
+      isProjectPicker(action) ||
+      isTargetGuidance(action)
+    )
+      return null;
+    return action;
+  }
+
+  private firstPrerequisiteDecision(row: ResultRow, items: ReportItem[], item: ReportItem) {
+    if (!item.dependsOn?.length) return null;
     const byId = new Map(items.map((entry) => [entry.id, entry]));
     const visited = new Set<string>([item.id]);
     const queue = [...item.dependsOn];
+    let decision: Action | null = null;
+    // Breadth-first in report order. A user stop anywhere on an unresolved
+    // path takes priority, even after finding a nearer pending decision.
     while (queue.length > 0) {
       const depId = queue.shift()!;
       if (visited.has(depId)) continue;
@@ -1110,12 +1202,15 @@ export class WorkerInbox {
       const dep = byId.get(depId);
       if (!dep) continue;
       checkReportStop(this.store, row.space_id, dep, true);
-      if (this.prerequisiteState(row, dep) !== "ready" && dep.dependsOn?.length) {
+      const state = this.prerequisiteState(row, dep);
+      if (state === "waiting") decision ??= this.blockingDecision(row.space_id, dep);
+      if (state !== "ready" && dep.dependsOn?.length) {
         for (const next of dep.dependsOn) {
           if (!visited.has(next)) queue.push(next);
         }
       }
     }
+    return decision;
   }
 
   // Budget deferrals retain the local analysis with an "unavailable" label.
@@ -1149,6 +1244,13 @@ export class WorkerInbox {
         .all(row.id, row.space_id, row.assignment_revision, row.run_id)
         .map((op) => op.item_id),
     );
+    for (const itemId of this.store.pendingLaunchCheckItems(
+      row.space_id,
+      row.id,
+      row.assignment_revision,
+      row.run_id,
+    ))
+      waiting.add(itemId);
     const pending = items.filter((item) => {
       if (!isPending(item) || waiting.has(item.id) || (analyzing && needsAnalysis(item)))
         return false;
@@ -1326,17 +1428,10 @@ export class WorkerInbox {
       item.disposition?.kind === "blocked" &&
       !awaitingThisApproval
     ) {
-      this.checkPrerequisiteReportStops(row, items, item);
-      const decision = this.accessiblePendingDecision(spaceId, item.disposition.reference);
-      if (decision && !decision.dedupeKey.startsWith("worker-recovery:")) {
-        const path = `/echo/actions/${encodeURIComponent(decision.id)}`;
-        const status = decision.status === "snoozed" ? "snoozed" : "open";
-        const reason = cutUtf16Safe(redactCredentials(item.disposition.reason).trim(), 300);
-        const detail = reason ? `: ${/[.!?…]$/u.test(reason) ? reason : `${reason}.`}` : ".";
-        throw new Error(
-          `This task is blocked on ${status} decision ${decision.id} (${path})${detail} Open ${path} or wait for the decision instead of creating a duplicate request.`,
-        );
-      }
+      const prerequisite = this.firstPrerequisiteDecision(row, items, item);
+      const decision = this.blockingDecision(spaceId, item);
+      if (decision) throw blockedDecisionError(decision, item.disposition.reason);
+      if (prerequisite) throw blockedDecisionError(prerequisite);
     }
     if (
       !row ||
@@ -1349,7 +1444,8 @@ export class WorkerInbox {
     if (needsAnalysis(item) && this.awaitingAnalysis(row))
       throw new Error("Wait for prerequisite analysis before starting this task.");
     if (this.prerequisites(row, items, item) !== "ready") {
-      this.checkPrerequisiteReportStops(row, items, item);
+      const decision = this.firstPrerequisiteDecision(row, items, item);
+      if (decision) throw blockedDecisionError(decision);
       throw new Error("A prerequisite is still open. Continue independent work.");
     }
     return { resultId, itemId, ownerRevision: row.assignment_revision, runId: row.run_id };
@@ -1573,18 +1669,7 @@ export class WorkerInbox {
       const items = itemsOf(row);
       const source = id && this.ownsSource(row);
       const reviews = source && canReviewExtractions ? this.reviewExtractions(row, items) : null;
-      const byId = id || action ? new Map(items.map((item) => [item.id, item])) : undefined;
-      const prereqCache = byId ? new Map<string, ReportItemPrerequisiteStatus>() : undefined;
-      const directPrereq =
-        byId && prereqCache
-          ? (depId: string) => {
-              const cached = prereqCache.get(depId);
-              if (cached) return cached;
-              const status = this.prerequisiteState(row, byId.get(depId), true);
-              prereqCache.set(depId, status);
-              return status;
-            }
-          : undefined;
+      const dependencies = id || action ? this.reportPrerequisites(row, items) : undefined;
       return {
         id: row.id,
         spaceId: row.space_id,
@@ -1628,10 +1713,7 @@ export class WorkerInbox {
                 })
                 .filter((item) => !includePending || (item.canStop && !linked(row, item)))
                 .map((item) => {
-                  const prerequisiteState =
-                    byId && directPrereq
-                      ? this.itemPrerequisiteSummary(byId, directPrereq, item)
-                      : undefined;
+                  const prerequisiteState = dependencies?.prerequisites(item);
                   const projected = prerequisiteState ? { ...item, prerequisiteState } : item;
                   if (projected.disposition?.kind === "waiting") {
                     return {
@@ -1802,7 +1884,7 @@ export class WorkerInbox {
     const visible = canManageReportDecision(this.store, action);
     return reportStopHistory(action, (id) => {
       const row = spaceId && visible && this.row(spaceId, id);
-      return row ? itemsOf(row) : undefined;
+      return row ? this.reportPrerequisites(row, itemsOf(row)) : undefined;
     });
   }
 
@@ -2257,7 +2339,7 @@ export class WorkerInbox {
             ? { itemId: change.extraction, revision: row.revision }
             : {}),
       },
-      () => {
+      (emit) => {
         this.history(row);
         // A report restart creates new work for review. A queued or delivered
         // wake for the older revision must not suppress or count that review.
@@ -2278,6 +2360,8 @@ export class WorkerInbox {
             row.revision,
           );
         if (!changed.changes) throw new Error("Worker report changed. Read the current revision.");
+        if (change && change.decision?.operation !== "restart")
+          this.store.expireUnavailableLaunchChecks(row.space_id, emit, row.id);
       },
     );
   }
@@ -2498,24 +2582,13 @@ export class WorkerInbox {
       if (!row || row.handled_at) continue;
       const pending = this.actionable(row);
       if (!pending.length || this.dispatcher.hasEvent(row.id)) continue;
-      if (row.attempts < 2) {
-        this.schedule(row);
-        continue;
-      }
-      // The synthetic review marker is bookkeeping, not a user decision.
-      // Only retire that marker after two delivered reviews, never a task,
-      // an uncertain excerpt, a missing result or an outstanding Goal check.
-      const report = reportOf(row);
+      // One completed delivery is sufficient for unchanged bookkeeping.
+      // Keep the full retry budget for any unaccounted work or observation.
       if (
+        row.attempts >= 1 &&
         pending.length === 1 &&
-        pending[0]?.id === "review" &&
-        report.nativeStatus === "completed" &&
-        (report.outcome === "completed" || report.outcome === "unverified") &&
-        report.coverage === "complete" &&
-        !report.truncated &&
-        !report.inconsistent &&
-        (report.analysis === "complete" || report.analysis === "not_required") &&
-        report.checkIds.length === 0 &&
+        isReviewMarker(pending[0]!) &&
+        completeForReview(reportOf(row)) &&
         itemsOf(row).every(
           (item) =>
             item.id === "review" ||
@@ -2539,12 +2612,16 @@ export class WorkerInbox {
                   ...item,
                   disposition: {
                     kind: "handled",
-                    reason: "The complete report was delivered twice. No unlinked work remains.",
+                    reason: "The complete report was delivered. No unlinked work remains.",
                     at: nowIso(),
                   },
                 },
           ),
         );
+        continue;
+      }
+      if (row.attempts < 2) {
+        this.schedule(row);
         continue;
       }
       const group = stalled.get(row.space_id) ?? [];

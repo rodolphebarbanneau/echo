@@ -22,6 +22,7 @@ import {
 import { decisionOptionHint, decisionPanelCopy } from "./actionLocale";
 import { useActionDecisionLocale } from "./useActionDecisionLocale";
 import { ProjectLaunchPanel } from "./ProjectLaunchPanel";
+import { IssueDraftPanel } from "./IssueDraftPanel";
 
 export function ActionDecisionPanel({
   action,
@@ -57,6 +58,16 @@ export function ActionDecisionPanel({
         disabled={disabled}
         held={automation !== "running"}
         fr={locale === "fr"}
+        onChoose={onChoose}
+      />
+    );
+  if (decision === "issue_draft")
+    return (
+      <IssueDraftPanel
+        key={action.id}
+        action={action}
+        disabled={disabled}
+        locale={locale}
         onChoose={onChoose}
       />
     );

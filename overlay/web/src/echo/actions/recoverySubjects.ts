@@ -1,9 +1,11 @@
 import type { EchoClientState } from "@echo/client/sync";
 import {
   ECHO_RPC_METHODS,
-  extractWorkerRecoveryCount,
+  extractWorkerRecoveryCounts,
   isWorkerRecovery,
+  pinnedResolutionLocale,
   storedSystemActionLocale,
+  workerRecoveryCountTitle,
   workerRecoveryFallbackCopy,
   workerRecoverySubjectTitle,
   type Action,
@@ -103,7 +105,11 @@ export function useReportAccess(state: EchoClientState, action: Action | null) {
 
 function subject(page: RecoveryPage, locale: ActionLocale) {
   const names = [...new Set(page.reports.map((report) => report.title.trim()).filter(Boolean))];
-  if (!names.length) return null;
+  if (!names.length) {
+    return page.reportCount > 0 && page.itemCount > 0
+      ? workerRecoveryCountTitle(page.itemCount, page.reportCount, locale)
+      : null;
+  }
   const more = names.length > 2 || page.next !== null || page.unavailable > 0;
   return workerRecoverySubjectTitle(names, more, locale);
 }
@@ -117,7 +123,8 @@ function recoveryFallback(action: Action, locale: ActionLocale): Action {
   let entry = fallbackCache.get(action);
   const existing = entry?.[locale];
   if (existing) return existing;
-  const copy = workerRecoveryFallbackCopy(locale, extractWorkerRecoveryCount(action.ask));
+  const counts = extractWorkerRecoveryCounts(action.ask);
+  const copy = workerRecoveryFallbackCopy(locale, counts?.reportCount, counts?.itemCount);
   const display: Action = {
     ...action,
     ask: copy.ask,
@@ -191,11 +198,16 @@ export function useRecoverySubjects(
   for (const action of actions.values()) {
     if (!isWorkerRecovery(action)) continue;
     const entry = names?.get(action);
-    const { locale } = resolveClientActionLocale(action, {
+    const { locale, confirmedConversationLocale } = resolveClientActionLocale(action, {
       state,
       observedRecoveryLocale: entry?.pageLocale ?? null,
       appLanguage: language,
     });
+    const closed =
+      action.status === "resolved" || action.status === "dismissed" || action.status === "expired";
+    if (closed && !pinnedResolutionLocale(action) && confirmedConversationLocale === null) {
+      continue;
+    }
     const named = entry?.[locale] ?? recoveryFallback(action, locale);
     if (named === action) continue;
     projected ??= new Map(actions);

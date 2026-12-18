@@ -7,10 +7,15 @@ import type { EffectPayload, EnvironmentId, RunId, ThreadId } from "@echo/contra
 import { OrchestrationEngine } from "../api/OrchestrationEngine.ts";
 import type { GatewayThreadShell, T3Gateway } from "../fleet/T3Gateway.ts";
 import type { EchoHost } from "../host/EchoHost.ts";
+import type { PublicGitHubIssueVerifier } from "./publicGitHubIssueVerify.ts";
+import type { PublicGitHubReaderOptions } from "../inspection/publicGitHub.ts";
 
 export function createMcpHarness(
   readDigest?: T3Gateway["readThreadDigest"],
   openInspection?: T3Gateway["openInspection"],
+  publicGitHub?: PublicGitHubReaderOptions,
+  verifyPublicGitHubIssue?: PublicGitHubIssueVerifier,
+  persistent = false,
 ) {
   const tmpDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "echo-mcp-test-"));
   let shells: Array<GatewayThreadShell> = [];
@@ -85,13 +90,17 @@ export function createMcpHarness(
   };
 
   // MCP tests exercise the real migrations, transactions and receipts in a
-  // single process. Only tool workspaces and widget files need a data folder.
-  const engine = new OrchestrationEngine({
-    host,
-    gateway,
-    dbPath: ":memory:",
-    disableBackgroundTimers: true,
-  });
+  // single process. Persistence is opt-in for cold restart scenarios.
+  const open = () =>
+    new OrchestrationEngine({
+      host,
+      gateway,
+      ...(publicGitHub ? { publicGitHub } : {}),
+      ...(verifyPublicGitHubIssue ? { verifyPublicGitHubIssue } : {}),
+      dbPath: persistent ? Path.join(tmpDir, "echo.sqlite") : ":memory:",
+      disableBackgroundTimers: true,
+    });
+  let engine = open();
   onTestFinished(() => {
     engine.stop();
     Fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -99,6 +108,13 @@ export function createMcpHarness(
 
   return {
     engine,
+    async restart() {
+      if (!persistent) throw new Error("Restart requires a persistent database.");
+      engine.stop();
+      engine = open();
+      await engine.start();
+      return engine;
+    },
     executed,
     setShells: (next: Array<GatewayThreadShell>) => {
       shells = next;

@@ -191,12 +191,11 @@ export function resolveClientActionLocale(
     (action && options?.state
       ? detectSpaceConversationLocale(options.state, action.spaceId, action.id)
       : null);
-  // For legacy closed non-recovery Actions without a pinned resolution.locale,
+  // For legacy closed Actions without a pinned resolution.locale or confirmed conversation locale,
   // keep the stored system template locale so switching app language never re-translates old answers.
   if (
     confirmedConversationLocale === null &&
     action &&
-    !isWorkerRecovery(action) &&
     (action.status === "resolved" || action.status === "dismissed" || action.status === "expired")
   ) {
     const stored = storedSystemActionLocale(action);
@@ -391,20 +390,20 @@ export function decisionOptionHint(
       if (fr) {
         return optionId === "retry"
           ? "Demander à Root de réexaminer la réponse enregistrée. Cela ne relance pas le travail de l’espace."
-          : "Clore la demande sans nouvel examen par Root.";
+          : "Clore cette demande sans nouvel examen par Root. La réponse enregistrée reste conservée sans relancer le travail de l’espace, et cette demande ne pourra pas être rouverte.";
       }
       return optionId === "retry"
         ? "Ask Root to review the saved response again. This does not repeat the Space’s work."
-        : "Close the request without another review by Root.";
+        : "Close this request without another review by Root. The saved response stays recorded without repeating Space work, and this request cannot be reopened.";
     }
     if (fr) {
       return optionId === "retry"
-        ? "L’orchestrateur examinera ces rapports pour planifier la suite. Ce choix ne relance aucune commande."
-        : "Les tâches quittent la file d’examen. Aucune n’est marquée comme terminée.";
+        ? "L’orchestrateur examinera ces rapports à nouveau pour planifier la suite. Ce choix ne relance aucune commande automatiquement et ne présume pas qu’une exécution a eu lieu ou non."
+        : "Retirer ces éléments de la file d’examen en attente sans marquer le travail comme terminé, ni arrêter de worker, ni lancer d’exécution. Le rattachement historique reste enregistré et cette demande ne pourra pas être rouverte.";
     }
     return optionId === "retry"
-      ? "Return these reports to the Orchestrator to plan the next steps. This choice repeats no commands."
-      : "Leave the work out of the review queue. Nothing is marked complete.";
+      ? "Return these reports to the Orchestrator for another review. This choice repeats no commands automatically and does not assume whether anything already ran."
+      : "Remove these items from the pending review queue without marking work complete, stopping running workers, or executing anything. The historical link stays recorded and this recovery cannot be reopened.";
   }
   if (decision === "delivery") {
     if (fr) {
@@ -505,6 +504,13 @@ export function actionEffectCopy(
       case "answer_request":
         if (effect.decision === "approve") return "Approuver la demande du worker.";
         if (effect.decision === "reject") return "Refuser la demande du worker.";
+        if (effect.decision === "cancel") return "Annuler la tâche en cours du worker.";
+        if (effect.decision === "acceptForSession") {
+          return "Autoriser les demandes correspondantes pendant cette session du worker.";
+        }
+        if (effect.decision === "acceptAlways") {
+          return "Autoriser et enregistrer la permission pour les demandes correspondantes lors des prochaines sessions.";
+        }
         return "Envoyer la réponse au worker.";
       case "publish_branch":
         return (effect.force ? "Pousser de force " : "Publier ") + effect.branch + ".";
@@ -532,6 +538,13 @@ export function actionEffectCopy(
     case "answer_request":
       if (effect.decision === "approve") return "Approve the worker request.";
       if (effect.decision === "reject") return "Reject the worker request.";
+      if (effect.decision === "cancel") return "Cancel the worker’s current task.";
+      if (effect.decision === "acceptForSession") {
+        return "Approve matching requests during this worker session.";
+      }
+      if (effect.decision === "acceptAlways") {
+        return "Approve and save permission for matching requests in future sessions.";
+      }
       return "Send the response to the worker.";
     case "publish_branch":
       return (effect.force ? "Force-push " : "Publish ") + effect.branch + ".";
@@ -703,6 +716,18 @@ export function actionToastCopy(locale: ActionLocale) {
       answerSavedTitle: "Réponse enregistrée",
       trackingDeliveryDescription: "Echo suit la transmission vers le worker.",
       decisionRecordedTitle: "Décision enregistrée",
+      recoveryReturnedTitle: "Nouvel examen demandé",
+      recoveryReturnedDescription:
+        "Renvoyé à l’orchestrateur pour examen. L’exécution est suivie séparément.",
+      recoveryClosedTitle: "Demande close sans nouvel examen",
+      recoveryClosedDescription:
+        "Éléments retirés de la file d’examen. Aucune tâche n’a été marquée comme terminée et cette demande ne peut pas être rouverte.",
+      routeRecoveryReturnedTitle: "Nouvel examen demandé",
+      routeRecoveryReturnedDescription:
+        "Root relira la réponse enregistrée sans répéter le travail de l’espace.",
+      routeRecoveryClosedTitle: "Demande close sans nouvel examen",
+      routeRecoveryClosedDescription:
+        "Close sans nouvel examen par Root. Cette demande ne peut pas être rouverte.",
     } as const;
   }
   return {
@@ -714,6 +739,118 @@ export function actionToastCopy(locale: ActionLocale) {
     answerSavedTitle: "Answer saved",
     trackingDeliveryDescription: "Echo is tracking delivery to the worker.",
     decisionRecordedTitle: "Decision recorded",
+    recoveryReturnedTitle: "Returned for review",
+    recoveryReturnedDescription:
+      "Returned to the Orchestrator for review. Execution is tracked separately.",
+    recoveryClosedTitle: "Closed without another review",
+    recoveryClosedDescription:
+      "Removed from pending review. Nothing was marked complete and this request cannot be reopened.",
+    routeRecoveryReturnedTitle: "Review requested",
+    routeRecoveryReturnedDescription:
+      "Asked Root to review the saved response without repeating Space work.",
+    routeRecoveryClosedTitle: "Closed without another review",
+    routeRecoveryClosedDescription:
+      "Closed without another review by Root. This request cannot be reopened.",
+  } as const;
+}
+
+export function actionOptionCopy(locale: ActionLocale) {
+  if (locale === "fr") {
+    return {
+      recommended: "Recommandé",
+      whyRecommendedPrefix: "Pourquoi ce choix\u00a0: ",
+    } as const;
+  }
+  return {
+    recommended: "Recommended",
+    whyRecommendedPrefix: "Why recommended: ",
+  } as const;
+}
+
+export function recoveryDecisionCopy(locale: ActionLocale) {
+  if (locale === "fr") {
+    return {
+      sectionLabel: "Tâches à réexaminer",
+      reportSingular: "rapport",
+      itemSingular: "élément",
+      unavailableCount: (n: number) =>
+        `${n} rapport${n === 1 ? "" : "s"} indisponible${n === 1 ? "" : "s"}`,
+      returnedReceipt: "Nouvel examen demandé",
+      closedReceipt: "Demande close sans nouvel examen",
+      reviewListAgain: "Vérifiez la liste et choisissez à nouveau.",
+      olderNoList:
+        "Cet ancien enregistrement ne conserve aucune liste de rapports ; un détail fiable de ses éléments ne peut pas être affiché sans présumer de leur statut ni d’une exécution.",
+      noPendingWork: "Aucune tâche à réexaminer.",
+      openContext:
+        "Deux examens de l’orchestrateur n’ont pas encore attribué ces éléments. Cette liste ne présume ni qu’il s’agit d’exemples ni qu’une exécution a déjà eu lieu. Clore retire ces éléments de la file d’examen sans rien marquer comme terminé et ne peut pas être rouvert.",
+      snoozedNote:
+        "Cette récupération est reportée. Réveillez-la lorsque vous souhaitez renvoyer ces éléments en examen ou clore la demande.",
+      savedRetryNote:
+        "Cette décision enregistre une demande de nouvel examen sans présumer d’une exécution antérieure. L’exécution des tâches est suivie séparément et cette demande ne peut pas être rouverte.",
+      savedCloseNote:
+        "Ces éléments ont quitté la file d’examen en attente. Le rattachement historique reste enregistré, aucune tâche n’a été marquée comme terminée ni exécutée, et cette demande ne peut pas être rouverte.",
+      unavailableAtDecisionSuffix: "au moment de la décision.",
+      unavailableNowSuffix: "actuellement.",
+      unavailableSavedDetail:
+        "Pour consulter les détails, rétablissez la connexion et les droits d’accès d’origine.",
+      unavailableOpenDetail:
+        "Les deux choix incluent ces rapports. Si une machine est hors ligne, l’examen de ses tâches attendra sa reconnexion.",
+      showMoreReports: (shown: number, available: number) =>
+        `Afficher plus de rapports (${shown} sur ${available} disponibles)`,
+      snoozeHint:
+        "Reporter la décision laisse la demande ouverte sans interrompre les tâches en cours.",
+      reconnectPrompt: "Reconnectez-vous pour consulter les tâches en attente.",
+      loadError: "Impossible de charger les rapports.",
+      tryAgain: "Réessayer",
+      checking: "Vérification des tâches en attente…",
+      statusChanged: (status: Action["status"]) => {
+        const label = {
+          open: "ouverte",
+          snoozed: "reportée",
+          resolved: "résolue",
+          dismissed: "ignorée",
+          expired: "expirée",
+        }[status];
+        return `Cette demande est désormais ${label}.`;
+      },
+      refresh: "Actualiser",
+      operatorOnly: "Vous pouvez consulter ces tâches. Seul un opérateur peut décider de la suite.",
+    } as const;
+  }
+  return {
+    sectionLabel: "Work in this review",
+    reportSingular: "report",
+    itemSingular: "item",
+    unavailableCount: (n: number) => `${n} report${n === 1 ? "" : "s"} unavailable`,
+    returnedReceipt: "Returned for review",
+    closedReceipt: "Closed without another review",
+    reviewListAgain: "Review the list and choose again.",
+    olderNoList:
+      "This older answer has no recorded list of reports, so reliable details for its items cannot be shown without assuming their status or prior execution.",
+    noPendingWork: "No work is available for this review.",
+    openContext:
+      "Two Orchestrator reviews left these items unassigned. This list assumes neither that they are examples nor whether anything already ran. Closing removes them from the pending review queue without marking work complete and cannot be reopened.",
+    snoozedNote:
+      "This recovery is snoozed. Wake it when you are ready to return these items for review or close the request.",
+    savedRetryNote:
+      "This records a request for review without assuming prior execution. Execution is tracked separately, and this recovery cannot be reopened.",
+    savedCloseNote:
+      "These items were removed from the pending review queue. The historical link remains recorded, no work was marked complete or executed, and this recovery cannot be reopened.",
+    unavailableAtDecisionSuffix: "at the time.",
+    unavailableNowSuffix: "now.",
+    unavailableSavedDetail: "Details require the original connection and access.",
+    unavailableOpenDetail:
+      "Both choices include these reports. Offline work waits for reconnection.",
+    showMoreReports: (shown: number, available: number) =>
+      `Show more reports (${shown} of ${available} available)`,
+    snoozeHint: "Snoozing postpones this decision without stopping work in progress.",
+    reconnectPrompt: "Reconnect to review the unfinished work.",
+    loadError: "Couldn’t load the review.",
+    tryAgain: "Try again",
+    checking: "Checking unfinished work…",
+    statusChanged: (status: Action["status"]) => `This request is now ${status}.`,
+    refresh: "Refresh",
+    operatorOnly: "You can review this work. An operator can choose what happens next.",
   } as const;
 }
 

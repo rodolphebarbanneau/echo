@@ -2,6 +2,28 @@
 
 All notable changes to Echo are documented in this file.
 
+## [0.1.0-alpha.21] - 2026-12-18
+
+Alpha 21 keeps database schema 23. Back up your workspace, update the host and clients together, then reload browser tabs. [Upgrade guide](docs/upgrade.mdx#upgrading-to-alpha-21)
+
+### Public GitHub research and issue reports
+
+- Ask the Space Orchestrator to inspect a public GitHub repository, compare releases or look for existing issues without linking a local checkout. Public reads use anonymous requests and can hit GitHub rate limits.
+- Review a draft and its destination before posting it yourself on GitHub. Paste the issue URL back into Echo to verify it. If GitHub is unavailable, the receipt identifies the link as confirmed only by you.
+- Copy or download a local Markdown diagnostic from a launch Action or **Settings → Workspaces → Diagnostics**, even when a worker cannot start.
+
+### Project checks and approvals
+
+- Echo distinguishes a busy Git index, a missing project, a repository mismatch and a connection failure. An error in one tracked folder no longer hides healthy repositories.
+- Each blocked launch keeps its own request. **Check again** verifies the project without starting a worker. Choose the verified checkout before continuing.
+- Follow a task from its approval to its worker run and result. The history distinguishes an accepted command from a confirmed outcome.
+
+### Decisions and worker reports
+
+- Review exactly which follow-ups will stop and which can still trigger reminders. Open a restart review from the conversation, inspect prerequisites and confirm the selection before work returns to the queue.
+- English and French recovery prompts and receipts explain the consequences of each choice. Edited reviews require a current revision, and long report previews keep nearby question context.
+- Echo handles more French access requests, distinguishes ongoing incidents from resolved ones and filters navigation examples and fictional evaluations. You can correct an older misclassified excerpt in **Work** when its source is identifiable.
+
 ## [0.1.0-alpha.20] - 2026-12-18
 
 Back up your workspace before updating. Alpha 20 upgrades the database to schema 23. Update the host and clients together, then reload open browser tabs. [Upgrade guide](docs/upgrade.mdx#upgrading-to-alpha-20)

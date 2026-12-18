@@ -6,12 +6,14 @@ import {
   workerThreadTitle,
   type Action,
   type ActionId,
+  type ActionLocale,
   type GoalCheckId,
   type OrchestratorWork,
   type ReportItemDecision,
   type ReportItemSelection,
   type WorkerResult,
 } from "@echo/contracts";
+import { resolveClientActionLocale } from "./actionLocale";
 import { actionThreadCurrentInSpace, currentOwner, itemProgress } from "../orchestrator/work";
 
 type Item = WorkerResult["items"][number];
@@ -19,6 +21,7 @@ type Item = WorkerResult["items"][number];
 export type ReportCommit = {
   readonly reportVersion: string | undefined;
   readonly answerOnly: boolean;
+  readonly reportCommand?: "answer" | "stop";
   readonly recoveryVersion?: string;
 };
 
@@ -92,26 +95,47 @@ export function reportCommitFields(action: Action, commit?: ReportCommit) {
   return {
     ...review,
     expectedDecision: reportDecisionContext(action),
+    ...(commit.reportCommand ? { reportCommand: commit.reportCommand } : {}),
     ...(commit.reportVersion ? { reportVersion: commit.reportVersion } : {}),
   };
 }
 
+function answerOnlyDetail(action: Action, fr: boolean) {
+  const intent = action.options.find(
+    (option) => option.id === action.resolution?.optionId,
+  )?.reportIntent;
+  if (intent === "restart")
+    return fr
+      ? "Cette réponse n’a relancé aucun élément. Confirmez la reprise dans la décision d’arrêt d’origine."
+      : "This answer did not restart any items. Confirm the restart in the original stop decision.";
+  return fr ? "Les rappels restent possibles." : "Reminders are still possible.";
+}
+
 export function reportStopNotice(action: Action, commit?: ReportCommit) {
   const count = recordedStopCount(action);
+  const fr = resolveClientActionLocale(action).locale === "fr";
   if (!count) {
     if (!commit?.answerOnly) {
       const title = reportDecisionListReceipt(action);
-      return title ? { title, type: "success" as const } : null;
+      return title
+        ? { title, description: answerOnlyDetail(action, fr), type: "success" as const }
+        : null;
     }
     return {
-      title: "Answer saved · No follow-ups stopped",
-      description: "Manage pending items in Actions → By you.",
+      title: fr
+        ? "Réponse enregistrée · Aucun suivi arrêté"
+        : "Answer saved · No follow-ups stopped",
+      description: answerOnlyDetail(action, fr),
       type: "success" as const,
     };
   }
   return {
-    title: `Decision saved · ${count} ${count === 1 ? "item" : "items"} stopped`,
-    description: "Stopped items can’t run until restarted. Manage them in Actions → By you.",
+    title: fr
+      ? `Décision enregistrée · ${count} ${count === 1 ? "élément arrêté" : "éléments arrêtés"}`
+      : `Decision saved · ${count} ${count === 1 ? "item" : "items"} stopped`,
+    description: fr
+      ? "Ces éléments resteront à l’arrêt jusqu’à leur reprise depuis l’historique des Actions."
+      : "Stopped items can’t run until restarted. Manage them in Actions → By you.",
     type: "success" as const,
   };
 }
@@ -317,6 +341,31 @@ const decisionReportPrerequisites = new WeakMap<
   ReadonlyMap<string, ItemPrerequisiteState>
 >();
 
+interface StoppedPrerequisite {
+  readonly actionId: ActionId;
+  readonly text: string;
+  readonly itemId: string;
+}
+
+// Keep names out of the Action snapshot. A server-projected prerequisite ID
+// alone is neither a visible name nor a grant to open a different decision.
+const visiblePrerequisites = new WeakMap<
+  DecisionReport,
+  ReadonlyMap<string, StoppedPrerequisite>
+>();
+
+export function stoppedPrerequisites(
+  report: DecisionReport,
+  item: Item,
+  checked?: ReadonlySet<string>,
+) {
+  const visible = visiblePrerequisites.get(report);
+  return itemPrerequisiteState(report, item).stoppedIds.flatMap((id) => {
+    const dependency = visible?.get(id);
+    return dependency && !checked?.has(reportItemKeyById(report, id)) ? [dependency] : [];
+  });
+}
+
 export function canLookupReportDecision(
   state: Pick<EchoClientState, "threadAssignments"> &
     Partial<Pick<EchoClientState, "spaces" | "environments" | "hydrated">>,
@@ -361,14 +410,29 @@ export function decisionReports(
     if (!items.length) return [];
     const filtered = { ...report, revision: report.revision, items };
     const prerequisites = new Map<string, ItemPrerequisiteState>();
+    const visible = new Map<string, StoppedPrerequisite>();
     for (const item of items) {
       if (item.prerequisiteState) {
         prerequisites.set(item.id, normalizePrerequisiteState(item.prerequisiteState));
       } else if (item.dependsOn?.length) {
         prerequisites.set(item.id, computeItemPrerequisiteState(state, report, byId, item));
       }
+      for (const id of prerequisites.get(item.id)?.stoppedIds ?? []) {
+        const dependency = byId.get(id);
+        const ref = dependency?.disposition?.reference;
+        if (visible.has(id) || !dependency || !ref) continue;
+        const target = ref === action.id ? action : state.actions.get(ref as ActionId);
+        if (
+          target?.spaceId === report.spaceId &&
+          canLookupReportDecision(state, target) &&
+          canRestartItem(target, dependency)
+        ) {
+          visible.set(id, { actionId: target.id, itemId: dependency.id, text: dependency.text });
+        }
+      }
     }
     decisionReportPrerequisites.set(filtered, prerequisites);
+    visiblePrerequisites.set(filtered, visible);
     return [filtered];
   });
 }
@@ -393,18 +457,27 @@ export function hasUncheckedStoppedPrerequisite(
   item: Item,
   checked: ReadonlySet<string>,
 ): boolean {
-  const { stoppedIds } = itemPrerequisiteState(report, item);
-  return stoppedIds.some((id) => !checked.has(reportItemKeyById(report, id)));
+  const { status, stoppedIds } = itemPrerequisiteState(report, item);
+  return (
+    (status === "stopped" && stoppedIds.length === 0) ||
+    stoppedIds.some((id) => !checked.has(reportItemKeyById(report, id)))
+  );
 }
 
-export function prerequisiteStatusLabel(prerequisite: ItemPrerequisiteState): string | null {
+export function prerequisiteStatusLabel(
+  prerequisite: ItemPrerequisiteState,
+  locale: ActionLocale = "en",
+): string | null {
+  const fr = locale === "fr";
   switch (prerequisite.status) {
     case "stopped":
-      return "Blocked by a stopped prerequisite";
+      return fr
+        ? "Exécution bloquée par un prérequis à l’arrêt"
+        : "Blocked by a stopped prerequisite";
     case "waiting":
-      return "Waiting on an open prerequisite";
+      return fr ? "En attente d’un prérequis" : "Waiting on an open prerequisite";
     case "review":
-      return "Waiting on prerequisite review";
+      return fr ? "En attente de la vérification d’un prérequis" : "Waiting on prerequisite review";
     case "ready":
       return null;
   }
@@ -462,7 +535,11 @@ function duplicateOrdinals(entries: readonly { id: string; label: string }[]) {
 
 /** Label only authorized rows. Compare names across the whole decision before
  * splitting it into stopped and remaining work, including on a later restart. */
-export function labelDecisionReports(reports: readonly DecisionReport[]) {
+export function labelDecisionReports(
+  reports: readonly DecisionReport[],
+  locale: ActionLocale = "en",
+) {
+  const fr = locale === "fr";
   const names = new Set<string>();
   const repeatedNames = new Set<string>();
   const sources = reports.map((report) => {
@@ -472,9 +549,18 @@ export function labelDecisionReports(reports: readonly DecisionReport[]) {
       names.add(name);
     }
     const name = workerThreadTitle(report.title, report.threadId);
-    const title = name && name !== report.id && name !== report.runId ? name : "Worker report";
+    const title =
+      name && name !== report.id && name !== report.runId
+        ? name
+        : fr
+          ? "Rapport de l’agent"
+          : "Worker report";
     const date = new Date(report.completedAt);
-    const time = Number.isFinite(date.getTime()) ? date.toLocaleString() : "Time unavailable";
+    const time = Number.isFinite(date.getTime())
+      ? date.toLocaleString(fr ? "fr-FR" : undefined)
+      : fr
+        ? "Date inconnue"
+        : "Time unavailable";
     return { report, title, time };
   });
   const repeatedTitles = duplicateOrdinals(
@@ -488,14 +574,14 @@ export function labelDecisionReports(reports: readonly DecisionReport[]) {
   );
   return sources.map(({ report, title, time }) => {
     const number = sameTime.get(report.id);
-    const heading = number ? `${title} · Report ${number}` : title;
+    const heading = number ? `${title} · ${fr ? "Rapport" : "Report"} ${number}` : title;
     const source = repeatedTitles.has(report.id) ? `${heading} · ${time}` : heading;
     const numbers = duplicateOrdinals(
       report.items.map((item) => ({ id: item.id, label: labelKey(item.text) })),
     );
     const items = report.items.map((item) => {
       const ordinal = numbers.get(item.id);
-      const text = ordinal ? `${item.text} · Item ${ordinal}` : item.text;
+      const text = ordinal ? `${item.text} · ${fr ? "Élément" : "Item"} ${ordinal}` : item.text;
       const label = repeatedNames.has(labelKey(item.text)) ? `${text} (${source})` : text;
       return { item, text, label };
     });
@@ -529,8 +615,17 @@ export function selectedItems(
 
 const maxInlineNames = 3;
 
-function formatItemNameList(names: readonly string[], maxListed = maxInlineNames): string {
+function formatItemNameList(names: readonly string[], fr: boolean): string {
+  const maxListed = maxInlineNames;
   const cleaned = names.map((name) => name.trim()).filter(Boolean);
+  if (fr) {
+    const quoted = cleaned.map((name) => `« ${name} »`);
+    if (quoted.length > maxListed)
+      return `${quoted.slice(0, maxListed - 1).join(", ")} et ${quoted.length - maxListed + 1} autres`;
+    return quoted.length <= 1
+      ? (quoted[0] ?? "")
+      : `${quoted.slice(0, -1).join(", ")} et ${quoted.at(-1)}`;
+  }
   if (cleaned.length === 0) return "";
   if (cleaned.length === 1) return `“${cleaned[0]}”`;
   if (cleaned.length === 2) return `“${cleaned[0]}” and “${cleaned[1]}”`;
@@ -565,6 +660,7 @@ export function buildPendingDecisionPreview({
   loading,
   readFailed,
   outdated,
+  locale = "en",
 }: {
   readonly optionLabel: string;
   readonly reports: readonly DecisionReport[];
@@ -573,32 +669,38 @@ export function buildPendingDecisionPreview({
   readonly loading: boolean;
   readonly readFailed: boolean;
   readonly outdated: boolean;
+  readonly locale?: ActionLocale;
 }): PendingDecisionPreview {
-  const work = "Queue this decision for the coordinator. No automated operation is attached.";
+  const fr = locale === "fr";
+  const work = fr
+    ? "Votre décision sera transmise au coordinateur. Aucune opération automatique n’est prévue."
+    : "Queue this decision for the coordinator. No automated operation is attached.";
   if (loading) {
     return {
       decision: optionLabel,
       work,
-      followUps: "Checking linked follow-ups…",
+      followUps: fr ? "Vérification des suivis liés…" : "Checking linked follow-ups…",
     };
   }
   if (readFailed) {
     return {
       decision: optionLabel,
       work,
-      followUps:
-        "Current linked follow-ups couldn't be verified. Saving answer only leaves follow-ups eligible.",
+      followUps: fr
+        ? "Impossible de vérifier les suivis actuels. Enregistrer seulement votre réponse les laisse en attente."
+        : "Current linked follow-ups couldn't be verified. Saving answer only leaves follow-ups eligible.",
     };
   }
   if (outdated) {
     return {
       decision: optionLabel,
       work,
-      followUps:
-        "Selected follow-ups changed. Clear outdated checks and review the current list before saving.",
+      followUps: fr
+        ? "Les suivis sélectionnés ont changé. Retirez les sélections périmées, puis vérifiez la liste actuelle."
+        : "Selected follow-ups changed. Clear outdated checks and review the current list before saving.",
     };
   }
-  const stoppable = labelDecisionReports(reports).flatMap(({ report, items }) =>
+  const stoppable = labelDecisionReports(reports, locale).flatMap(({ report, items }) =>
     items
       .filter(({ item }) => canStopItem(action, item))
       .map(({ item, label }) => ({ key: reportItemKey(report, item), text: label })),
@@ -607,7 +709,7 @@ export function buildPendingDecisionPreview({
     return {
       decision: optionLabel,
       work,
-      followUps: "No linked follow-ups to stop.",
+      followUps: fr ? "Aucun suivi lié à arrêter." : "No linked follow-ups to stop.",
     };
   }
   const selected = stoppable.filter((entry) => checked.has(entry.key));
@@ -620,12 +722,22 @@ export function buildPendingDecisionPreview({
   const selectedNames = selected.map((entry) => entry.text);
   const remainingNames = remaining.map((entry) => entry.text);
 
+  const chosen = formatItemNameList(selectedNames, fr);
+  const rest = formatItemNameList(remainingNames, fr);
+  const stop =
+    selected.length === 0
+      ? fr
+        ? "Aucun suivi arrêté."
+        : "No follow-ups stopped."
+      : fr
+        ? `Après confirmation, ces suivis resteront à l’arrêt jusqu’à leur reprise · ${chosen}.`
+        : `If you confirm the stop, ${chosen} cannot run until restarted.`;
   const followUps =
-    selectedNames.length === 0
-      ? `No follow-ups stopped. Leave ${formatItemNameList(remainingNames)} eligible.`
-      : remainingNames.length === 0
-        ? `If you confirm the stop, ${formatItemNameList(selectedNames)} cannot run until restarted.`
-        : `If you confirm the stop, ${formatItemNameList(selectedNames)} cannot run until restarted. Leave ${formatItemNameList(remainingNames)} eligible.`;
+    remaining.length === 0
+      ? stop
+      : fr
+        ? `${stop} Suivis laissés en attente · ${rest}.`
+        : `${stop} Leave ${rest} eligible.`;
   return {
     decision: optionLabel,
     work,
@@ -636,40 +748,59 @@ export function buildPendingDecisionPreview({
 
 /** Compact saved receipt line for Actions → By you so written replies,
  * answer-only saves, and explicit stops are immediately distinguishable. */
-export function reportDecisionListReceipt(action: Action): string | null {
+export function reportDecisionListReceipt(
+  action: Action,
+  locale: ActionLocale = resolveClientActionLocale(action).locale,
+): string | null {
+  const fr = locale === "fr";
   if (action.status !== "resolved" || !isOrdinaryReviewDecision(action)) return null;
   const count = recordedStopCount(action);
   if (count > 0) {
-    return `Answer saved · ${count} ${count === 1 ? "stop" : "stops"} recorded`;
+    return fr
+      ? `Réponse enregistrée · ${count} ${count === 1 ? "arrêt enregistré" : "arrêts enregistrés"}`
+      : `Answer saved · ${count} ${count === 1 ? "stop" : "stops"} recorded`;
   }
   if (
     !action.resolution?.optionId &&
     (action.resolution?.note?.trim() || action.resolution?.sideChatNote?.trim())
   ) {
-    return "Written reply saved · No follow-ups stopped";
+    return fr
+      ? "Réponse écrite enregistrée · Aucun suivi arrêté"
+      : "Written reply saved · No follow-ups stopped";
   }
-  return "Answer saved · No follow-ups stopped";
+  return fr ? "Réponse enregistrée · Aucun suivi arrêté" : "Answer saved · No follow-ups stopped";
 }
 
 function initialStopLabelForPhase(
   phase: ReportItemDecision["phase"],
+  fr: boolean,
 ): StoppedFollowUpReceiptItem["initialStopLabel"] {
-  if (phase === "initial") return "Stopped with this answer";
-  if (phase === "later") return "Stopped later under this answer";
-  return "Stopped under this answer";
+  if (phase === "initial") return fr ? "Arrêté avec cette réponse" : "Stopped with this answer";
+  if (phase === "later")
+    return fr ? "Arrêté après cette réponse" : "Stopped later under this answer";
+  return fr ? "Arrêté dans le cadre de cette décision" : "Stopped under this answer";
 }
 
 export function formatReportItemDecisionLabel(
   action: Action,
   decision: ReportItemDecision,
   hasPriorStopForAction: boolean,
+  locale: ActionLocale = "en",
 ): string {
+  const fr = locale === "fr";
   if (decision.actionId !== action.id) {
-    return decision.operation === "stop" ? "Stopped" : "Restarted";
+    return decision.operation === "stop"
+      ? fr
+        ? "Arrêté"
+        : "Stopped"
+      : fr
+        ? "Relancé"
+        : "Restarted";
   }
-  if (decision.operation === "restart") return "Restarted later";
-  if (hasPriorStopForAction) return "Stopped again later";
-  return initialStopLabelForPhase(decision.phase);
+  if (decision.operation === "restart")
+    return fr ? "Reprise confirmée plus tard" : "Restarted later";
+  if (hasPriorStopForAction) return fr ? "Arrêté à nouveau" : "Stopped again later";
+  return initialStopLabelForPhase(decision.phase, fr);
 }
 
 export interface StoppedFollowUpReceiptItem {
@@ -679,17 +810,16 @@ export interface StoppedFollowUpReceiptItem {
   readonly kind: "task" | "blocker";
   readonly text: string;
   readonly reportTitle: string;
-  readonly initialStopLabel:
-    | "Stopped with this answer"
-    | "Stopped later under this answer"
-    | "Stopped under this answer";
+  readonly initialStopLabel: string;
   readonly initialStopAt: string | null;
   readonly laterChanges: readonly {
     readonly key: string;
-    readonly label: "Restarted later" | "Stopped again later";
+    readonly label: string;
     readonly at: string | null;
   }[];
   readonly currentStatus: string | null;
+  readonly blocked: boolean;
+  readonly prerequisites: readonly StoppedPrerequisite[];
 }
 
 export interface PendingLinkedFollowUpItem {
@@ -700,6 +830,7 @@ export interface PendingLinkedFollowUpItem {
   readonly text: string;
   readonly reportTitle: string;
   readonly status: string;
+  readonly prerequisites: readonly StoppedPrerequisite[];
 }
 
 export interface SavedDecisionReceipt {
@@ -719,45 +850,53 @@ function describeLaterItemStatus(
   item: Item,
   lastOperation: "stop" | "restart" | null,
   prerequisite: ItemPrerequisiteState,
+  locale: ActionLocale,
 ): string | null {
   if (item.disposition?.kind === "stopped") {
-    return item.disposition.reference === action.id ? null : "Stopped by another decision";
+    return item.disposition.reference === action.id
+      ? null
+      : locale === "fr"
+        ? "Arrêté par une autre décision"
+        : "Stopped by another decision";
   }
   if (!item.disposition) {
-    const prereqStatus = prerequisiteStatusLabel(prerequisite);
+    const prereqStatus = prerequisiteStatusLabel(prerequisite, locale);
     if (prereqStatus) return prereqStatus;
-    return lastOperation === "restart" ? null : "Pending review";
+    return lastOperation === "restart" ? null : locale === "fr" ? "À examiner" : "Pending review";
   }
   if (item.disposition.kind === "deferred" && prerequisite.status === "stopped") {
-    return "Blocked by a stopped prerequisite";
+    return prerequisiteStatusLabel(prerequisite, locale);
   }
   if (item.disposition.kind === "blocked" && item.disposition.reference !== action.id) {
-    return "Waiting on another Action";
+    return locale === "fr" ? "En attente d’une autre décision" : "Waiting on another Action";
   }
-  return itemProgress(item, null);
+  return itemProgress(item, null, locale);
 }
 
 function describeUnstoppedLinkedStatus(
   action: Action,
   item: Item,
   prerequisite: ItemPrerequisiteState,
+  locale: ActionLocale,
 ): string {
   if (item.disposition?.kind === "blocked" && item.disposition.reference !== action.id) {
-    return "Waiting on another Action";
+    return locale === "fr" ? "En attente d’une autre décision" : "Waiting on another Action";
   }
   if (item.disposition?.kind === "stopped" && item.disposition.reference !== action.id) {
-    return "Stopped by another decision";
+    return locale === "fr" ? "Arrêté par une autre décision" : "Stopped by another decision";
   }
   const prereqStatus =
     !item.disposition ||
     item.disposition.kind === "deferred" ||
     (item.disposition.kind === "blocked" && item.disposition.reference === action.id)
-      ? prerequisiteStatusLabel(prerequisite)
+      ? prerequisiteStatusLabel(prerequisite, locale)
       : null;
   if (canStopItem(action, item)) {
+    if (locale === "fr")
+      return prereqStatus ? `Arrêt possible · ${prereqStatus}` : "Toujours en attente";
     return prereqStatus ? `Eligible to stop · ${prereqStatus}` : "Still eligible";
   }
-  return prereqStatus ?? itemProgress(item, null);
+  return prereqStatus ?? itemProgress(item, null, locale);
 }
 
 /** Build the persisted receipt for a resolved ordinary coordinator review.
@@ -767,26 +906,32 @@ export function buildSavedDecisionReceipt({
   action,
   reports,
   lookup,
+  locale = resolveClientActionLocale(action).locale,
 }: {
   readonly action: Action;
   readonly reports: readonly DecisionReport[];
+  readonly locale?: ActionLocale;
   readonly lookup: "not_needed" | "loading" | "ready" | "error";
 }): SavedDecisionReceipt | null {
   if (action.status !== "resolved" || !isOrdinaryReviewDecision(action)) return null;
 
-  const workStatus =
-    "Queued for the coordinator. No automated operation was attached. Coordinator execution is not confirmed here.";
+  const fr = locale === "fr";
+  const listReceipt = reportDecisionListReceipt(action, locale)!;
+  const workStatus = fr
+    ? "Réponse en attente de transmission au coordinateur. Aucune opération automatique n’était prévue. L’exécution reste à vérifier."
+    : "Queued for the coordinator. No automated operation was attached. Coordinator execution is not confirmed here.";
   const isWrittenReply =
     !action.resolution?.optionId &&
     Boolean(action.resolution?.note?.trim() || action.resolution?.sideChatNote?.trim());
 
   if (isWrittenReply && !recordedStopCount(action)) {
     return {
-      summaryHeadline: "Written reply saved · No follow-ups stopped",
+      summaryHeadline: listReceipt,
       decisionKind: "written_reply",
       workStatus,
-      followUpsSummary:
-        "No follow-ups stopped by this answer. Written replies leave linked follow-ups eligible.",
+      followUpsSummary: fr
+        ? "Aucun suivi arrêté par cette réponse. Les suivis liés restent en attente."
+        : "No follow-ups stopped by this answer. Written replies leave linked follow-ups eligible.",
       stoppedItems: [],
       unavailableStoppedCount: 0,
       unstoppedLinkedItems: [],
@@ -800,10 +945,14 @@ export function buildSavedDecisionReceipt({
 
   if (lookup === "not_needed") {
     return {
-      summaryHeadline: reportDecisionListReceipt(action)!,
+      summaryHeadline: listReceipt,
       decisionKind: "option",
-      workStatus: "Your answer was saved. No automated operation was attached.",
-      followUpsSummary: "Current follow-up details are unavailable for this decision.",
+      workStatus: fr
+        ? "Réponse enregistrée. Aucune opération automatique n’était prévue."
+        : "Your answer was saved. No automated operation was attached.",
+      followUpsSummary: fr
+        ? "Le détail des suivis de cette décision est indisponible."
+        : "Current follow-up details are unavailable for this decision.",
       stoppedItems: [],
       unavailableStoppedCount: recordedCount,
       unstoppedLinkedItems: [],
@@ -815,12 +964,20 @@ export function buildSavedDecisionReceipt({
     return {
       summaryHeadline:
         recordedCount > 0
-          ? reportDecisionListReceipt(action)!
-          : "Answer saved · Checking follow-up status…",
+          ? listReceipt
+          : fr
+            ? "Réponse enregistrée · Vérification des suivis…"
+            : "Answer saved · Checking follow-up status…",
       decisionKind: "option",
       workStatus,
       followUpsSummary:
-        recordedCount > 0 ? "Loading stopped follow-up details…" : "Checking linked follow-ups…",
+        recordedCount > 0
+          ? fr
+            ? "Chargement des suivis arrêtés…"
+            : "Loading stopped follow-up details…"
+          : fr
+            ? "Vérification des suivis liés…"
+            : "Checking linked follow-ups…",
       stoppedItems: [],
       unavailableStoppedCount: 0,
       unstoppedLinkedItems: [],
@@ -833,22 +990,32 @@ export function buildSavedDecisionReceipt({
     return {
       summaryHeadline:
         recordedCount > 0
-          ? reportDecisionListReceipt(action)!
-          : "Answer saved · Follow-up status unavailable",
+          ? listReceipt
+          : fr
+            ? "Réponse enregistrée · État des suivis indisponible"
+            : "Answer saved · Follow-up status unavailable",
       decisionKind: "option",
       workStatus,
       followUpsSummary:
         recordedCount > 0
-          ? `${recordedCount} ${recordedCount === 1 ? "follow-up" : "follow-ups"} recorded as stopped. Item names and current status couldn't be loaded.`
-          : "No stops are recorded on this answer, but current follow-up status couldn't be verified.",
+          ? fr
+            ? `Nombre de suivis arrêtés · ${recordedCount}. Noms et état actuel indisponibles.`
+            : `${recordedCount} ${recordedCount === 1 ? "follow-up" : "follow-ups"} recorded as stopped. Item names and current status couldn't be loaded.`
+          : fr
+            ? "Aucun arrêt enregistré. Impossible de vérifier l’état actuel des suivis."
+            : "No stops are recorded on this answer, but current follow-up status couldn't be verified.",
       stoppedItems: [],
       unavailableStoppedCount: 0,
       unstoppedLinkedItems: [],
       lookupState: "error",
       statusNotice:
         recordedCount > 0
-          ? "Couldn't load follow-up details or check whether anything changed later."
-          : "Couldn't load linked follow-ups or verify current status.",
+          ? fr
+            ? "Impossible de charger le détail des suivis ou de vérifier les changements ultérieurs."
+            : "Couldn't load follow-up details or check whether anything changed later."
+          : fr
+            ? "Impossible de charger les suivis liés ou de vérifier leur état actuel."
+            : "Couldn't load linked follow-ups or verify current status.",
     };
   }
 
@@ -858,7 +1025,11 @@ export function buildSavedDecisionReceipt({
   const stoppedItems: StoppedFollowUpReceiptItem[] = [];
   const unstoppedLinkedItems: PendingLinkedFollowUpItem[] = [];
 
-  for (const { report, source: reportTitle, items } of labelDecisionReports(reports)) {
+  let withAnswerCount = 0;
+  let laterOnlyCount = 0;
+  let restartedCount = 0;
+  let stoppedAgainCount = 0;
+  for (const { report, source: reportTitle, items } of labelDecisionReports(reports, locale)) {
     for (const { item, text } of items) {
       if (item.kind !== "task" && item.kind !== "blocker") continue;
       const key = pairKey(report.id, item.id);
@@ -873,20 +1044,27 @@ export function buildSavedDecisionReceipt({
         const firstStop = firstStopIdx !== -1 ? decisions[firstStopIdx] : undefined;
         const initialStopAt =
           firstStop?.at ?? (stoppedByDisposition ? (item.disposition?.at ?? null) : null);
-        const initialStopLabel = initialStopLabelForPhase(firstStop?.phase);
+        if (firstStop?.phase === "initial") withAnswerCount++;
+        if (firstStop?.phase === "later") laterOnlyCount++;
+        const initialStopLabel = initialStopLabelForPhase(firstStop?.phase, fr);
         const laterChanges: Array<StoppedFollowUpReceiptItem["laterChanges"][number]> = [];
         if (firstStopIdx !== -1) {
           for (let i = firstStopIdx + 1; i < decisions.length; i++) {
             const entry = decisions[i]!;
             laterChanges.push({
               key: JSON.stringify([entry.actionId, entry.operation, entry.at, i]),
-              label: entry.operation === "restart" ? "Restarted later" : "Stopped again later",
+              label: formatReportItemDecisionLabel(action, entry, true, locale),
               at: entry.at,
             });
           }
         }
         const lastOp = decisions.at(-1)?.operation ?? null;
         const prerequisite = itemPrerequisiteState(report, item);
+        if (laterChanges.length && lastOp === "restart") restartedCount++;
+        if (laterChanges.length && lastOp === "stop") stoppedAgainCount++;
+        const blocked =
+          (!item.disposition || item.disposition.kind === "deferred") &&
+          prerequisite.status === "stopped";
         stoppedItems.push({
           key,
           resultId: report.id,
@@ -897,7 +1075,9 @@ export function buildSavedDecisionReceipt({
           initialStopLabel,
           initialStopAt,
           laterChanges,
-          currentStatus: describeLaterItemStatus(action, item, lastOp, prerequisite),
+          currentStatus: describeLaterItemStatus(action, item, lastOp, prerequisite, locale),
+          blocked,
+          prerequisites: blocked ? stoppedPrerequisites(report, item) : [],
         });
         continue;
       }
@@ -914,7 +1094,11 @@ export function buildSavedDecisionReceipt({
           kind: item.kind,
           text,
           reportTitle,
-          status: describeUnstoppedLinkedStatus(action, item, prerequisite),
+          status: describeUnstoppedLinkedStatus(action, item, prerequisite, locale),
+          prerequisites:
+            !item.disposition || item.disposition.kind === "deferred"
+              ? stoppedPrerequisites(report, item)
+              : [],
         });
       }
     }
@@ -925,10 +1109,10 @@ export function buildSavedDecisionReceipt({
 
   if (totalStopped === 0) {
     return {
-      summaryHeadline: "Answer saved · No follow-ups stopped",
+      summaryHeadline: listReceipt,
       decisionKind: "option",
       workStatus,
-      followUpsSummary: "No follow-ups stopped by this answer.",
+      followUpsSummary: `${fr ? "Aucun suivi arrêté par cette réponse." : "No follow-ups stopped by this answer."} ${answerOnlyDetail(action, fr)}`,
       stoppedItems: [],
       unavailableStoppedCount: 0,
       unstoppedLinkedItems,
@@ -938,20 +1122,32 @@ export function buildSavedDecisionReceipt({
   }
 
   const plural = (count: number) => (count === 1 ? "follow-up" : "follow-ups");
-  const restartedCount = stoppedItems.filter(
-    (item) => item.laterChanges.at(-1)?.label === "Restarted later",
-  ).length;
-  const stoppedAgainCount = stoppedItems.filter(
-    (item) => item.laterChanges.at(-1)?.label === "Stopped again later",
-  ).length;
-  const withAnswerCount = stoppedItems.filter(
-    (item) => item.initialStopLabel === "Stopped with this answer",
-  ).length;
-  const laterOnlyCount = stoppedItems.filter(
-    (item) => item.initialStopLabel === "Stopped later under this answer",
-  ).length;
   const unknownPhaseCount = stoppedItems.length - withAnswerCount - laterOnlyCount;
 
+  if (fr) {
+    const details = [];
+    if (withAnswerCount > 0) details.push(`Arrêts avec la réponse · ${withAnswerCount}`);
+    if (laterOnlyCount > 0) details.push(`Arrêts ultérieurs · ${laterOnlyCount}`);
+    if (unknownPhaseCount > 0) details.push(`Arrêts sans date précise · ${unknownPhaseCount}`);
+    if (restartedCount > 0) details.push(`Reprises confirmées depuis · ${restartedCount}`);
+    if (stoppedAgainCount > 0) details.push(`Nouveaux arrêts après reprise · ${stoppedAgainCount}`);
+    if (unavailableStoppedCount > 0)
+      details.push(`Suivis arrêtés devenus inaccessibles · ${unavailableStoppedCount}`);
+    return {
+      summaryHeadline: `Réponse enregistrée · ${totalStopped} ${totalStopped === 1 ? "arrêt enregistré" : "arrêts enregistrés"}`,
+      decisionKind: "option",
+      workStatus,
+      followUpsSummary: details.join(". ") + ".",
+      stoppedItems,
+      unavailableStoppedCount,
+      unstoppedLinkedItems,
+      lookupState: "ready",
+      statusNotice:
+        unavailableStoppedCount > 0
+          ? "Les rapports sources inaccessibles ne permettent pas de vérifier l’état actuel de ces suivis."
+          : null,
+    };
+  }
   const summaryHeadline =
     unavailableStoppedCount > 0 || restartedCount > 0
       ? `Answer saved · ${totalStopped} ${totalStopped === 1 ? "stop" : "stops"} recorded`

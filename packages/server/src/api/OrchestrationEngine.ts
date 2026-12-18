@@ -51,6 +51,8 @@ import type { T3Gateway } from "../fleet/T3Gateway.ts";
 import { T3GatewayLive } from "../fleet/T3GatewayLive.ts";
 import type { EchoAuthenticatedUser, EchoHost } from "../host/EchoHost.ts";
 import { OrchestrationMcpServer } from "../mcp/OrchestrationMcpServer.ts";
+import type { PublicGitHubIssueVerifier } from "../mcp/publicGitHubIssueVerify.ts";
+import type { PublicGitHubReaderOptions } from "../inspection/publicGitHub.ts";
 import { migrateRootWorkspace } from "../persistence/rootWorkspaceMigration.ts";
 import { OrchestrationDatabase } from "../persistence/OrchestrationDatabase.ts";
 import { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
@@ -80,13 +82,15 @@ import { createWorkspaceHandlers } from "./workspaceRpc.ts";
 
 const isEchoRpcError = Schema.is(EchoRpcError);
 
-const REPORT_CONTROLS = new Set<EchoRpcMethod>([
+const DIGEST_BOUND_MUTATIONS = new Set<EchoRpcMethod>([
+  ECHO_RPC_METHODS.actionsRecheckLaunch,
   ECHO_RPC_METHODS.orchestratorControlReportItems,
   ECHO_RPC_METHODS.orchestratorRestartReportItems,
   ECHO_RPC_METHODS.orchestratorDismissExtraction,
 ]);
 
 const ACTION_TRANSITIONS = new Set<EchoRpcMethod>([
+  ECHO_RPC_METHODS.actionsRecheckLaunch,
   ECHO_RPC_METHODS.orchestratorControlReportItems,
   ECHO_RPC_METHODS.orchestratorRestartReportItems,
   ECHO_RPC_METHODS.actionsResolve,
@@ -100,6 +104,8 @@ export interface OrchestrationEngineOptions {
   readonly host: EchoHost;
   readonly gateway?: T3Gateway;
   readonly sandbox?: WidgetSandbox;
+  readonly publicGitHub?: PublicGitHubReaderOptions;
+  readonly verifyPublicGitHubIssue?: PublicGitHubIssueVerifier;
   readonly dbPath?: string;
   readonly wakeCoalesceMs?: number;
   readonly wakeMaxCoalesceMs?: number;
@@ -418,6 +424,7 @@ export class OrchestrationEngine {
       widgetRepo: this.widgetRepo,
       startWidgetBuild: (input) => this.startWidgetBuild(input),
       ensureHelperProject: this.host.ensureHelperProject,
+      ...(options.publicGitHub ? { publicGitHub: options.publicGitHub } : {}),
     });
 
     this.rpcHandlers = {
@@ -459,6 +466,9 @@ export class OrchestrationEngine {
         deliveries: this.deliveries,
         metrics: this.metrics,
         executor: this.executor,
+        ...(options.verifyPublicGitHubIssue
+          ? { verifyPublicGitHubIssue: options.verifyPublicGitHubIssue }
+          : {}),
       }),
       ...createGoalHandlers(this),
       ...createSpaceHandlers({
@@ -889,7 +899,10 @@ export class OrchestrationEngine {
               AuthOrchestrationOperateScope,
               ...(delegated ? [] : [requiredScope]),
             ]
-          : [requiredScope];
+          : method === ECHO_RPC_METHODS.actionsLaunchCheck ||
+              method === ECHO_RPC_METHODS.actionsRecheckLaunch
+            ? [AuthOrchestrationReadScope, AuthOrchestrationOperateScope]
+            : [requiredScope];
       const missingScope = requiredScopes.find((scope) => !user.scopes.includes(scope));
       if (missingScope) {
         throw new EchoRpcError({
@@ -919,7 +932,12 @@ export class OrchestrationEngine {
           });
         const cached = this.store.mutations.getCachedMutation<unknown>(mutationId, method, actor);
         if (cached !== null) {
-          if (REPORT_CONTROLS.has(method)) {
+          if (
+            DIGEST_BOUND_MUTATIONS.has(method) ||
+            (method === ECHO_RPC_METHODS.actionsResolve &&
+              typeof cached === "object" &&
+              "requestDigest" in cached)
+          ) {
             // A retry must identify the exact operation, selection and revisions.
             if (
               typeof cached !== "object" ||
@@ -1054,7 +1072,7 @@ export class OrchestrationEngine {
                   mutationId,
                   method,
                   actor,
-                  REPORT_CONTROLS.has(method) ? { requestDigest, receipt: value } : value,
+                  DIGEST_BOUND_MUTATIONS.has(method) ? { requestDigest, receipt: value } : value,
                 )
             : undefined,
         );

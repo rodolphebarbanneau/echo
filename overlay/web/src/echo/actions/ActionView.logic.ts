@@ -8,9 +8,12 @@ import type {
 } from "@echo/contracts";
 import {
   DEFAULT_ACTION_LOCALE,
+  ISSUE_DRAFT_OPTION_CONFIRM,
+  ISSUE_DRAFT_OPTION_DISMISS,
   actionSummaryContext,
   acceptsRecoveryChoice,
   isRecoveryChoice,
+  isRouteRecovery,
   isWorkerRecovery,
   assistanceExpiresAt,
   deriveProviderInputAsk,
@@ -20,10 +23,14 @@ import {
   isProjectPicker,
   isOperationApproval,
   isTargetGuidance,
+  isIssueDraftAction,
   isTerminalRecovery,
   localizeSystemOptionLabel,
+  parsePublicGitHubIssueUrl,
+  parsePublicGitHubRepository,
   pinnedResolutionLocale,
   publicActionResolution,
+  readIssuePublicationReceipt,
   scopedThreadIdentityKey,
 } from "@echo/contracts";
 import {
@@ -113,7 +120,25 @@ export function actionSettingsLink(
   return null;
 }
 
-export function actionKindLabel(action: Action): string {
+export function actionKindLabel(
+  action: Action,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): string {
+  if (locale === "fr") {
+    switch (action.kind) {
+      case "approval":
+        return "Approbation";
+      case "input":
+        if (action.status === "open") return "Réponse requise";
+        if (action.effect?.kind === "send_message") return "Suivi";
+        if (action.effect?.kind === "answer_request") return "Question du worker";
+        return "Entrée";
+      case "review":
+        return "Examen";
+      case "failed":
+        return "Échec";
+    }
+  }
   switch (action.kind) {
     case "approval":
       return "Approval";
@@ -161,13 +186,18 @@ function formatClock24(date: Date): string {
   return `${hh}:${mm}`;
 }
 
-function formatCompactDayTime(target: Date, now: Date): string {
+function formatCompactDayTime(
+  target: Date,
+  now: Date,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): string {
   const time = formatClock24(target);
+  const fr = locale === "fr";
   const sameDay =
     target.getFullYear() === now.getFullYear() &&
     target.getMonth() === now.getMonth() &&
     target.getDate() === now.getDate();
-  if (sameDay) return `Today ${time}`;
+  if (sameDay) return `${fr ? "Aujourd’hui" : "Today"} ${time}`;
 
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -175,9 +205,9 @@ function formatCompactDayTime(target: Date, now: Date): string {
     target.getFullYear() === tomorrow.getFullYear() &&
     target.getMonth() === tomorrow.getMonth() &&
     target.getDate() === tomorrow.getDate();
-  if (isTomorrow) return `Tomorrow ${time}`;
+  if (isTomorrow) return `${fr ? "Demain" : "Tomorrow"} ${time}`;
 
-  const dayStr = target.toLocaleDateString(undefined, {
+  const dayStr = target.toLocaleDateString(locale, {
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -188,6 +218,7 @@ function formatCompactDayTime(target: Date, now: Date): string {
 export function buildBeforeDueSnoozePreset(
   now: Date,
   dueAt: IsoDateTime | null | undefined,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ): SnoozePreset | null {
   if (!dueAt) return null;
   const dueMs = Date.parse(dueAt);
@@ -199,35 +230,41 @@ export function buildBeforeDueSnoozePreset(
       : now.getTime() + Math.floor((dueMs - now.getTime()) / 2);
   if (targetMs <= now.getTime()) return null;
   const targetDate = new Date(targetMs);
+  const fr = locale === "fr";
   return {
     id: "before_due",
-    label: "Before it is due",
-    timeLabel: formatCompactDayTime(targetDate, now),
-    toastLabel: "before it is due",
+    label: fr ? "Avant l’échéance" : "Before it is due",
+    timeLabel: formatCompactDayTime(targetDate, now, locale),
+    toastLabel: fr ? "avant l’échéance" : "before it is due",
     snoozedUntil: targetDate.toISOString() as IsoDateTime,
   };
 }
 
 export function buildSnoozePresets(
   now = new Date(),
-  options?: { readonly dueAt?: IsoDateTime | null | undefined },
+  options?: {
+    readonly dueAt?: IsoDateTime | null | undefined;
+    readonly locale?: ActionLocale | undefined;
+  },
 ): ReadonlyArray<SnoozePreset> {
+  const locale = options?.locale ?? DEFAULT_ACTION_LOCALE;
+  const fr = locale === "fr";
   const in30m = new Date(now.getTime() + 30 * 60 * 1000);
   const in2h = new Date(now.getTime() + 2 * 60 * 60 * 1000);
 
   const presets: Array<SnoozePreset> = [
     {
       id: "30m",
-      label: "In 30 minutes",
+      label: fr ? "Dans 30 minutes" : "In 30 minutes",
       timeLabel: formatClock24(in30m),
-      toastLabel: `until ${formatClock24(in30m)}`,
+      toastLabel: fr ? `jusqu’à ${formatClock24(in30m)}` : `until ${formatClock24(in30m)}`,
       snoozedUntil: in30m.toISOString() as IsoDateTime,
     },
     {
       id: "2h",
-      label: "In 2 hours",
+      label: fr ? "Dans 2 heures" : "In 2 hours",
       timeLabel: formatClock24(in2h),
-      toastLabel: `until ${formatClock24(in2h)}`,
+      toastLabel: fr ? `jusqu’à ${formatClock24(in2h)}` : `until ${formatClock24(in2h)}`,
       snoozedUntil: in2h.toISOString() as IsoDateTime,
     },
   ];
@@ -238,9 +275,9 @@ export function buildSnoozePresets(
     if (thisEvening.getTime() > now.getTime()) {
       presets.push({
         id: "this_evening",
-        label: "This evening",
+        label: fr ? "Ce soir" : "This evening",
         timeLabel: "18:00",
-        toastLabel: "until 18:00",
+        toastLabel: fr ? "jusqu’à 18:00" : "until 18:00",
         snoozedUntil: thisEvening.toISOString() as IsoDateTime,
       });
     }
@@ -251,9 +288,9 @@ export function buildSnoozePresets(
   tomorrowMorning.setHours(9, 0, 0, 0);
   presets.push({
     id: "tomorrow_morning",
-    label: "Tomorrow morning",
+    label: fr ? "Demain matin" : "Tomorrow morning",
     timeLabel: "09:00",
-    toastLabel: "until tomorrow at 09:00",
+    toastLabel: fr ? "jusqu’à demain à 09:00" : "until tomorrow at 09:00",
     snoozedUntil: tomorrowMorning.toISOString() as IsoDateTime,
   });
 
@@ -262,17 +299,19 @@ export function buildSnoozePresets(
   nextMonday.setDate(nextMonday.getDate() + daysUntilNextMonday);
   nextMonday.setHours(9, 0, 0, 0);
 
-  const weekdayShort = nextMonday.toLocaleDateString(undefined, { weekday: "short" });
-  const dateShort = nextMonday.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const weekdayShort = nextMonday.toLocaleDateString(locale, { weekday: "short" });
+  const dateShort = nextMonday.toLocaleDateString(locale, { month: "short", day: "numeric" });
   presets.push({
     id: "next_week",
-    label: "Next week",
+    label: fr ? "La semaine prochaine" : "Next week",
     timeLabel: `${weekdayShort}, ${dateShort} · 09:00`,
-    toastLabel: `until ${weekdayShort} ${dateShort} at 09:00`,
+    toastLabel: fr
+      ? `jusqu’à ${weekdayShort} ${dateShort} à 09:00`
+      : `until ${weekdayShort} ${dateShort} at 09:00`,
     snoozedUntil: nextMonday.toISOString() as IsoDateTime,
   });
 
-  const beforeDue = buildBeforeDueSnoozePreset(now, options?.dueAt);
+  const beforeDue = buildBeforeDueSnoozePreset(now, options?.dueAt, locale);
   if (beforeDue) {
     presets.push(beforeDue);
   }
@@ -283,17 +322,19 @@ export function buildSnoozePresets(
 export function formatSnoozedUntilLabel(
   iso: IsoDateTime | null | undefined,
   now = new Date(),
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const target = new Date(ts);
   const time = formatClock24(target);
+  const fr = locale === "fr";
   const sameDay =
     target.getFullYear() === now.getFullYear() &&
     target.getMonth() === now.getMonth() &&
     target.getDate() === now.getDate();
-  if (sameDay) return `today at ${time}`;
+  if (sameDay) return fr ? `aujourd’hui à ${time}` : `today at ${time}`;
 
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -301,14 +342,108 @@ export function formatSnoozedUntilLabel(
     target.getFullYear() === tomorrow.getFullYear() &&
     target.getMonth() === tomorrow.getMonth() &&
     target.getDate() === tomorrow.getDate();
-  if (isTomorrow) return `tomorrow at ${time}`;
+  if (isTomorrow) return fr ? `demain à ${time}` : `tomorrow at ${time}`;
 
-  const dayStr = target.toLocaleDateString(undefined, {
+  const dayStr = target.toLocaleDateString(locale, {
     weekday: "short",
     month: "short",
     day: "numeric",
   });
   return `${dayStr} · ${time}`;
+}
+
+/** Navigation, status and snooze controls follow the app language, even when
+ * a worker's question or its saved answer uses a different language. */
+export function actionChromeCopy(locale: ActionLocale) {
+  const fr = locale === "fr";
+  const status = {
+    open: fr ? "Ouverte" : "Open",
+    snoozed: fr ? "Reportée" : "Snoozed",
+    dismissed: fr ? "Ignorée" : "Dismissed",
+    expired: fr ? "Expirée" : "Expired",
+    resolved: fr ? "Résolue" : "Resolved",
+  };
+  const returns = (until: Action["snoozedUntil"], now?: Date) => {
+    // T3 represents a manual wake with the final second of year 9999.
+    if (until && Date.parse(until) >= Date.parse("9999-12-31T23:59:59.000Z"))
+      return fr ? "Reportée indéfiniment" : "Snoozed indefinitely";
+    const time = formatSnoozedUntilLabel(until, now, locale);
+    return time ? (fr ? `Retour ${time}` : `Returns ${time}`) : status.snoozed;
+  };
+  const age = (value: string) => {
+    if (!fr) return value;
+    if (value === "now") return "à l’instant";
+    return value
+      .replace(/m$/u, " min")
+      .replace(/h$/u, " h")
+      .replace(/d$/u, " j")
+      .replace(/w$/u, " sem.");
+  };
+  return {
+    status,
+    age,
+    returns,
+    badge: (action: Action) =>
+      action.status === "resolved" && action.resolvedBy === "echo"
+        ? fr
+          ? "Traitée pour vous"
+          : "Handled for you"
+        : status[action.status],
+    timing: (action: Action, elapsed: string, compact = false) => {
+      if (action.status === "snoozed") return returns(action.snoozedUntil);
+      if (action.status === "open") {
+        if (compact) return age(elapsed || "now");
+        if (fr)
+          return elapsed && elapsed !== "now" ? `En attente depuis ${age(elapsed)}` : "En attente";
+        return `Waiting ${elapsed || "now"}`;
+      }
+      const label =
+        action.status === "resolved" && action.resolvedBy === "echo"
+          ? fr
+            ? "Traitée"
+            : "Handled"
+          : status[action.status];
+      if (fr)
+        return elapsed && elapsed !== "now"
+          ? `${label} il y a ${age(elapsed)}`
+          : `${label} à l’instant`;
+      return `${label} ${elapsed || "just now"}`;
+    },
+    snoozeToast: (preset: SnoozePreset, updated: boolean, now?: Date) => ({
+      title: updated
+        ? fr
+          ? "Heure de rappel modifiée"
+          : "Snooze time updated"
+        : fr
+          ? "Action reportée"
+          : "Action snoozed",
+      description: returns(preset.snoozedUntil, now) + ".",
+    }),
+    snooze: fr ? "Reporter" : "Snooze",
+    changeTime: fr ? "Modifier l’heure" : "Change time",
+    wake: fr ? "Réactiver" : "Wake",
+    wakeNow: fr ? "Réactiver maintenant" : "Wake now",
+    wakeHint: fr
+      ? "L’action se réactive si le fil change. Vous pouvez aussi la réactiver maintenant pour répondre."
+      : "Wakes automatically if the thread changes, or wake it now to answer.",
+    backInInbox: fr ? "Action de retour dans la boîte de réception" : "Action back in inbox",
+    wakeError: fr ? "Impossible de réactiver l’action" : "Couldn't wake Action",
+    snoozeError: fr ? "Impossible de reporter l’action" : "Couldn't snooze Action",
+    dismiss: fr ? "Ignorer" : "Dismiss",
+    dismissed: fr ? "Action ignorée" : "Action dismissed",
+    dismissError: fr ? "Impossible d’ignorer l’action" : "Couldn't dismiss Action",
+    dismissedHint: fr
+      ? "Cette action a été ignorée sans envoyer de réponse."
+      : "This Action was dismissed without sending an answer.",
+    expired: fr ? "Action expirée" : "Action expired",
+    expiredHint: fr ? "Cette action n’est plus active." : "This Action is no longer active.",
+    undo: fr ? "Annuler" : "Undo",
+    reopen: fr ? "Action rouverte" : "Action reopened",
+    reopenError: fr ? "Impossible de rouvrir l’action" : "Couldn't reopen action",
+    openThread: fr ? "Ouvrir le fil" : "Open thread",
+    notFound: fr ? "Action introuvable" : "Action not found",
+    allClear: fr ? "Tout est à jour" : "All clear",
+  };
 }
 
 /** These decisions always require a deliberate choice. A T3-only step is never answered by Echo. */
@@ -334,6 +469,7 @@ function isPermissionOption(id: string | undefined) {
 export function actionDecision(action: Action | null) {
   if (!action) return null;
   if (isProjectPicker(action)) return "project";
+  if (isIssueDraftAction(action)) return "issue_draft";
   if (isTargetGuidance(action)) return "guidance";
   if (isRecoveryChoice(action)) return "recovery";
   if (isManualSetupAction(action)) return "manual";
@@ -369,6 +505,7 @@ export function canAskAboutDecision(decision: ReturnType<typeof actionDecision>)
     decision !== "manual" &&
     decision !== "delivery" &&
     decision !== "project" &&
+    decision !== "issue_draft" &&
     decision !== "guidance" &&
     !isThreadDecision(decision)
   );
@@ -517,6 +654,15 @@ export function acceptsActionReply(
     );
   }
   if (decision === "recovery") return acceptsRecoveryChoice(action, reply);
+  if (decision === "issue_draft") {
+    if (reply.answers !== undefined) return false;
+    const id = reply.optionId;
+    if (!action.options.some((option) => option.id === id)) return false;
+    if (id === ISSUE_DRAFT_OPTION_DISMISS) return reply.note === undefined;
+    if (id !== ISSUE_DRAFT_OPTION_CONFIRM || typeof reply.note !== "string") return false;
+    const repository = action.sourceRef && parsePublicGitHubRepository(action.sourceRef);
+    return !!repository && parsePublicGitHubIssueUrl(reply.note, repository) !== null;
+  }
   if (isThreadDecision(decision) || reply.note !== undefined || reply.answers !== undefined)
     return false;
   const id = reply.optionId;
@@ -560,8 +706,13 @@ export interface OptionDetailLine {
 export function optionDetailLines(
   action: Action,
   option: Action["options"][number],
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ): ReadonlyArray<OptionDetailLine> {
   const hint = option.hint?.trim();
+  const effect =
+    option.effect && !(option.effect.kind === "answer_request" && !option.effect.decision)
+      ? describeActionEffect(option.effect, locale)
+      : null;
   const rationale =
     resolveRecommendedOptionId(action) === option.id
       ? action.recommendation?.rationale.trim()
@@ -571,6 +722,7 @@ export function optionDetailLines(
   const lines: OptionDetailLine[] = [];
   for (const entry of [
     ...(hint ? [{ kind: "consequence" as const, text: hint }] : []),
+    ...(effect ? [{ kind: "consequence" as const, text: effect }] : []),
     ...(rationale ? [{ kind: "recommendation" as const, text: rationale }] : []),
   ]) {
     if (!entry.text || unique.has(normalize(entry.text))) continue;
@@ -580,8 +732,12 @@ export function optionDetailLines(
   return lines;
 }
 
-export function optionDescription(action: Action, option: Action["options"][number]) {
-  return optionDetailLines(action, option).map((line) => line.text);
+export function optionDescription(
+  action: Action,
+  option: Action["options"][number],
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+) {
+  return optionDetailLines(action, option, locale).map((line) => line.text);
 }
 
 /** Calm fallback when a pre-existing or external question omits context. Never invents facts. */
@@ -626,11 +782,34 @@ export function actionSavedToast(
   locale: ActionLocale = DEFAULT_ACTION_LOCALE,
 ) {
   if (reportNotice) return reportNotice;
-  const copy = actionToastCopy(pinnedResolutionLocale(saved) ?? locale);
+  const savedLocale = pinnedResolutionLocale(saved) ?? locale;
+  if (readIssuePublicationReceipt(saved)?.status === "dismissed") {
+    return savedLocale === "fr"
+      ? { title: "Brouillon fermé", description: "Echo n’a publié aucun ticket." }
+      : { title: "Draft closed", description: "Echo did not post an issue." };
+  }
+  const copy = actionToastCopy(savedLocale);
   if (isProjectPicker(saved))
     return saved.resolution?.optionId === "cancel"
       ? { title: copy.launchCancelledTitle, description: copy.launchCancelledDescription }
       : { title: copy.projectSelectedTitle, description: copy.projectSelectedDescription };
+  if (isRecoveryChoice(saved)) {
+    const retry = saved.resolution?.optionId === "retry";
+    if (isRouteRecovery(saved)) {
+      return {
+        title: retry ? copy.routeRecoveryReturnedTitle : copy.routeRecoveryClosedTitle,
+        description: retry
+          ? copy.routeRecoveryReturnedDescription
+          : copy.routeRecoveryClosedDescription,
+        type: "success" as const,
+      };
+    }
+    return {
+      title: retry ? copy.recoveryReturnedTitle : copy.recoveryClosedTitle,
+      description: retry ? copy.recoveryReturnedDescription : copy.recoveryClosedDescription,
+      type: "success" as const,
+    };
+  }
   if (saved.deliveryId) {
     return { title: copy.answerSavedTitle, description: copy.trackingDeliveryDescription };
   }
@@ -754,7 +933,7 @@ export function formatResolvedAnswers(
  * message in detail when the summary is an excerpt, preserving custom text. */
 export function actionDetailSummary(action: Action): string {
   const { summary, effect } = action;
-  if (!summary) return "";
+  if (!summary || (action.status === "open" && isIssueDraftAction(action))) return "";
   if (effect?.kind !== "send_message") {
     // Older worker reports copied the same excerpt into their summary, and older
     // native requests duplicated the ask, command, or serialized step prompts.
@@ -802,7 +981,17 @@ export function resolvedOptionLabel(action: Action, locale?: ActionLocale): stri
   return label;
 }
 
-export function decisionHistoryLabel(action: Action): string {
+export function decisionHistoryLabel(
+  action: Action,
+  locale: ActionLocale = DEFAULT_ACTION_LOCALE,
+): string {
+  if (locale === "fr") {
+    if (action.status === "expired") return "Expirée";
+    if (action.status === "dismissed") return "Ignorée";
+    if (action.resolvedBy === "echo") return "Par Echo";
+    if (action.resolvedBy === "user") return "Par vous";
+    return "Résolue";
+  }
   if (action.status === "expired") return "Expired";
   if (action.status === "dismissed") return "Dismissed";
   if (action.resolvedBy === "echo") return "By Echo";

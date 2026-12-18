@@ -9,7 +9,7 @@ import {
 import { cutUtf16Safe } from "../mcp/mcpResponseBudget.ts";
 import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { workerApprovalKey } from "./WorkerApproval.ts";
-import type { ReportItem } from "./WorkerReport.ts";
+import { itemKey, type ReportItem } from "./WorkerReport.ts";
 
 const plain = (value: string) => value.replace(/\*\*/gu, "").replace(/\s+/gu, " ").trim();
 const comparable = (value: string) => plain(value).normalize("NFKC").toLowerCase();
@@ -72,8 +72,17 @@ export function extractionReviews(
   const body = comparable(source);
   for (const item of items) {
     const { id, kind, origin, offset, disposition } = item;
+    // Older analyzers sometimes saved an unclassified line beside a false
+    // blocker. Let the user correct that exact observation separately. Never
+    // expose synthetic reviews, receipts, pending choices or native evidence.
+    const observation =
+      kind === "review" &&
+      origin === "analysis" &&
+      !item.suggestedKind &&
+      !item.options?.length &&
+      id === itemKey("review", item.text);
     if (
-      (kind !== "task" && kind !== "blocker") ||
+      (kind !== "task" && kind !== "blocker" && !observation) ||
       (origin !== "prose" && origin !== "analysis") ||
       offset === undefined ||
       !Number.isSafeInteger(offset) ||

@@ -36,6 +36,11 @@ function assertMonotonicSpans(reply: string) {
 describe("Shared-predicate access requirements (#55) and negative controls (#52)", () => {
   it.each([
     "L’accès au registre et un certificat sont nécessaires.",
+    "Un accès et une validation sont indispensables.",
+    "La clé ainsi que le certificat sont requis.",
+    "Le certificat et la clé sont indispensables.",
+    "Il me faut un accès au serveur et une autorisation.",
+    "Il nous faut l’accès au registre.",
     "L’accès au registre est nécessaire.",
     "Un certificat et l’accès au registre sont nécessaires.",
     "Registry access and a certificate are required.",
@@ -134,6 +139,11 @@ describe("Shared-predicate access requirements (#55) and negative controls (#52)
     "Access confirmed and two reviews are required.",
     "We have registry access and two certificates are required.",
     "L’accès au registre et un certificat ne sont pas nécessaires.",
+    "Aucun nouvel accès nécessaire.",
+    "Un accès et une validation ne sont plus indispensables.",
+    "La clé ainsi que le certificat ne sont pas requis.",
+    "Il ne me faut pas d’accès au serveur.",
+    "La clé de tri est indispensable.",
     "Registry access and a certificate are not required.",
     "No access to the registry and no certificate are required.",
     "Aucun accès au registre et aucun certificat ne sont nécessaires.",
@@ -360,6 +370,35 @@ describe("Ready rows with joined ongoing incidents (#56) and resolved history (#
 
 describe("Simulation results and expected test steps (#57)", () => {
   it.each([
+    "Résultats de la simulation\nSeule API reste bloquée.",
+    "Résultats de la simulation :\nModule | Status | Details\nAPI | Blocked | Server offline\n\nSeule API reste bloquée.",
+    "Le rapport explique le résultat attendu de la simulation.\n\nSeule API reste bloquée.",
+    "Attendu — conserver dans le reçu la distinction\nentre réexamen possible et exécution bloquée.",
+    "Impact — avec une véritable publication bloquée dans\nla section suivante, deux bloqueurs fusionnés au lieu d’un.",
+    "Expected — distinguish pending work from blocked work.",
+    "## Résultat attendu\nSeule API reste bloquée.\n### État opérationnel",
+  ])("excludes the description but keeps the next incident after %s", async (example) => {
+    const incident = "La publication est bloquée par la CI.";
+    const reply = [example, "", incident].join("\n");
+    const { runBothPasses, reopen, spaceId } = fixture({ persistent: true });
+    const { analysis, saved, actions } = await runBothPasses("example", reply);
+    for (const stage of [analysis, saved, reopen().inbox.read(spaceId, "example")])
+      expect(stage.items.filter((item) => item.id !== "review")).toMatchObject([
+        { kind: "blocker", text: incident, offset: reply.indexOf(incident) },
+      ]);
+    expect(actions).toEqual([]);
+  });
+
+  it.each([
+    "Impact — la publication est bloquée par la CI.",
+    "Seule API reste bloquée.",
+    "The simulation is blocked by a failing test.",
+  ])("keeps a genuine status with no example context in %s", async (text) => {
+    const { saved } = await fixture().runBothPasses("incident", text);
+    expect(obligations(saved.items)).toEqual([["blocker", text]]);
+  });
+
+  it.each([
     [
       "french simulation results",
       "## Résultats de la simulation\nSeule API reste bloquée.\nLe test a classé deux éléments comme bloqués.",
@@ -495,6 +534,34 @@ describe("Simulation results and expected test steps (#57)", () => {
 });
 
 describe("Numbered navigation instructions and cited button labels (#60)", () => {
+  it.each(["", "**", "`", '"'])(
+    "recognizes an uncaptioned walkthrough with %s labels without consuming adjacent work",
+    async (mark) => {
+      const question = "Quel format préférez-vous, CSV ou PDF ?";
+      const task = "Review the export settings.";
+      const reply = [
+        "1. Ouvrir la décision.",
+        ...[
+          "Report items and stop history",
+          "Select all stopped items",
+          "Review restart (7)",
+          "Restart 7 items",
+        ].map((label, index) => `${index + 2}. ${mark}${label}${mark}`),
+        `6. ${task}`,
+        question,
+      ].join("\n");
+      const { runBothPasses, reopen, spaceId } = fixture({ persistent: true });
+      const { parsed, analysis, saved, actions } = await runBothPasses("controls", reply);
+      for (const stage of [parsed, analysis, saved, reopen().inbox.read(spaceId, "controls")])
+        expect(stage.items.filter((item) => item.id !== "review")).toMatchObject([
+          { kind: "task", text: task },
+          { kind: "decision", text: question },
+        ]);
+      expect(actions).toMatchObject([{ kind: "input", ask: question }]);
+      expect(JSON.stringify(actions)).not.toContain("restart (7)");
+    },
+  );
+
   it.each([
     [
       "FR heading, bold EN labels",

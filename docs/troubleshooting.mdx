@@ -21,6 +21,10 @@ For **Unavailable on this computer**, check that the original drive and folder a
 
 The Project may be unlinked, archived, on another machine or hidden by a filter. Open **Settings → Projects** and check its checkout and environment. Clear sidebar filters. In **Settings → Spaces**, choose the Space and inspect **Projects**.
 
+If Echo reports a busy Git index, wait for the other Git operation to finish and choose **Check again** in the launch Action. A connected machine can still have a busy checkout. Other Projects may remain visible in the inventory. If the check then reports a repository mismatch, compare the requested repository with the linked checkout’s primary remote.
+
+For a local report, open **Report a problem with Echo** in the launch Action or under **Settings → Workspaces**. Choose **Copy diagnostic** or **Download Markdown report**. The report stays on your device. A launch report includes the project check result and its duration when available. Add reproduction steps and remove private information before sharing. You can save the report even when a worker cannot start.
+
 If the intended checkout exists, choose **Add project** and select that existing Project. Unarchive it if appropriate. For **Offline** or **Not in fleet**, restore [machine access](/docs/machines). If the machine is reachable but the folder is unavailable, ask its owner to check Project permissions and the path before cloning again.
 
 ## I cannot find a conversation

@@ -1,6 +1,11 @@
 import {
   EchoRpcError,
   launchGuidanceCopy,
+  launchCheckSummary,
+  inspectionRemedy,
+  type InspectionDiagnostic,
+  type Action,
+  type ActionLocale,
   type TargetProblem,
   type EffectId,
   type EnvironmentId,
@@ -10,7 +15,11 @@ import {
   type SpaceProject,
 } from "@echo/contracts";
 import { AuthOrchestrationOperateScope, AuthSourceControlWriteScope } from "@t3tools/contracts";
-import { classifyInspectionError, inspectMember } from "../inspection/access.ts";
+import {
+  classifyInspectionError,
+  inspectionDiagnostic,
+  inspectMember,
+} from "../inspection/access.ts";
 import { resolveServerActionLocale } from "../engine/conversationLocale.ts";
 import type { WorkerInbox } from "../engine/WorkerInbox.ts";
 import type { CheckoutGuard } from "../fleet/T3Gateway.ts";
@@ -20,7 +29,6 @@ import type { OrchestrationStore } from "../persistence/OrchestrationStore.ts";
 import { canonicalJson, newId, sha256Hex } from "../recordIdentity.ts";
 import { redactCredentials } from "../redaction.ts";
 import type { ToolServices } from "./tools.ts";
-import { boundedWorkerRead } from "./WorkerOperations.ts";
 
 export type { TargetProblem };
 
@@ -40,36 +48,52 @@ export function unavailableTarget(
   });
 }
 
+export type LaunchProblem = {
+  problem: TargetProblem;
+  diagnostic?: InspectionDiagnostic;
+  projectName?: string;
+  member?: SpaceProject;
+  version?: string;
+};
+
 export function targetGuidance(
   store: OrchestrationStore,
   spaceId: SpaceId,
   problem: TargetProblem,
   operationId: string,
+  check?: {
+    diagnostic?: InspectionDiagnostic;
+    locale: ActionLocale;
+    update?: { prior: Action; actor: string };
+  },
 ): McpEffectResult {
-  const { fr, ask, detail, summary } = guidanceCopy(store, spaceId, problem);
-  const prefix = `launch-guide:${spaceId}:${problem}:`;
-  const prior = store.database.db
-    .prepare(
-      "SELECT id FROM action WHERE space_id=? AND source='engine' AND source_ref=? AND dedupe_key GLOB 'launch-guide:*' AND status IN ('open','snoozed') LIMIT 1",
-    )
-    .get(spaceId, problem);
-  const actionId = prior
-    ? String(prior.id)
+  const { fr, ask, detail, summary } = check
+    ? launchGuidanceCopy(problem, check.locale)
+    : guidanceCopy(store, spaceId, problem);
+  const diagnostic = check?.diagnostic;
+  const explanation = diagnostic ? inspectionRemedy(diagnostic, fr) : detail;
+  const content = {
+    sourceRef: problem,
+    dedupeKey: `launch-guide:${spaceId}:${problem}:${check ? "check:" + operationId + ":" + newId("guide") : newId("guide")}`,
+    ask,
+    summary: check ? launchCheckSummary(problem, check.locale, diagnostic) : summary,
+    options: [{ id: "dismiss", label: fr ? "Fermer sans réessayer" : "Close without retrying" }],
+  };
+  const action = check?.update
+    ? store.actions.updateAction(
+        check.update.actor,
+        { ...check.update.prior, ...content },
+        "action.launch_rechecked",
+      )
     : store.actions.upsertAction("system:worker_target", {
         spaceId,
         environmentId: null,
         threadId: null,
         checkId: null,
         source: "engine",
-        sourceRef: problem,
-        dedupeKey: prefix + newId("guide"),
         kind: "failed",
         rank: 12,
-        ask,
-        summary,
-        options: [
-          { id: "dismiss", label: fr ? "Fermer sans réessayer" : "Close without retrying" },
-        ],
+        ...content,
         steps: [],
         evidence: [],
         recommendation: null,
@@ -80,18 +104,23 @@ export function targetGuidance(
         resolvedBy: null,
         resolvedAt: null,
         undo: null,
-      }).id;
+      });
   return {
     outcome: "refused",
     blocker: problem,
+    ...(diagnostic && { diagnostic }),
     operationId,
-    actionId: actionId as NonNullable<McpEffectResult["actionId"]>,
-    actionPath: `/echo/actions/${encodeURIComponent(actionId)}`,
+    actionId: action.id,
+    actionPath: `/echo/actions/${encodeURIComponent(action.id)}`,
     reason:
-      detail +
-      (fr
-        ? " Aucune autorisation possible. Ne pas réessayer automatiquement."
-        : " No approval is available. Do not retry automatically."),
+      explanation +
+      (check
+        ? fr
+          ? " Aucun agent n’a démarré. Ouvrez la fiche pour vérifier à nouveau. Ne relancez pas automatiquement."
+          : " No worker started. Open the Action to recheck. Do not retry automatically."
+        : fr
+          ? " Ne pas réessayer automatiquement."
+          : " Do not retry automatically."),
   };
 }
 
@@ -137,7 +166,7 @@ export function projectOptions(choices: LaunchTarget[]) {
   });
 }
 
-function memberVersion(store: OrchestrationStore, member: SpaceProject) {
+export function memberVersion(store: OrchestrationStore, member: SpaceProject) {
   const {
     spaceId,
     project: { environmentId, projectId },
@@ -166,7 +195,7 @@ export async function inspectLaunchTarget(
   member: SpaceProject,
   repository: string | undefined,
   request: object,
-): Promise<{ target: LaunchTarget; ensureCurrent: CheckoutGuard } | { problem: TargetProblem }> {
+): Promise<{ target: LaunchTarget; ensureCurrent: CheckoutGuard } | LaunchProblem> {
   const {
     spaceId,
     project: { environmentId, projectId },
@@ -178,21 +207,37 @@ export async function inspectLaunchTarget(
   let association: string | undefined;
   if (gateway.openInspection) {
     try {
-      source = await boundedWorkerRead(
-        inspectMember(store, gateway, { spaceId, ...member.project }, request),
-      );
-      association = await boundedWorkerRead(inspectCheckoutRepository(source));
+      source = await inspectMember(store, gateway, { spaceId, ...member.project }, request);
+      association = await inspectCheckoutRepository(source);
       source.ensureCurrent();
     } catch (error) {
+      if (!store.hasSpaceProject(spaceId, environmentId, projectId))
+        return { problem: "not_member" };
+      if (memberVersion(store, member) !== version) return { problem: "unverified" };
+      try {
+        source?.ensureCurrent();
+      } catch {
+        return { problem: "access" };
+      }
       const status = classifyInspectionError(error).status;
-      if (status === "inaccessible") return { problem: "access" };
+      if (status === "inaccessible") return { problem: "access", diagnostic: "access_denied" };
       return {
         problem: status === "absent" || status === "not_associated" ? "not_member" : "unverified",
+        diagnostic: inspectionDiagnostic(error),
+        member,
+        version,
+        ...(source?.project.name && { projectName: source.project.name }),
       };
     }
   }
   if (repository && repository !== association)
-    return { problem: association ? "repository" : "unverified" };
+    return {
+      problem: association ? "repository" : "unverified",
+      member,
+      version,
+      ...(!association && { diagnostic: "association_unknown" as const }),
+      ...(source?.project.name && { projectName: source.project.name }),
+    };
   const name = visible(source?.project.name ?? "") || visible(projectId);
   const machine =
     visible(store.fleet.getEnvironment(environmentId)?.name ?? "") || visible(environmentId);

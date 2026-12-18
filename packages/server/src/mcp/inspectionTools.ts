@@ -2,6 +2,7 @@ import type { EnvironmentId, ProjectId, SpaceId, ThreadId } from "@echo/contract
 import { AuthSourceControlWriteScope } from "@t3tools/contracts";
 import {
   classifyInspectionError,
+  inspectionDiagnostic,
   inspectMember,
   inspectFileSource,
   inspectFileAccess,
@@ -42,8 +43,13 @@ type InspectionTool =
   | "echo_read_file";
 
 function failure(error: unknown): InspectionPage {
-  const { status, message } = classifyInspectionError(error);
-  return { status, reason: message, items: [] };
+  const safe = classifyInspectionError(error);
+  return {
+    status: safe.status,
+    reason: safe.message,
+    diagnostic: inspectionDiagnostic(safe),
+    items: [],
+  };
 }
 
 function validate(name: InspectionTool, args: ToolCall["args"]) {
@@ -160,8 +166,8 @@ async function listProjects(
           repository: repositoryAssociation(source.project),
         };
       } catch (error) {
-        const { status, reason } = failure(error);
-        return { ...member, status, reason };
+        const { status, reason, diagnostic } = failure(error);
+        return { ...member, status, reason, diagnostic };
       }
     }),
   );
@@ -207,7 +213,7 @@ function permissions(
     relativePath,
   );
   const project = isInspectionError(source)
-    ? { status: source.status, reason: source.message }
+    ? { status: source.status, reason: source.message, diagnostic: inspectionDiagnostic(source) }
     : { status: "available" };
   const approved = orchestrator.status === "available";
   const environment = deps.store.fleet.getEnvironment(target.environmentId);
@@ -395,7 +401,10 @@ export function createInspectionTools(deps: ToolServices) {
         const context: InspectionContext = {
           ...target,
           project: source.project,
-          rpc: source.rpc,
+          rpc(...args) {
+            source.ensureCurrent();
+            return source.rpc(...args);
+          },
           canReadThread,
           shared,
           limit: Number(args.limit ?? 10),

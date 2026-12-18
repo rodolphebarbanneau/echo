@@ -60,7 +60,10 @@ function isOperationalOrOwnerHeading(heading: string): boolean {
 }
 
 export function isUiControlLabel(text: string): boolean {
-  const cleaned = text.replace(/\*\*/gu, "").trim();
+  const cleaned = text
+    .replace(/\*\*/gu, "")
+    .replace(/^["“«\x60](.+)["”»\x60]$/u, "$1")
+    .trim();
   return cleaned.length <= 80 && !/[.?!:]$/u.test(cleaned) && uiControlLabel.test(cleaned);
 }
 
@@ -134,10 +137,8 @@ const testCaseHeaderCell = /^(?:test cases?|cas de test)$/iu;
 const expectationHeaderCell = /(?<![\p{L}\p{N}])(?:expected|attendue?s?)(?![\p{L}\p{N}])/iu;
 const timeUnit =
   /(?<![\p{L}\p{N}])(?:eta|dates?|times?|deadlines?|heures?|échéances?|délais?|horaires?)(?![\p{L}\p{N}])/iu;
-const deliveryTerm =
-  /(?<![\p{L}\p{N}])(?:delivery|release|ship(?:ping)?|completion|window|schedule|livraison|sortie|déploiement|mise en production)(?![\p{L}\p{N}])/iu;
 const expectedAnswer =
-  /(?<![\p{L}\p{N}])(?:answers?|results?|outputs?|responses?|réponses?|résultats?)(?![\p{L}\p{N}])/iu;
+  /^(?:expected|attendue?s?)$|(?<![\p{L}\p{N}])(?:answers?|results?|outputs?|outcomes?|responses?|behaviou?rs?|classifications?|verdicts?|réponses?|résultats?|comportements?)(?![\p{L}\p{N}])/iu;
 const noteHeaderCell = /(?<![\p{L}\p{N}])note(?![\p{L}\p{N}])/iu;
 const gradingScale = /(?:\/|\bsur|\d\s*(?:-|–|à|to))\s*\d/iu;
 
@@ -147,9 +148,17 @@ export const taskHeaderColumn =
   /^(?:actions?(?: attendue?s?)?|expected actions?|tasks?|next steps?|to[- ]?do|tâches?|à faire|prochaines? étapes?)$/iu;
 export const decisionHeaderColumn = /^(?:expected decisions?|d[ée]cisions?(?: attendue?s?)?)$/iu;
 
-export function isScheduleHeader(cell: string) {
-  // Release notes and delivery status can contain actual work.
-  return timeUnit.test(cell) || (expectationHeaderCell.test(cell) && deliveryTerm.test(cell));
+export function isForecastHeader(cell: string) {
+  // In an operational table forecasts qualify their own column. Keep
+  // current statuses, expected work and test answers distinct from them.
+  return (
+    timeUnit.test(cell) ||
+    (expectationHeaderCell.test(cell) &&
+      !statusHeaderCell.test(cell) &&
+      !taskHeaderColumn.test(cell) &&
+      !decisionHeaderColumn.test(cell) &&
+      !expectedAnswer.test(cell))
+  );
 }
 
 export function isNonOperationalTableHeader(headers: readonly string[]): boolean {
@@ -179,7 +188,7 @@ export function isNonOperationalTableHeader(headers: readonly string[]): boolean
       rubricScoreHeaderCell.test(cell) ||
       (expectationHeaderCell.test(cell) &&
         (expectedAnswer.test(cell) ||
-          !(workColumn(cell) || (scheduledWork && isScheduleHeader(cell))))) ||
+          !(workColumn(cell) || (scheduledWork && isForecastHeader(cell))))) ||
       (noteHeaderCell.test(cell) && (!operational || gradingScale.test(cell))),
   );
 }

@@ -1,7 +1,9 @@
 import { HelperBrowser } from "../actions/AssistanceSession";
 import { useRecoveryAccess, useRecoveryLanguage } from "../actions/recoverySubjects";
+import { createReportRestartReview, useOpenAction } from "../actions/useActionOrigin";
 import {
   ECHO_RPC_METHODS,
+  isReportDecision,
   workerThreadTitle,
   type ActionId,
   type Goal,
@@ -96,6 +98,7 @@ import {
 } from "./work";
 import { useWorkerNavigation, type WorkerTarget } from "./workerNavigation";
 import { ReportExtractionReview } from "./ReportExtractionReview";
+import { delegatedApproval, delegatedReport } from "./workerOperation";
 
 interface WorkProps {
   readonly spaceId: SpaceId | null;
@@ -156,6 +159,7 @@ function ReportDialog({
   const locale = useRecoveryLanguage();
   const [refresh, setRefresh] = useState(0);
   const { open, goal } = useWorkNavigation(props);
+  const openAction = useOpenAction();
   const trigger = useSideThreadTrigger();
   const itemRefs = useRef(new Map<string, HTMLLIElement>());
   const { spaceId, id, attempts, handledAt } = preview;
@@ -213,7 +217,13 @@ function ReportDialog({
   const openDecision = (id: ActionId, lookup: (live: typeof state) => { id: ActionId } | null) => {
     const live = getState?.() ?? state;
     if (lookup(live)?.id !== id) {
-      toastManager.add({ type: "error", title: "This decision is unavailable in this Space." });
+      toastManager.add({
+        type: "error",
+        title:
+          locale === "fr"
+            ? "Cette décision n’est pas disponible dans cet espace."
+            : "This decision is unavailable in this Space.",
+      });
       setRefresh((version) => version + 1);
       return;
     }
@@ -287,6 +297,13 @@ function ReportDialog({
                     {result.items.map((item) => {
                       const action = itemAction(state, result, item, props.spaceId);
                       const operation = extractionOperationAction(state, result, item);
+                      const approval = delegatedApproval(state, result, item);
+                      const followUp = delegatedReport(
+                        state,
+                        result,
+                        item,
+                        props.work?.results ?? [],
+                      );
                       const wait =
                         item.disposition?.kind === "waiting" ? item.disposition.wait : null;
                       const execution = wait ?? item.execution;
@@ -329,7 +346,7 @@ function ReportDialog({
                         >
                           <span className="text-2xs text-muted-foreground capitalize">
                             {item.suggestedKind ? "Possible " + item.suggestedKind : item.kind} ·{" "}
-                            {itemProgress(item, action)}
+                            {itemProgress(item, action, locale)}
                           </span>
                           <p>
                             {item.kind === "review" && item.text.includes("echo_read_thread")
@@ -350,6 +367,13 @@ function ReportDialog({
                               decision.operation === "stop" &&
                               item.disposition?.kind === "stopped" &&
                               item.disposition.reference === decision.actionId;
+                            const canReviewRestart =
+                              currentStop &&
+                              canReview &&
+                              review &&
+                              review.status === "resolved" &&
+                              isReportDecision(review) &&
+                              decision.optionId === review.resolution?.optionId;
                             return (
                               <p
                                 key={JSON.stringify([
@@ -375,6 +399,50 @@ function ReportDialog({
                                   </button>
                                 ) : (
                                   decision.label
+                                )}
+                                {canReviewRestart && (
+                                  <>
+                                    {" "}
+                                    ·{" "}
+                                    <button
+                                      type="button"
+                                      className="cursor-pointer text-left text-primary hover:underline"
+                                      onClick={() => {
+                                        const live = getState?.() ?? state;
+                                        const current = reportHistoryAction(
+                                          live,
+                                          result,
+                                          review.id,
+                                        );
+                                        if (
+                                          !current ||
+                                          current.id !== review.id ||
+                                          current.status !== "resolved" ||
+                                          !isReportDecision(current)
+                                        ) {
+                                          toastManager.add({
+                                            type: "error",
+                                            title:
+                                              locale === "fr"
+                                                ? "Cette décision n’est pas disponible dans cet espace."
+                                                : "This decision is unavailable in this Space.",
+                                          });
+                                          setRefresh((version) => version + 1);
+                                          return;
+                                        }
+                                        close();
+                                        openAction(current.id, {
+                                          spaceId: current.spaceId,
+                                          conversationSpaceId: props.spaceId,
+                                          reportReview: createReportRestartReview([
+                                            { resultId: result.id, itemId: item.id },
+                                          ]),
+                                        });
+                                      }}
+                                    >
+                                      {locale === "fr" ? "Examiner la relance" : "Review restart"}
+                                    </button>
+                                  </>
                                 )}{" "}
                                 · <RelativeTime timestamp={decision.at} />
                               </p>
@@ -408,6 +476,28 @@ function ReportDialog({
                               {operation.ask}
                             </button>
                           )}
+                          {approval && (
+                            <button
+                              type="button"
+                              className="block cursor-pointer text-left text-primary hover:underline"
+                              onClick={() =>
+                                openDecision(approval.id, (live) =>
+                                  delegatedApproval(live, result, item),
+                                )
+                              }
+                            >
+                              {locale === "fr"
+                                ? "Voir l’historique de l’approbation"
+                                : "View approval history"}
+                            </button>
+                          )}
+                          {followUp && (
+                            <p className="text-muted-foreground">
+                              {locale === "fr" ? "Exécution du suivi" : "Follow-up run"} ·{" "}
+                              {reportOutcome(followUp, locale)} ·{" "}
+                              <RelativeTime timestamp={followUp.completedAt} />
+                            </p>
+                          )}
                           {target && (
                             <button
                               type="button"
@@ -417,8 +507,14 @@ function ReportDialog({
                                 open(target, intent);
                               })}
                             >
-                              {wait ? "View shared run" : "View follow-up"} ·{" "}
-                              {workerThreadTitle(target.title, target.threadId) ?? "Worker"}
+                              {wait
+                                ? locale === "fr"
+                                  ? "Voir l’exécution partagée"
+                                  : "View shared run"
+                                : locale === "fr"
+                                  ? "Voir le suivi"
+                                  : "View follow-up"}{" "}
+                              · {workerThreadTitle(target.title, target.threadId) ?? "Worker"}
                             </button>
                           )}
                           {proof && (

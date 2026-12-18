@@ -18,14 +18,19 @@ import type {
 import {
   actionOriginForLink,
   conversationReturn,
+  createReportRestartReview,
   isActionReturnTarget,
+  parseConversationActionHref,
+  parseReportRestartSearch,
   readActionEntry,
+  readActiveReportRestartReview,
   rememberActionNavigation,
   resolveConversationActionTarget,
   selectActionQueue,
   sourceEntry,
   stepsToOrigin,
   validActionOrigin,
+  validReportRestartReview,
   type ActionOrigin,
 } from "./actionOrigin";
 import { getNextActionAfterRemoval } from "./ActionView.logic";
@@ -359,5 +364,132 @@ describe("Per-entry Action history", () => {
         saved.id,
       ),
     ).toBeNull();
+  });
+
+  it("parses and validates conversational restart deep links without silently expanding malformed subsets", () => {
+    expect(parseConversationActionHref("/echo/actions/act_1")).toEqual({
+      actionId: "act_1",
+      reportReview: null,
+    });
+    expect(parseConversationActionHref("/echo/orbit/actions/act_1?reportReview=restart")).toEqual({
+      actionId: "act_1",
+      reportReview: { kind: "restart", scope: "all", items: [], invalidCount: 0 },
+    });
+
+    const params = new URLSearchParams({ reportReview: "restart" });
+    params.append("item", `${encodeURIComponent("res:a/b")}/${encodeURIComponent("item:1/2")}`);
+    params.append("item", `${encodeURIComponent("res:a/b")}/${encodeURIComponent("item:1/2")}`);
+    expect(parseConversationActionHref(`/echo/actions/act_1?${params.toString()}`)).toEqual({
+      actionId: "act_1",
+      reportReview: {
+        kind: "restart",
+        scope: "items",
+        items: [{ resultId: "res:a/b", itemId: "item:1/2" }],
+        invalidCount: 0,
+      },
+    });
+
+    // Malformed `item` stays in "items" scope with invalidCount > 0; never falls back to "all".
+    expect(parseReportRestartSearch("?reportReview=restart&item=broken")).toEqual({
+      kind: "restart",
+      scope: "items",
+      items: [],
+      invalidCount: 1,
+    });
+    expect(parseReportRestartSearch("?reportReview=restart&item=%E0%A4%A/x")).toEqual({
+      kind: "restart",
+      scope: "items",
+      items: [],
+      invalidCount: 1,
+    });
+
+    // Non-restart intents are ignored; foreign and traversal URLs are rejected.
+    expect(parseReportRestartSearch("?reportReview=stop")).toBeNull();
+    expect(parseConversationActionHref("/echo/actions/act_1?reportReview=stop")).toEqual({
+      actionId: "act_1",
+      reportReview: null,
+    });
+    for (const bad of [
+      "https://example.test/echo/actions/act_1?reportReview=restart",
+      "//example.test/echo/actions/act_1?reportReview=restart",
+      "/echo/actions/%2e%2e?reportReview=restart",
+      "/echo/actions/act_1\\evil?reportReview=restart",
+      "/echo/boards/custom?reportReview=restart",
+    ]) {
+      expect(parseConversationActionHref(bad)).toBeNull();
+    }
+  });
+
+  it("binds restart review intents to actionId and host and strips them across Settings modal return", () => {
+    const review = createReportRestartReview([{ resultId: "r1", itemId: "i1" }]);
+    expect(validReportRestartReview(review)).toBe(true);
+    expect(
+      validReportRestartReview({
+        kind: "restart",
+        scope: "all",
+        items: [{ resultId: "r1", itemId: "i1" }],
+        invalidCount: 0,
+      }),
+    ).toBe(false);
+
+    const origin = { ...root, spaceId, collection: { kind: "history" } } as const;
+    const path = "/echo/actions/a%3A%2F1";
+    const entry = {
+      href: path,
+      pathname: path,
+      state: {
+        __TSR_key: "restart-visit",
+        __TSR_index: 2,
+        echoAction: { id: a.id, origin, reportReview: review },
+      },
+    };
+    expect(readActiveReportRestartReview(entry, a.id, "master")).toEqual({
+      review,
+      requestKey: review.requestKey,
+    });
+    expect(readActiveReportRestartReview(entry, a.id, "other-host")).toBeNull();
+    expect(readActiveReportRestartReview(entry, b.id, "master")).toBeNull();
+
+    // Direct URL search fallback works only for the matching Action route.
+    expect(
+      readActiveReportRestartReview(
+        {
+          href: `${path}?reportReview=restart`,
+          pathname: path,
+          searchStr: "?reportReview=restart",
+          state: { __TSR_key: "direct", __TSR_index: 1 },
+        },
+        a.id,
+        "master",
+      ),
+    ).toMatchObject({ review: { kind: "restart", scope: "all", items: [], invalidCount: 0 } });
+    expect(
+      readActiveReportRestartReview(
+        {
+          href: "/echo/orchestrator?reportReview=restart",
+          pathname: "/echo/orchestrator",
+          searchStr: "?reportReview=restart",
+          state: { __TSR_key: "orch", __TSR_index: 1 },
+        },
+        a.id,
+        "master",
+      ),
+    ).toBeNull();
+
+    // Settings overlay preserves ActionOrigin but strips reportReview so closing Settings never reopens it.
+    const modal = {
+      href: "/settings/spaces",
+      pathname: "/settings/spaces",
+      state: { __TSR_key: "settings-modal", __TSR_index: 3 },
+    };
+    rememberActionNavigation(entry, modal);
+    const restored = {
+      href: path,
+      pathname: path,
+      state: { __TSR_key: "after-settings", __TSR_index: 3 },
+    };
+    rememberActionNavigation(modal, restored);
+    expect(readActionEntry(restored)?.origin).toEqual(origin);
+    expect(readActiveReportRestartReview(restored, a.id, "master")).toBeNull();
   });
 });
